@@ -1,0 +1,90 @@
+{
+  "projectName": "TypeC_5V_to_3V3_LDO_Benchmark",
+  "schematicTitle": "PowerSch",
+  "pcbTitle": "PowerPcb",
+  "sheets": ["P1"],
+  "board": {
+    "widthMm": 45,
+    "heightMm": 30,
+    "layers": 2,
+    "originXMil": 0,
+    "originYMil": 0
+  },
+  "components": [
+    { "ref": "J1", "value": "TYPE-C-6P", "symbol": "USB_C_6P", "footprint": "USB_C_6P", "lcsc": "C165948" },
+    { "ref": "R1", "value": "5.1k", "symbol": "RES", "footprint": "R0603", "lcsc": "C23186" },
+    { "ref": "R2", "value": "5.1k", "symbol": "RES", "footprint": "R0603", "lcsc": "C23186" },
+    { "ref": "U1", "value": "AMS1117-3.3", "symbol": "AMS1117", "footprint": "SOT223", "lcsc": "C6186" },
+    { "ref": "C1", "value": "10uF", "symbol": "CAP", "footprint": "C0603" },
+    { "ref": "C2", "value": "10uF", "symbol": "CAP", "footprint": "C0603" },
+    { "ref": "R3", "value": "1k", "symbol": "RES", "footprint": "R0603" },
+    { "ref": "D1", "value": "LED_GREEN", "symbol": "LED", "footprint": "LED0603", "lcsc": "C2286" },
+    { "ref": "J2", "value": "HDR_OUT", "symbol": "HDR2", "footprint": "HDR2" }
+  ],
+  "nets": {
+    "VBUS": ["J1.A4B9", "J1.B4A9", "U1.3", "C1.1"],
+    "CC1": ["J1.A5", "R1.1"],
+    "CC2": ["J1.B5", "R2.1"],
+    "3V3": ["U1.2", "U1.4", "C2.1", "R3.1", "J2.1"],
+    "LED_A": ["R3.2", "D1.1"],
+    "GND": ["J1.A1B12", "J1.B1A12", "R1.2", "R2.2", "U1.1", "C1.2", "C2.2", "D1.2", "J2.2"]
+  },
+  "sch": {
+    "place": [
+      { "ref": "J1", "x": 100, "y": 400 },
+      { "ref": "R1", "x": 220, "y": 400 },
+      { "ref": "R2", "x": 220, "y": 360 },
+      { "ref": "U1", "x": 420, "y": 410 },
+      { "ref": "C1", "x": 320, "y": 340, "rotation": 270 },
+      { "ref": "C2", "x": 520, "y": 340, "rotation": 270 },
+      { "ref": "R3", "x": 600, "y": 420 },
+      { "ref": "D1", "x": 680, "y": 420, "rotation": 180 },
+      { "ref": "J2", "x": 780, "y": 410 }
+    ],
+    "wires": [
+      { "net": "VBUS", "points": [[140, 410], [140, 420], [320, 420], [380, 420]] },
+      { "net": "VBUS", "points": [[320, 420], [320, 360]] },
+      { "net": "CC1", "points": [[140, 400], [200, 400]] },
+      { "net": "CC2", "points": [[140, 390], [170, 390], [170, 360], [200, 360]] },
+      { "net": "3V3", "points": [[460, 410], [460, 420], [520, 420], [580, 420]] },
+      { "net": "3V3", "points": [[520, 420], [520, 360]] },
+      { "net": "3V3", "points": [[580, 420], [580, 460], [760, 460], [760, 420]] },
+      { "net": "LED_A", "points": [[620, 420], [660, 420]] },
+      { "net": "GND", "points": [[140, 380], [140, 370], [140, 340]] },
+      { "net": "GND", "points": [[240, 400], [260, 400], [260, 360], [240, 360]] }
+    ],
+    "flags": [
+      { "kind": "ground", "net": "GND", "x": 140, "y": 340 },
+      { "kind": "ground", "net": "GND", "x": 260, "y": 360 },
+      { "kind": "ground", "net": "GND", "x": 320, "y": 320 },
+      { "kind": "ground", "net": "GND", "x": 420, "y": 380 },
+      { "kind": "ground", "net": "GND", "x": 520, "y": 320 },
+      { "kind": "ground", "net": "GND", "x": 700, "y": 420 },
+      { "kind": "ground", "net": "GND", "x": 760, "y": 410 }
+    ]
+  },
+  "pcb": {
+    "place": [
+      { "ref": "J1", "xMil": 260, "yMil": 580, "angle": 270, "locked": true },
+      { "ref": "R1", "xMil": 520, "yMil": 740 },
+      { "ref": "R2", "xMil": 520, "yMil": 420 },
+      { "ref": "C1", "xMil": 740, "yMil": 700, "angle": 90 },
+      { "ref": "U1", "xMil": 920, "yMil": 580 },
+      { "ref": "C2", "xMil": 1120, "yMil": 700, "angle": 90 },
+      { "ref": "R3", "xMil": 1320, "yMil": 700 },
+      { "ref": "D1", "xMil": 1320, "yMil": 440 },
+      { "ref": "J2", "xMil": 1560, "yMil": 580, "angle": 90, "locked": true }
+    ],
+    "tracks": [
+      { "net": "LED_A", "layer": "top", "widthMil": 12, "points": [[1349.7, 700], [1380, 700], [1380, 440], [1349.5, 440]] }
+    ],
+    "vias": [
+      { "net": "GND", "xMil": 830, "yMil": 300, "holeMil": 12, "diameterMil": 24 }
+    ]
+  },
+  "intent": [
+    { "kind": "usb_c_cc", "description": "USB-C CC1/CC2 独立 5.1kΩ 下拉到 GND", "refs": ["J1", "R1", "R2"] },
+    { "kind": "ldo_decoupling", "description": "AMS1117-3.3 输入/输出 10uF 去耦电容就近摆放", "refs": ["U1", "C1", "C2"], "params": { "maxDistanceMil": 450 } },
+    { "kind": "led_current_limit", "description": "3.3V 电源指示 LED 串联 1kΩ 限流电阻", "refs": ["D1", "R3"] }
+  ]
+}

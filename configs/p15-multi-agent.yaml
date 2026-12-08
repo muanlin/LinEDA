@@ -1,0 +1,40 @@
+# LinEDA P15 多 Agent 协同与插件生态示例配置
+plugins:
+  - id: model-mock
+    config:
+      replies:
+        - "已启用 P15 多 Agent 协同与声明式插件市场。"
+  - id: mode-manager
+    config:
+      defaultMode: plan
+  - id: policy-mode
+  - id: tools
+  - id: tool-files-read
+  - id: tool-files-write
+  - id: session-memory
+  - id: context-basic
+  - id: agent-loop
+  - id: subagent
+    config:
+      maxConcurrency: 3
+      maxDepth: 2
+  - id: subagent-external
+    config:
+      agents:
+        - id: mock-external
+          driver: generic-cli
+          command: node
+          args:
+            - "./examples/06-mock-external-agent/mock-cli-agent.mjs"
+            - "--mode"
+            - "ok"
+            - "--task"
+            - "{{task}}"
+          readOnly: true
+  - id: plugin-manager
+  - id: cli-tui
+
+registry:
+  manifests:
+    - "./configs/plugin-registry.json"
+  maxPermissionTier: full

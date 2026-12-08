@@ -1,0 +1,1335 @@
+/**
+ * LinEDA - 嘉立创EDA专业版官方两阶段客户端实例化器 (instantiator)
+ *
+ * 对齐嘉立创官方 `easyeda-eprj3-skill` (2.x) 架构：
+ * - 不再手拼空壳 `SYMBOL` / 无丝印裸焊盘 `FOOTPRINT`，而是交由真实客户端完成官方器件实例化：
+ *   - 骨架落盘：写入标准 `.eprj3`、`<sch>.ecfg`/`.evar`、A4 图框与 `port`、以及完整层栈/规则/板框 `.epcb2`；
+ *   - Session 1：`sch_SourcePrimitiveComponent.add` 放置官方系统库真符号 -> `addNetFlag` 放置电源/地 -> `sch_SourcePrimitiveWire.add` 连线并保存；
+ *   - Session 2：打开全部原理图页等待网表就绪 -> `pcb_Document.importChanges(sch.uuid, true)` 自动生成带完整丝印/位号/3D 模型的真实封装与焊盘网表 -> `pcb_PrimitiveComponent.modify` 精准定位 -> 写入显式走线/散热过孔 -> `updateAttribute` 规范位号/型号文字位置 -> `MARK_NC` 标注无连接引脚 -> 保存并清理空壳记录。
+ */
+
+import { readdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import type {
+  BoundingBox2D,
+  DesignSpec,
+  EdaLibraryDeviceGeometry,
+  EdaLibraryService,
+  Eprj3BuildOptions,
+  JlcCliService
+} from "../../contracts/services/eda.ts";
+import {
+  buildClientSkeletonProject,
+  computeSchAttrPositions,
+  formatCleanDisplayName,
+  resolveNonOverlappingSchAttrs,
+  type SchAttrItemForAvoidance,
+  type WrittenSkeletonInfo
+} from "../design/project-builder.ts";
+import { resolveSymbolPins } from "../design/presets.ts";
+import { appendRecordsToDocument } from "../eprj3/log-codec.ts";
+import { buildAttrIndex, getAttrString, loadEprj3Project } from "../eprj3/project-loader.ts";
+import { computeBBox, roundCoord, sheetPoint, symbolPinToSheet } from "../eprj3/units.ts";
+
+const READY_HELPER = `
+async function waitReady() {
+  try { await eda.dmt_Project.waitForReady(); } catch (e) {}
+}
+async function pagesOf() {
+  await waitReady();
+  let p = await eda.dmt_Schematic.getAllSchematicPagesInfo();
+  for (let i = 0; i < 40 && (!Array.isArray(p) || !p.length); i += 1) {
+    await new Promise((r) => setTimeout(r, 750));
+    p = await eda.dmt_Schematic.getAllSchematicPagesInfo();
+  }
+  return Array.isArray(p) ? p : [];
+}
+async function schsOf() {
+  await waitReady();
+  let s = await eda.dmt_Schematic.getAllSchematicsInfo();
+  for (let i = 0; i < 40 && (!Array.isArray(s) || !s.length); i += 1) {
+    await new Promise((r) => setTimeout(r, 750));
+    s = await eda.dmt_Schematic.getAllSchematicsInfo();
+  }
+  return Array.isArray(s) ? s : [];
+}
+async function pcbsOf() {
+  await waitReady();
+  let p = await eda.dmt_Pcb.getAllPcbsInfo();
+  for (let i = 0; i < 40 && (!Array.isArray(p) || !p.length); i += 1) {
+    await new Promise((r) => setTimeout(r, 750));
+    p = await eda.dmt_Pcb.getAllPcbsInfo();
+  }
+  return Array.isArray(p) ? p : [];
+}
+`;
+
+const PLACE_SYMBOLS_SCRIPT = `
+${READY_HELPER}
+const plan = __CLI__.args.plan;
+const out = { symbols: [] };
+const pages = await pagesOf();
+const schs = await schsOf();
+if (!schs.length || !pages.length) {
+  throw new Error("未在骨架工程中找到原理图或图页");
+}
+const projectId = schs[0].parentProjectUuid;
+const sys = await eda.lib_LibrariesList.getSystemLibraryUuid();
+for (const s of plan.sch || []) {
+  const page = pages.find((p) => p.name === s.pageName) || pages[0];
+  const sch = schs.find((x) => x.name === s.schematicName) || schs[0];
+  try {
+    const r = await eda.sch_SourcePrimitiveComponent.add({
+      projectId,
+      schematicName: sch.name,
+      pageName: page.name,
+      libraryUuid: s.libraryUuid || sys,
+      name: s.deviceName,
+      ...(s.subPartName ? { subPartName: s.subPartName } : {}),
+      x: s.x,
+      y: s.y,
+      designator: s.designator,
+      rotation: s.rotation || 0
+    });
+    const ok = !!(r && r.ok !== false);
+    out.symbols.push({
+      ref: s.designator,
+      ok,
+      id: r && (r.primitiveId || (r.value && r.value.primitiveId)),
+      ...(ok ? {} : { error: r && r.error ? String(r.error.message || r.error) : "add failed" })
+    });
+  } catch (e) {
+    out.symbols.push({ ref: s.designator, ok: false, error: String((e && e.message) || e) });
+  }
+}
+await eda.sch_Document.save().catch(() => {});
+await new Promise((r) => setTimeout(r, 500));
+return out;
+`;
+
+const ADD_FLAGS_SCRIPT = `
+${READY_HELPER}
+const plan = __CLI__.args.plan;
+const schs = await schsOf();
+const projectId = schs[0].parentProjectUuid;
+const sch = schs.find((x) => x.name === plan.schematicName) || schs[0];
+const out = { flags: [] };
+for (const f of plan.flags || []) {
+  try {
+    const r = await eda.sch_SourcePrimitiveComponent.addNetFlag({
+      projectId,
+      schematicName: sch.name,
+      pageName: f.pageName,
+      type: f.type || "Power",
+      net: f.net,
+      x: f.x,
+      y: f.y,
+      rotation: f.rotation || 0
+    });
+    const ok = !!(r && r.ok !== false);
+    out.flags.push({
+      net: f.net,
+      ok,
+      id: r && r.value && r.value.primitiveId,
+      ...(ok ? {} : { error: r && r.error ? String(r.error.message || r.error) : "addNetFlag failed" })
+    });
+  } catch (e) {
+    out.flags.push({ net: f.net, ok: false, error: String((e && e.message) || e) });
+  }
+}
+await eda.sch_Document.save().catch(() => {});
+await new Promise((r) => setTimeout(r, 500));
+return out;
+`;
+
+const DRAW_WIRES_SCRIPT = `
+${READY_HELPER}
+const plan = __CLI__.args.plan;
+const schs = await schsOf();
+const projectId = schs[0].parentProjectUuid;
+const sch = schs.find((x) => x.name === plan.schematicName) || schs[0];
+const out = { wires: [] };
+for (const w of plan.wires || []) {
+  const line = Array.isArray(w.points) ? w.points : [];
+  if (line.length < 2) continue;
+  try {
+    const opts = { projectId, schematicName: sch.name, pageName: w.pageName, line };
+    // 始终传递 opts.net 确保嘉立创 4.1.126 网表引擎 100% 绑定网络名（绝不产生 $1N* 碎片网），
+    // 重复导线标签的隐藏交由 Session 1 落盘后的 polishClientSchematicAfterSession1 将 ATTR.valueVisible 置 false。
+    if (w.net) opts.net = w.net;
+    const r = await eda.sch_SourcePrimitiveWire.add(opts);
+    const wid = r && r.value && r.value.primitiveId;
+    const ok = !!(r && r.ok !== false);
+    out.wires.push({
+      net: w.net || "",
+      ok,
+      id: wid,
+      hideLabel: Boolean(w.hideLabel),
+      ...(ok ? {} : { error: r && r.error ? String(r.error.message || r.error) : "wire add failed" })
+    });
+  } catch (e) {
+    out.wires.push({ net: w.net || "", ok: false, error: String((e && e.message) || e) });
+  }
+}
+await eda.sch_Document.save().catch(() => {});
+await new Promise((r) => setTimeout(r, 500));
+return out;
+`;
+
+const IMPORT_PCB_SCRIPT = `
+${READY_HELPER}
+const plan = __CLI__.args.plan;
+const out = { imported: false, schematicParts: 0, created: 0, missing: [], anonNets: [], importError: null };
+
+const pages = await pagesOf();
+for (const p of pages) {
+  await eda.dmt_EditorControl.openDocument(p.uuid);
+  await new Promise((r) => setTimeout(r, 400));
+}
+if (pages.length) {
+  await eda.dmt_EditorControl.openDocument(pages[pages.length - 1].uuid);
+}
+await new Promise((r) => setTimeout(r, 900));
+
+for (let i = 0; i < 20; i += 1) {
+  try {
+    const f = await eda.sch_ManufactureData.getNetlistFile("sch", "JLCEDA");
+    if (f) {
+      const raw = JSON.parse(await f.text());
+      const refs = new Set(
+        Object.values(raw.components || {})
+          .map((c) => c && c.props && c.props.Designator)
+          .filter(Boolean)
+      );
+      const anon = new Set();
+      for (const c of Object.values(raw.components || {})) {
+        for (const pin of Object.values((c && c.pinInfoMap) || {})) {
+          const n = pin && pin.net ? String(pin.net) : "";
+          if (/^\\$\\d+N\\d+$/i.test(n)) anon.add(n);
+        }
+      }
+      out.anonNets = Array.from(anon);
+      out.schematicParts = refs.size;
+      if (refs.size >= (plan.expectedParts || 0)) break;
+    }
+  } catch (e) {}
+  await new Promise((r) => setTimeout(r, 700));
+}
+
+const pcbs = await pcbsOf();
+if (!pcbs.length) throw new Error("未在工程中找到 PCB 文档");
+if (pcbs.length > 1) {
+  throw new Error("检测到重复 PCB 文档节点（数量=" + pcbs.length + "），请检查 .eprj3 清单是否存在 UUID 冲突");
+}
+const pcbTab = await eda.dmt_EditorControl.openDocument(pcbs[0].uuid);
+if (pcbTab && typeof eda.dmt_EditorControl.waitForDocumentReady === "function") {
+  await eda.dmt_EditorControl.waitForDocumentReady(pcbTab).catch(() => {});
+}
+await new Promise((r) => setTimeout(r, 1400));
+out.pcbOpened = true;
+
+const schs = await schsOf();
+const sch = schs.find((x) => x.name === plan.schematicName) || schs[0];
+try {
+  out.imported = Boolean(await eda.pcb_Document.importChanges(sch.uuid, true));
+} catch (e) {
+  out.importError = String((e && e.message) || e);
+}
+await new Promise((r) => setTimeout(r, 1200));
+
+const pollMissing = async (ms) => {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const all = await eda.pcb_PrimitiveComponent.getAll();
+    const have = new Set(
+      (all || [])
+        .map((c) => (c && typeof c.getState_Designator === "function" ? String(c.getState_Designator()) : ""))
+        .filter(Boolean)
+    );
+    out.missing = (plan.designators || []).filter((d) => !have.has(String(d)));
+    if (!out.missing.length || Date.now() > deadline) break;
+    await new Promise((r) => setTimeout(r, 600));
+  }
+};
+await pollMissing(20000);
+if (out.missing.length > 0) {
+  await new Promise((r) => setTimeout(r, 1500));
+  try {
+    out.imported = Boolean(await eda.pcb_Document.importChanges(sch.uuid, true));
+  } catch (e) {}
+  await new Promise((r) => setTimeout(r, 1200));
+  await pollMissing(10000);
+}
+out.created = (plan.designators || []).length - out.missing.length;
+await eda.pcb_Document.save().catch(() => {});
+return out;
+`;
+
+const MOVE_FOOTPRINTS_SCRIPT = `
+${READY_HELPER}
+const pcbs = await pcbsOf();
+await eda.dmt_EditorControl.openDocument(pcbs[0].uuid);
+await new Promise((r) => setTimeout(r, 700));
+const comps = await eda.pcb_PrimitiveComponent.getAll();
+const byRef = new Map();
+for (const c of comps || []) {
+  const ref = c && typeof c.getState_Designator === "function" ? c.getState_Designator() : null;
+  if (ref) byRef.set(String(ref), c);
+}
+const out = { moved: 0, failed: [] };
+for (const p of __CLI__.args.moves || []) {
+  const c = byRef.get(String(p.designator));
+  const id = c && typeof c.getState_PrimitiveId === "function" ? c.getState_PrimitiveId() : null;
+  if (!id) {
+    out.failed.push({ ref: p.designator, error: "not in PCB after importChanges" });
+    continue;
+  }
+  try {
+    const patch = { x: p.x, y: p.y, rotation: p.rotation || 0 };
+    if (p.layer === "bottom") patch.layerId = 2;
+    await eda.pcb_PrimitiveComponent.modify(id, patch);
+    out.moved += 1;
+  } catch (e) {
+    out.failed.push({ ref: p.designator, error: String((e && e.message) || e) });
+  }
+}
+await eda.pcb_Document.save().catch(() => {});
+return out;
+`;
+
+const ADD_PCB_GEOM_SCRIPT = `
+${READY_HELPER}
+const pcbs = await pcbsOf();
+await eda.dmt_EditorControl.openDocument(pcbs[0].uuid);
+await new Promise((r) => setTimeout(r, 500));
+const out = { tracks: 0, vias: 0, errors: [] };
+for (const t of __CLI__.args.tracks || []) {
+  try {
+    await eda.pcb_PrimitiveLine.create(t.net, t.layerId, t.x1, t.y1, t.x2, t.y2, t.width);
+    out.tracks += 1;
+  } catch (e) {
+    out.errors.push("track(" + t.net + "): " + String((e && e.message) || e));
+  }
+}
+for (const v of __CLI__.args.vias || []) {
+  try {
+    await eda.pcb_PrimitiveVia.create(v.net, v.x, v.y, v.hole, v.diameter);
+    out.vias += 1;
+  } catch (e) {
+    out.errors.push("via(" + v.net + "): " + String((e && e.message) || e));
+  }
+}
+await eda.pcb_Document.save().catch(() => {});
+return out;
+`;
+
+const UPDATE_ATTRS_SCRIPT = `
+${READY_HELPER}
+const plan = __CLI__.args.plan;
+const pages = await pagesOf();
+const schs = await schsOf();
+const projectId = schs[0].parentProjectUuid;
+const sch = schs.find((x) => x.name === plan.schematicName) || schs[0];
+const out = { updated: 0, failed: [] };
+// 显式切回目标原理图页，确保 sch_Document.save() 持久化而非误存 PCB 页
+const openedPages = new Set();
+for (const a of plan.attrs || []) {
+  try {
+    if (!openedPages.has(a.pageName)) {
+      const page = pages.find((p) => p.name === a.pageName) || pages[0];
+      if (page) {
+        await eda.dmt_EditorControl.openDocument(page.uuid).catch(() => {});
+        await new Promise((r) => setTimeout(r, 400));
+      }
+      openedPages.add(a.pageName);
+    }
+    const g = await eda.sch_SourcePrimitiveComponent.get({
+      projectId,
+      schematicName: sch.name,
+      pageName: a.pageName,
+      designator: a.designator
+    });
+    const detail = g && g.ok !== false ? (g.value || g) : null;
+    const id = detail && (detail.primitiveId || detail.id);
+    if (!id) {
+      out.failed.push({ ref: a.designator, key: a.key, error: "component not found" });
+      continue;
+    }
+    const payload = {
+      projectId,
+      schematicName: sch.name,
+      pageName: a.pageName,
+      primitiveId: id,
+      key: a.key,
+      x: a.x,
+      y: a.y,
+      rotation: 0,
+      valueVisible: true
+    };
+    if (typeof a.value === "string" && a.value.trim() !== "") {
+      payload.value = a.value;
+    }
+    const r = await eda.sch_SourcePrimitiveComponent.updateAttribute(payload);
+    if (r && r.ok !== false) out.updated += 1;
+    else out.failed.push({ ref: a.designator, key: a.key, error: "updateAttribute failed" });
+  } catch (e) {
+    out.failed.push({ ref: a.designator, key: a.key, error: String((e && e.message) || e) });
+  }
+}
+await eda.sch_Document.save().catch(() => {});
+await new Promise((r) => setTimeout(r, 500));
+return out;
+`;
+
+const MARK_NC_SCRIPT = `
+${READY_HELPER}
+const plan = __CLI__.args.plan;
+const pages = await pagesOf();
+const out = { marked: 0, failed: [] };
+if (!plan.items || !plan.items.length) return out;
+if (!eda.sch_PrimitivePin || typeof eda.sch_PrimitivePin.modify !== "function") {
+  out.failed.push({ ref: "*", error: "sch_PrimitivePin.modify unavailable" });
+  return out;
+}
+const byPage = new Map();
+for (const it of plan.items) {
+  const k = it.pageName || (pages[0] && pages[0].name) || "P1";
+  if (!byPage.has(k)) byPage.set(k, []);
+  byPage.get(k).push(it);
+}
+for (const [pageName, items] of byPage) {
+  const page = pages.find((p) => p.name === pageName) || pages[0];
+  if (!page) continue;
+  await eda.dmt_EditorControl.openDocument(page.uuid);
+  await new Promise((r) => setTimeout(r, 1000));
+  let comps = [];
+  for (let i = 0; i < 15 && !comps.length; i += 1) {
+    try { comps = await eda.sch_PrimitiveComponent.getAll(); } catch (e) { comps = []; }
+    if (!comps.length) await new Promise((r) => setTimeout(r, 500));
+  }
+  for (const it of items) {
+    const comp = comps.find((c) => {
+      const d = c && typeof c.getState_Designator === "function" ? String(c.getState_Designator()) : "";
+      return d === it.designator || d.startsWith(it.designator + ".");
+    });
+    const id = comp && (typeof comp.getState_PrimitiveId === "function" ? comp.getState_PrimitiveId() : comp.primitiveId);
+    if (!id) {
+      out.failed.push({ ref: it.designator, error: "component not found" });
+      continue;
+    }
+    const pins = await eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(id).catch(() => []);
+    for (const num of it.pins || []) {
+      const pin = (pins || []).find((p) => String(p.pinNumber) === String(num));
+      if (!pin || !pin.primitiveId) {
+        out.failed.push({ ref: it.designator, pin: String(num), error: "pin not found" });
+        continue;
+      }
+      try {
+        await eda.sch_PrimitivePin.modify(pin.primitiveId, { noConnected: true });
+        out.marked += 1;
+      } catch (e) {
+        out.failed.push({ ref: it.designator, pin: String(num), error: String((e && e.message) || e) });
+      }
+    }
+  }
+}
+await eda.sch_Document.save().catch(() => {});
+await new Promise((r) => setTimeout(r, 500));
+return out;
+`;
+
+/** 将长数组按 JSON 字符长度分片，规避 Windows 命令行 `--args` 长度限制 */
+function chunkByJsonSize<T>(items: readonly T[], budget = 9000): T[][] {
+  const chunks: T[][] = [];
+  let current: T[] = [];
+  let size = 2;
+  for (const item of items) {
+    const len = JSON.stringify(item).length;
+    if (current.length > 0 && size + len > budget) {
+      chunks.push(current);
+      current = [];
+      size = 2;
+    }
+    current.push(item);
+    size += len + 1;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
+const EMPTY_SHELL_TYPES = new Set(["COMPONENT", "ATTR", "PAD_NET", "RULE_SELECTOR"]);
+
+/** 清理嘉立创客户端在 `.epcb2` 删除/重写后残留的空壳记录，避免离线解析读到幽灵焊盘 */
+export async function stripEmptyShells(projectDir: string): Promise<number> {
+  let removed = 0;
+  const visit = async (dir: string): Promise<void> => {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) {
+        await visit(full);
+        continue;
+      }
+      if (!/\.epcb2$/i.test(ent.name)) continue;
+      const raw = await readFile(full, "utf-8");
+      const lines = raw.split(/\r?\n/);
+      const kept: string[] = [];
+      for (const line of lines) {
+        const sep = line.indexOf("||");
+        if (sep > 0) {
+          try {
+            const head = JSON.parse(line.slice(0, sep)) as { type?: unknown };
+            const body = line.slice(sep + 2);
+            if (typeof head.type === "string" && EMPTY_SHELL_TYPES.has(head.type) && /^(\{\})?\|*$/.test(body)) {
+              removed += 1;
+              continue;
+            }
+          } catch {
+            // 非 JSON 记录头，原样保留
+          }
+        }
+        kept.push(line);
+      }
+      if (kept.length !== lines.length) {
+        await writeFile(full, kept.join("\n"), "utf-8");
+      }
+    }
+  };
+  await visit(projectDir);
+  return removed;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export interface ClientInstantiationResult {
+  readonly ok: boolean;
+  readonly skeleton?: WrittenSkeletonInfo | undefined;
+  readonly notes: readonly string[];
+  readonly fallbackReason?: string | undefined;
+}
+
+/** 为 DesignSpec 中所有器件解析官方系统库元信息（命中缓存零耗时，未命中则批量解析） */
+export async function resolveSpecDevicesFromLibrary(
+  spec: DesignSpec,
+  library: EdaLibraryService
+): Promise<{
+  readonly resolvedByRef: ReadonlyMap<string, EdaLibraryDeviceGeometry>;
+  readonly unresolvedRefs: readonly string[];
+}> {
+  const resolvedByRef = new Map<string, EdaLibraryDeviceGeometry>();
+  const pending: { readonly ref: string; readonly lcsc?: string; readonly name?: string }[] = [];
+
+  for (const comp of spec.components) {
+    const lcsc = comp.lcsc?.trim();
+    const device = comp.device?.trim();
+    const cached =
+      library.getCachedGeometry?.({ ...(lcsc ? { lcsc } : {}), ...(device ? { name: device } : {}) }) ??
+      (lcsc ? library.getCachedGeometry?.({ lcsc }) : undefined) ??
+      (device ? library.getCachedGeometry?.({ name: device }) : undefined);
+    if (cached) {
+      resolvedByRef.set(comp.ref, cached);
+      continue;
+    }
+    if (lcsc || device) {
+      pending.push({ ref: comp.ref, ...(lcsc ? { lcsc } : {}), ...(device ? { name: device } : {}) });
+    }
+  }
+
+  if (pending.length > 0) {
+    // 按 (lcsc|name) 去重后批量解析
+    const uniqueKeyToQuery = new Map<string, { readonly lcsc?: string; readonly name?: string }>();
+    for (const p of pending) {
+      const k = `${p.lcsc ?? ""}::${p.name ?? ""}`;
+      if (!uniqueKeyToQuery.has(k)) {
+        uniqueKeyToQuery.set(k, { ...(p.lcsc ? { lcsc: p.lcsc } : {}), ...(p.name ? { name: p.name } : {}) });
+      }
+    }
+    const queries = [...uniqueKeyToQuery.values()];
+    const byKey = new Map<string, EdaLibraryDeviceGeometry>();
+    if (library.resolveDeviceGeometries) {
+      // 每次批量最多 16 颗
+      for (let i = 0; i < queries.length; i += 16) {
+        const batch = queries.slice(i, i + 16);
+        const entries = await library.resolveDeviceGeometries(batch);
+        for (const ent of entries) {
+          if (ent.ok && ent.geometry) {
+            const k = `${ent.query.lcsc ?? ""}::${ent.query.name ?? ""}`;
+            byKey.set(k, ent.geometry);
+          }
+        }
+      }
+    } else {
+      for (const q of queries) {
+        try {
+          const geom = await library.resolveDeviceGeometry(q);
+          byKey.set(`${q.lcsc ?? ""}::${q.name ?? ""}`, geom);
+        } catch {
+          // 忽略单颗解析失败，在 unresolvedRefs 中统一汇报
+        }
+      }
+    }
+    for (const p of pending) {
+      const k = `${p.lcsc ?? ""}::${p.name ?? ""}`;
+      const geom = byKey.get(k);
+      if (geom) {
+        resolvedByRef.set(p.ref, geom);
+      }
+    }
+  }
+
+  const unresolvedRefs = spec.components
+    .filter((c) => !resolvedByRef.has(c.ref))
+    .map((c) => c.ref);
+
+  return { resolvedByRef, unresolvedRefs };
+}
+
+/** 始终使用独立无头会话执行（绝不附着未刷新的可见桌面窗口，避免两阶段重载失效或旧窗口保存冲掉新工程） */
+async function runIsolatedHeadless<T>(
+  cli: JlcCliService,
+  projectDir: string,
+  fn: (session: { readonly sessionId: string }) => Promise<T>
+): Promise<T> {
+  const session = await cli.openHeadlessSession(projectDir);
+  try {
+    return await fn(session);
+  } finally {
+    await cli.closeSession(session.sessionId).catch(() => {});
+  }
+}
+
+/**
+ * 通过嘉立创EDA专业版客户端执行官方两阶段实例化（真符号、真封装、真丝印、3D 模型与官方网表）。
+ */
+export async function instantiateDesignInClient(params: {
+  readonly cli: JlcCliService;
+  readonly library: EdaLibraryService;
+  readonly workspaceRoot: string;
+  readonly spec: DesignSpec;
+  readonly options: Eprj3BuildOptions;
+  readonly resolvedByRef?: ReadonlyMap<string, EdaLibraryDeviceGeometry> | undefined;
+}): Promise<ClientInstantiationResult> {
+  const { cli, library, workspaceRoot, spec, options } = params;
+  const notes: string[] = [];
+
+  // 1. 解析并确认所有器件均绑定嘉立创官方系统库器件
+  let resolvedByRef = params.resolvedByRef;
+  if (!resolvedByRef) {
+    const res = await resolveSpecDevicesFromLibrary(spec, library);
+    if (res.unresolvedRefs.length > 0) {
+      return {
+        ok: false,
+        notes,
+        fallbackReason: `器件 ${res.unresolvedRefs.join(", ")} 未绑定有效嘉立创官方库型号/LCSC 编号，无法执行官方客户端实例化`
+      };
+    }
+    resolvedByRef = res.resolvedByRef;
+  } else {
+    const missing = spec.components.filter((c) => !resolvedByRef!.has(c.ref)).map((c) => c.ref);
+    if (missing.length > 0) {
+      return {
+        ok: false,
+        notes,
+        fallbackReason: `器件 ${missing.join(", ")} 缺少官方库解析结果`
+      };
+    }
+  }
+
+  // 2. 落盘标准骨架工程（含 A4 图框、port、完整层栈/规则/板框，无空壳占位器件）
+  const skeleton = await buildClientSkeletonProject(workspaceRoot, spec, options);
+  const defaultSheet = skeleton.sheetNames[0] ?? "P1";
+  const compByRef = new Map(spec.components.map((c) => [c.ref, c]));
+
+  // 构造符号放置计划
+  const schItems = spec.sch.place.map((p) => {
+    const geom = resolvedByRef!.get(p.ref)!;
+    return {
+      pageName: p.sheet ?? defaultSheet,
+      schematicName: skeleton.schematicTitle,
+      libraryUuid: geom.device.libraryUuid,
+      deviceName: geom.device.name,
+      designator: p.ref,
+      x: roundCoord(p.x, 2),
+      y: roundCoord(p.y, 2),
+      rotation: roundCoord(p.rotation ?? 0, 2)
+    };
+  });
+
+  // 构造 Power/Ground 旗标计划（port 已随骨架落盘）
+  const flagItems = (spec.sch.flags ?? [])
+    .filter((f) => f.kind !== "port")
+    .map((f) => ({
+      pageName: f.sheet ?? defaultSheet,
+      type: f.kind === "ground" ? "Ground" : "Power",
+      net: f.net,
+      x: roundCoord(f.x, 2),
+      y: roundCoord(f.y, 2),
+      rotation: roundCoord(f.rotation ?? 0, 2)
+    }));
+
+  // 按页对同网导线进行端点连通分量划分：
+  // - 连通分量已接同网 Power/Ground/Port 旗标 -> 所有导线隐藏标签（不传 net，依靠旗标自动继承网络，杜绝重复打印）
+  // - 无旗标信号网 -> 仅在该连通分量最长的一条主干导线上显示 1 次网络标签，其余分支隐藏，杜绝同一网络多处压字
+  const pointOnWireSeg = (
+    px: number,
+    py: number,
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number
+  ): boolean => {
+    if (
+      px < Math.min(x1, x2) - 0.5 ||
+      px > Math.max(x1, x2) + 0.5 ||
+      py < Math.min(y1, y2) - 0.5 ||
+      py > Math.max(y1, y2) + 0.5
+    ) {
+      return false;
+    }
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-6) return Math.hypot(px - x1, py - y1) <= 0.5;
+    return Math.abs((px - x1) * dy - (py - y1) * dx) / len <= 0.5;
+  };
+
+  // 先将所有导线在 T 型交点（含同网导线端点、旗标坐标、器件引脚坐标）处拆分为严格端点相接的子段，
+  // 确保嘉立创 sch_SourcePrimitiveWire.add 100% 识别电气连通。
+  const splitPtsByPageNet = new Map<string, (readonly [number, number])[]>();
+  const addSplitPt = (pageName: string, net: string, x: number, y: number): void => {
+    const k = `${pageName}::${net}`;
+    const list = splitPtsByPageNet.get(k) ?? [];
+    list.push([roundCoord(x, 2), roundCoord(y, 2)]);
+    splitPtsByPageNet.set(k, list);
+  };
+  for (const w of spec.sch.wires) {
+    if (w.points.length < 2 || !w.net) continue;
+    const pageName = w.sheet ?? defaultSheet;
+    for (const [x, y] of w.points) addSplitPt(pageName, w.net, x, y);
+  }
+  for (const f of spec.sch.flags ?? []) {
+    addSplitPt(f.sheet ?? defaultSheet, f.net, f.x, f.y);
+  }
+  const pinPtsByPage = new Map<string, (readonly [number, number])[]>();
+  for (const p of spec.sch.place) {
+    const comp = compByRef.get(p.ref);
+    if (!comp) continue;
+    const geom = resolvedByRef.get(p.ref);
+    const pins = geom?.pins.length ? geom.pins : resolveSymbolPins(comp.symbol, comp.customPins);
+    const pageName = p.sheet ?? defaultSheet;
+    const origin = sheetPoint(p.x, p.y);
+    const list = pinPtsByPage.get(pageName) ?? [];
+    for (const pin of pins) {
+      const abs = symbolPinToSheet(origin, sheetPoint(pin.x, pin.y), p.rotation ?? 0, p.isMirror === true);
+      list.push([roundCoord(abs.x, 2), roundCoord(abs.y, 2)]);
+    }
+    pinPtsByPage.set(pageName, list);
+  }
+
+  const splitSegment = (
+    pageName: string,
+    net: string | undefined,
+    a: readonly [number, number],
+    b: readonly [number, number]
+  ): (readonly [readonly [number, number], readonly [number, number]])[] => {
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const len = Math.hypot(dx, dy);
+    if (len < 0.1) return [];
+    const candidates: (readonly [number, number])[] = [
+      ...(net ? splitPtsByPageNet.get(`${pageName}::${net}`) ?? [] : []),
+      ...(pinPtsByPage.get(pageName) ?? [])
+    ];
+    const cuts: { readonly t: number; readonly pt: readonly [number, number] }[] = [];
+    for (const [px, py] of candidates) {
+      if (!pointOnWireSeg(px, py, a[0], a[1], b[0], b[1])) continue;
+      const t = ((px - a[0]) * dx + (py - a[1]) * dy) / (len * len);
+      if (t * len > 0.5 && (1 - t) * len > 0.5) {
+        cuts.push({ t, pt: [roundCoord(a[0] + dx * t, 2), roundCoord(a[1] + dy * t, 2)] });
+      }
+    }
+    if (cuts.length === 0) return [[a, b]];
+    cuts.sort((u, v) => u.t - v.t);
+    const ordered: (readonly [number, number])[] = [a];
+    for (const c of cuts) {
+      const prev = ordered[ordered.length - 1]!;
+      if (Math.hypot(c.pt[0] - prev[0], c.pt[1] - prev[1]) > 0.5) {
+        ordered.push(c.pt);
+      }
+    }
+    const last = ordered[ordered.length - 1]!;
+    if (Math.hypot(b[0] - last[0], b[1] - last[1]) > 0.5) {
+      ordered.push(b);
+    }
+    const segs: (readonly [readonly [number, number], readonly [number, number]])[] = [];
+    for (let i = 0; i + 1 < ordered.length; i += 1) {
+      segs.push([ordered[i]!, ordered[i + 1]!]);
+    }
+    return segs;
+  };
+
+  const validWires: {
+    readonly idx: number;
+    readonly pageName: string;
+    readonly net?: string | undefined;
+    readonly points: readonly (readonly [number, number])[];
+    readonly totalLen: number;
+  }[] = [];
+  const seenSegKey = new Set<string>();
+  for (const w of spec.sch.wires) {
+    if (w.points.length < 2) continue;
+    const pageName = w.sheet ?? defaultSheet;
+    const pts = w.points.map(([x, y]) => [roundCoord(x, 2), roundCoord(y, 2)] as const);
+    // 仅在真正发生 T 型交点切分时拆分，无分支折线保持单条 WIRE（避免同一条 BOOT/FB 折线被拆成 4 段产生多标签）
+    const chainPts: (readonly [number, number])[] = [pts[0]!];
+    let hasInteriorSplit = false;
+    for (let i = 0; i + 1 < pts.length; i += 1) {
+      const subSegs = splitSegment(pageName, w.net, pts[i]!, pts[i + 1]!);
+      if (subSegs.length > 1) hasInteriorSplit = true;
+      for (const [, sb] of subSegs) {
+        chainPts.push(sb);
+      }
+    }
+    if (!hasInteriorSplit && chainPts.length >= 2) {
+      let totalLen = 0;
+      for (let i = 0; i + 1 < chainPts.length; i += 1) {
+        totalLen += Math.hypot(
+          chainPts[i + 1]![0] - chainPts[i]![0],
+          chainPts[i + 1]![1] - chainPts[i]![1]
+        );
+      }
+      validWires.push({
+        idx: validWires.length,
+        pageName,
+        net: w.net,
+        points: chainPts,
+        totalLen
+      });
+    } else {
+      for (let i = 0; i + 1 < chainPts.length; i += 1) {
+        const sa = chainPts[i]!;
+        const sb = chainPts[i + 1]!;
+        const k1 = `${pageName}|${w.net ?? ""}|${sa[0]},${sa[1]}-${sb[0]},${sb[1]}`;
+        const k2 = `${pageName}|${w.net ?? ""}|${sb[0]},${sb[1]}-${sa[0]},${sa[1]}`;
+        if (seenSegKey.has(k1) || seenSegKey.has(k2)) continue;
+        seenSegKey.add(k1);
+        validWires.push({
+          idx: validWires.length,
+          pageName,
+          net: w.net,
+          points: [sa, sb],
+          totalLen: Math.hypot(sb[0] - sa[0], sb[1] - sa[1])
+        });
+      }
+    }
+  }
+
+  const wireParent = validWires.map((_, i) => i);
+  const findWire = (i: number): number => {
+    let cur = i;
+    while (wireParent[cur] !== cur) cur = wireParent[cur]!;
+    wireParent[i] = cur;
+    return cur;
+  };
+  const unionWire = (a: number, b: number): void => {
+    const ra = findWire(a);
+    const rb = findWire(b);
+    if (ra !== rb) wireParent[ra] = rb;
+  };
+
+  for (let i = 0; i < validWires.length; i += 1) {
+    const wi = validWires[i]!;
+    for (let j = i + 1; j < validWires.length; j += 1) {
+      const wj = validWires[j]!;
+      if (wi.pageName !== wj.pageName || wi.net !== wj.net) continue;
+      let touches = false;
+      for (const [px, py] of wi.points) {
+        for (const [qx, qy] of wj.points) {
+          if (Math.hypot(px - qx, py - qy) <= 0.5) {
+            touches = true;
+            break;
+          }
+        }
+        if (touches) break;
+      }
+      if (touches) unionWire(i, j);
+    }
+  }
+
+  // 仅当连通分量端点接触同网旗标/端口时，在 Session 1 后置将导线重复可见标签隐藏（ATTR.value 仍保留完好网络名）
+  const compHasFlag = new Set<number>();
+  for (let i = 0; i < validWires.length; i += 1) {
+    const wi = validWires[i]!;
+    if (!wi.net) continue;
+    for (const f of spec.sch.flags ?? []) {
+      const fPage = f.sheet ?? defaultSheet;
+      if (fPage !== wi.pageName || f.net !== wi.net) continue;
+      for (const [px, py] of wi.points) {
+        if (Math.hypot(f.x - px, f.y - py) <= 0.5) {
+          compHasFlag.add(findWire(i));
+          break;
+        }
+      }
+    }
+  }
+
+  // 每个无旗标信号网连通分量选择最长那一条导线作为唯一可见标签载体
+  const bestLabelWireByComp = new Map<number, number>();
+  for (let i = 0; i < validWires.length; i += 1) {
+    const wi = validWires[i]!;
+    if (!wi.net) continue;
+    const root = findWire(i);
+    if (compHasFlag.has(root)) continue;
+    const prevIdx = bestLabelWireByComp.get(root);
+    if (prevIdx === undefined || wi.totalLen > validWires[prevIdx]!.totalLen) {
+      bestLabelWireByComp.set(root, i);
+    }
+  }
+
+  const wireItems = validWires.map((w, i) => {
+    const root = findWire(i);
+    const hideLabel = !w.net || compHasFlag.has(root) || bestLabelWireByComp.get(root) !== i;
+    return {
+      pageName: w.pageName,
+      ...(w.net ? { net: w.net } : {}),
+      hideLabel,
+      points: w.points
+    };
+  });
+
+  // 预计算无重叠位号/简洁标称值位置（供 Session 1 落盘后原生修正 ATTR，消除 ={Value}/超长料号与重复导线标签）
+  const rawAttrPlan: SchAttrItemForAvoidance[] = [];
+  const obstaclesByPage = new Map<string, BoundingBox2D[]>();
+  for (const p of spec.sch.place) {
+    const comp = compByRef.get(p.ref);
+    if (!comp) continue;
+    const geom = resolvedByRef.get(p.ref);
+    const pins = geom?.pins.length ? geom.pins : resolveSymbolPins(comp.symbol, comp.customPins);
+    const pageName = p.sheet ?? defaultSheet;
+    const origin = sheetPoint(p.x, p.y);
+    const absPins = pins.map((pin) =>
+      symbolPinToSheet(origin, sheetPoint(pin.x, pin.y), p.rotation ?? 0, p.isMirror === true)
+    );
+    const compBox = computeBBox(absPins, origin);
+    const obsList = obstaclesByPage.get(pageName) ?? [];
+    obsList.push(compBox);
+    obstaclesByPage.set(pageName, obsList);
+
+    const pos = computeSchAttrPositions(p.x, p.y, pins, p.rotation ?? 0, geom?.symbolBBox);
+    const cleanName = formatCleanDisplayName(comp.value, geom?.device.name, comp.ref);
+    rawAttrPlan.push({
+      pageName,
+      designator: p.ref,
+      key: "Designator",
+      value: p.ref,
+      x: pos.designator.x,
+      y: pos.designator.y,
+      align: pos.designator.align
+    });
+    rawAttrPlan.push({
+      pageName,
+      designator: p.ref,
+      key: "Name",
+      value: cleanName,
+      x: pos.name.x,
+      y: pos.name.y,
+      align: pos.name.align
+    });
+  }
+  for (const f of spec.sch.flags ?? []) {
+    const pageName = f.sheet ?? defaultSheet;
+    const obsList = obstaclesByPage.get(pageName) ?? [];
+    obsList.push({ minX: f.x - 10, minY: f.y - 10, maxX: f.x + 10, maxY: f.y + 10 });
+    obstaclesByPage.set(pageName, obsList);
+  }
+  const resolvedAttrs = resolveNonOverlappingSchAttrs(rawAttrPlan, obstaclesByPage);
+
+  // 3. Session 1：在官方客户端内放置真符号、电源/地旗标与导线，并保存
+  const hiddenWireIdsByPage = new Map<string, Set<string>>();
+  await runIsolatedHeadless(cli, skeleton.projectDir, async (session) => {
+    for (const chunk of chunkByJsonSize(schItems, 9000)) {
+      const res = await cli.invokeSession(session.sessionId, PLACE_SYMBOLS_SCRIPT, {
+        args: { plan: { sch: chunk } },
+        timeoutMs: 180_000
+      });
+      if (!res.ok) {
+        throw new Error(`Session 1 放置官方符号失败: ${res.error?.message ?? "unknown"}`);
+      }
+      const val = isPlainRecord(res.value) ? res.value : undefined;
+      const syms = Array.isArray(val?.["symbols"]) ? val["symbols"] : [];
+      const failed = syms.filter((s) => isPlainRecord(s) && s["ok"] === false);
+      if (failed.length > 0) {
+        const msg = failed
+          .map((f) => `${String((f as Record<string, unknown>)["ref"])}: ${String((f as Record<string, unknown>)["error"] ?? "failed")}`)
+          .join("; ");
+        throw new Error(`Session 1 部分官方符号放置失败: ${msg}`);
+      }
+    }
+    notes.push(`Session 1 已通过官方系统库放置 ${schItems.length} 颗真实原理图符号`);
+
+    for (const chunk of chunkByJsonSize(flagItems, 9000)) {
+      const res = await cli.invokeSession(session.sessionId, ADD_FLAGS_SCRIPT, {
+        args: { plan: { schematicName: skeleton.schematicTitle, flags: chunk } },
+        timeoutMs: 120_000
+      });
+      if (!res.ok) {
+        notes.push(`警告：部分电源/地旗标放置异常: ${res.error?.message ?? "unknown"}`);
+      }
+    }
+    if (flagItems.length > 0) {
+      notes.push(`Session 1 已放置 ${flagItems.length} 个官方电源/地网络标识`);
+    }
+
+    for (const chunk of chunkByJsonSize(wireItems, 9000)) {
+      const res = await cli.invokeSession(session.sessionId, DRAW_WIRES_SCRIPT, {
+        args: { plan: { schematicName: skeleton.schematicTitle, wires: chunk } },
+        timeoutMs: 120_000
+      });
+      if (!res.ok) {
+        throw new Error(`Session 1 绘制原理图导线失败: ${res.error?.message ?? "unknown"}`);
+      }
+      const val = isPlainRecord(res.value) ? res.value : undefined;
+      const wireRes = Array.isArray(val?.["wires"]) ? val["wires"] : [];
+      for (let wi = 0; wi < wireRes.length; wi += 1) {
+        const wr = wireRes[wi];
+        const src = chunk[wi];
+        if (isPlainRecord(wr) && wr["hideLabel"] === true && typeof wr["id"] === "string" && src) {
+          const set = hiddenWireIdsByPage.get(src.pageName) ?? new Set<string>();
+          set.add(wr["id"]);
+          hiddenWireIdsByPage.set(src.pageName, set);
+        }
+      }
+    }
+    notes.push(`Session 1 已绘制 ${wireItems.length} 条端点对齐原理图导线并保存`);
+  });
+
+  // 3.5 Session 1 后置确定性磁盘修饰（Session 2 打开前生效）：
+  // - 隐藏冗余导线可见标签（保持 ATTR.value = net 完好，零破坏网表）；
+  // - 将器件 Designator / Name / Value 统一规范到简洁标称值与无重叠坐标（彻底消除 ={Value} / ={Manufacturer Part} 与 L005/L008）。
+  try {
+    const loadedAfterS1 = await loadEprj3Project(workspaceRoot, skeleton.projectDir);
+    let hiddenWireLabels = 0;
+    let polishedCompAttrs = 0;
+    const attrByPageRef = new Map<string, Map<string, SchAttrItemForAvoidance>>();
+    for (const a of resolvedAttrs) {
+      const k = `${a.pageName}::${a.designator}`;
+      const m = attrByPageRef.get(k) ?? new Map<string, SchAttrItemForAvoidance>();
+      m.set(a.key, a);
+      attrByPageRef.set(k, m);
+    }
+
+    for (const sheet of loadedAfterS1.sheets) {
+      const attrIndex = buildAttrIndex(sheet.mainDoc);
+      const hiddenWires = hiddenWireIdsByPage.get(sheet.sheetName) ?? new Set<string>();
+      const pending: { readonly type: string; readonly id: string; readonly body: Readonly<Record<string, unknown>> }[] = [];
+
+      // (a) 隐藏非主干/已接旗标导线的重复可见 NET 标签
+      for (const rec of sheet.mainDoc.activeList) {
+        if (rec.type !== "ATTR") continue;
+        const pid = typeof rec.body["parentId"] === "string" ? rec.body["parentId"] : "";
+        const key = typeof rec.body["key"] === "string" ? rec.body["key"] : "";
+        if (hiddenWires.has(pid) && (key === "NET" || key === "Net" || key === "Name")) {
+          if (rec.body["valueVisible"] !== false) {
+            pending.push({
+              type: "ATTR",
+              id: rec.id,
+              body: { ...rec.body, valueVisible: false }
+            });
+            hiddenWireLabels += 1;
+          }
+        }
+      }
+
+      // (b) 规范每个放置器件的 Designator / Name / Value 属性与坐标
+      for (const compRec of sheet.mainDoc.activeList) {
+        if (compRec.type !== "COMPONENT") continue;
+        const ref = getAttrString(attrIndex, compRec.id, "Designator");
+        if (!ref) continue;
+        const planned = attrByPageRef.get(`${sheet.sheetName}::${ref}`);
+        if (!planned) continue;
+        const desPlan = planned.get("Designator");
+        const namePlan = planned.get("Name");
+        const childAttrs = attrIndex.get(compRec.id);
+
+        const desAttr = childAttrs?.get("Designator");
+        if (desAttr && desPlan) {
+          pending.push({
+            type: "ATTR",
+            id: desAttr.id,
+            body: {
+              ...desAttr.body,
+              x: desPlan.x,
+              y: desPlan.y,
+              rotation: 0,
+              valueVisible: true
+            }
+          });
+          polishedCompAttrs += 1;
+        }
+
+        if (namePlan) {
+          const valAttr = childAttrs?.get("Value");
+          if (valAttr) {
+            pending.push({
+              type: "ATTR",
+              id: valAttr.id,
+              body: {
+                ...valAttr.body,
+                value: namePlan.value
+              }
+            });
+          } else {
+            pending.push({
+              type: "ATTR",
+              id: `${compRec.id}_val_clean`,
+              body: {
+                parentId: compRec.id,
+                key: "Value",
+                value: namePlan.value,
+                keyVisible: false,
+                valueVisible: false,
+                yAxisDirection: "up"
+              }
+            });
+          }
+
+          const nameAttr = childAttrs?.get("Name");
+          if (nameAttr) {
+            pending.push({
+              type: "ATTR",
+              id: nameAttr.id,
+              body: {
+                ...nameAttr.body,
+                value: namePlan.value,
+                x: namePlan.x,
+                y: namePlan.y,
+                rotation: 0,
+                valueVisible: true
+              }
+            });
+            polishedCompAttrs += 1;
+          } else {
+            pending.push({
+              type: "ATTR",
+              id: `${compRec.id}_name_clean`,
+              body: {
+                parentId: compRec.id,
+                key: "Name",
+                value: namePlan.value,
+                x: namePlan.x,
+                y: namePlan.y,
+                rotation: 0,
+                keyVisible: false,
+                valueVisible: true,
+                yAxisDirection: "up"
+              }
+            });
+            polishedCompAttrs += 1;
+          }
+        }
+      }
+
+      if (pending.length > 0) {
+        const mainDocIdx = sheet.logFile.documents.indexOf(sheet.mainDoc);
+        if (mainDocIdx >= 0) {
+          const updatedRaw = appendRecordsToDocument(sheet.logFile, mainDocIdx, pending);
+          await writeFile(sheet.absPath, updatedRaw, "utf-8");
+        }
+      }
+    }
+    if (hiddenWireLabels > 0 || polishedCompAttrs > 0) {
+      notes.push(
+        `Session 1 后置已隐藏 ${hiddenWireLabels} 个冗余导线标签并规范 ${polishedCompAttrs} 项器件位号/标称值属性`
+      );
+    }
+  } catch (err: unknown) {
+    notes.push(`警告：Session 1 后置属性修饰异常: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // 4. Session 2：重新加载工程，使客户端网表引擎看见 Session 1 全部器件，执行 importChanges + PCB 定位 + 走线/过孔 + NC 标注
+  const pcbPlan = (spec.pcb?.place ?? []).map((p) => ({
+    designator: p.ref,
+    x: roundCoord(p.xMil, 2),
+    y: roundCoord(p.yMil, 2),
+    rotation: roundCoord(p.angle ?? 0, 2),
+    layer: p.layer ?? "top"
+  }));
+
+  const ncPlan: { readonly pageName: string; readonly designator: string; readonly pins: readonly string[] }[] = [];
+  for (const p of spec.sch.place) {
+    const comp = compByRef.get(p.ref);
+    if (comp?.ncPins && comp.ncPins.length > 0) {
+      ncPlan.push({
+        pageName: p.sheet ?? defaultSheet,
+        designator: comp.ref,
+        pins: [...comp.ncPins]
+      });
+    }
+  }
+
+  const pcbTrackSegs: {
+    readonly net: string;
+    readonly layerId: number;
+    readonly x1: number;
+    readonly y1: number;
+    readonly x2: number;
+    readonly y2: number;
+    readonly width: number;
+  }[] = [];
+  for (const t of spec.pcb?.tracks ?? []) {
+    const layerId = t.layer === "top" ? 1 : t.layer === "bottom" ? 2 : t.layer;
+    for (let i = 0; i + 1 < t.points.length; i += 1) {
+      const [x1, y1] = t.points[i]!;
+      const [x2, y2] = t.points[i + 1]!;
+      pcbTrackSegs.push({
+        net: t.net,
+        layerId,
+        x1: roundCoord(x1, 2),
+        y1: roundCoord(y1, 2),
+        x2: roundCoord(x2, 2),
+        y2: roundCoord(y2, 2),
+        width: roundCoord(t.widthMil, 2)
+      });
+    }
+  }
+
+  const pcbViaItems = (spec.pcb?.vias ?? []).map((v) => ({
+    net: v.net,
+    x: roundCoord(v.xMil, 2),
+    y: roundCoord(v.yMil, 2),
+    hole: roundCoord(v.holeMil, 2),
+    diameter: roundCoord(v.diameterMil, 2)
+  }));
+
+  await runIsolatedHeadless(cli, skeleton.projectDir, async (session) => {
+    if (pcbPlan.length > 0) {
+      const impRes = await cli.invokeSession(session.sessionId, IMPORT_PCB_SCRIPT, {
+        args: {
+          plan: {
+            schematicName: skeleton.schematicTitle,
+            designators: pcbPlan.map((p) => p.designator),
+            expectedParts: pcbPlan.length
+          }
+        },
+        timeoutMs: 180_000
+      });
+      if (!impRes.ok) {
+        throw new Error(`Session 2 原理图导入 PCB 失败: ${impRes.error?.message ?? "unknown"}`);
+      }
+      const impVal = isPlainRecord(impRes.value) ? impRes.value : {};
+      const missing = Array.isArray(impVal["missing"]) ? impVal["missing"] : [];
+      const anonNets = Array.isArray(impVal["anonNets"]) ? impVal["anonNets"] : [];
+      notes.push(
+        `Session 2 importChanges 完成（网表器件 ${String(impVal["schematicParts"] ?? 0)}，已创建封装 ${String(impVal["created"] ?? 0)}/${pcbPlan.length}${missing.length > 0 ? `，缺失: ${missing.join(",")}` : ""}${anonNets.length > 0 ? `，检测到匿名网络: ${anonNets.join(",")}` : ""}）`
+      );
+      if (impVal["importError"]) {
+        throw new Error(`Session 2 importChanges 报错: ${String(impVal["importError"])}`);
+      }
+      if (Number(impVal["created"] ?? 0) === 0) {
+        throw new Error("Session 2 importChanges 未创建任何 PCB 封装（请检查原理图器件是否绑定有效官方封装）");
+      }
+
+      let movedTotal = 0;
+      for (const chunk of chunkByJsonSize(pcbPlan, 9000)) {
+        const mvRes = await cli.invokeSession(session.sessionId, MOVE_FOOTPRINTS_SCRIPT, {
+          args: { moves: chunk },
+          timeoutMs: 120_000
+        });
+        if (mvRes.ok && isPlainRecord(mvRes.value)) {
+          movedTotal += Number(mvRes.value["moved"] ?? 0);
+        }
+      }
+      notes.push(`Session 2 已定位 ${movedTotal}/${pcbPlan.length} 颗官方 PCB 封装（含丝印与 3D 模型）`);
+
+      if (pcbTrackSegs.length > 0 || pcbViaItems.length > 0) {
+        const geomRes = await cli.invokeSession(session.sessionId, ADD_PCB_GEOM_SCRIPT, {
+          args: { tracks: pcbTrackSegs, vias: pcbViaItems },
+          timeoutMs: 120_000
+        });
+        if (geomRes.ok && isPlainRecord(geomRes.value)) {
+          notes.push(
+            `Session 2 已写入 ${String(geomRes.value["tracks"] ?? 0)} 段显式走线与 ${String(geomRes.value["vias"] ?? 0)} 颗过孔`
+          );
+        }
+      }
+    }
+
+    const attrPlan = resolvedAttrs.map((a) => ({
+      pageName: a.pageName,
+      designator: a.designator,
+      key: a.key,
+      ...(a.key === "Name" ? { value: a.value } : {}),
+      x: a.x,
+      y: a.y
+    }));
+    let attrUpdatedTotal = 0;
+    let attrFailedTotal = 0;
+    for (const chunk of chunkByJsonSize(attrPlan, 9000)) {
+      const aRes = await cli.invokeSession(session.sessionId, UPDATE_ATTRS_SCRIPT, {
+        args: { plan: { schematicName: skeleton.schematicTitle, attrs: chunk } },
+        timeoutMs: 120_000
+      });
+      if (aRes.ok && isPlainRecord(aRes.value)) {
+        attrUpdatedTotal += Number(aRes.value["updated"] ?? 0);
+        if (Array.isArray(aRes.value["failed"])) {
+          attrFailedTotal += aRes.value["failed"].length;
+        }
+      }
+    }
+    if (attrUpdatedTotal > 0 || attrFailedTotal > 0) {
+      notes.push(`Session 2 已同步规范 ${attrUpdatedTotal} 项原理图属性（失败 ${attrFailedTotal}）`);
+    }
+
+    if (ncPlan.length > 0) {
+      await cli.invokeSession(session.sessionId, MARK_NC_SCRIPT, {
+        args: { plan: { items: ncPlan } },
+        timeoutMs: 120_000
+      });
+    }
+  });
+
+  // 5. 清理客户端删除/重建封装后残留的空壳记录，并核验 .eprj3 清单无重复工程树节点
+  const shellsRemoved = await stripEmptyShells(skeleton.projectDir);
+  if (shellsRemoved > 0) {
+    notes.push(`已清理 ${shellsRemoved} 条客户端残留空壳记录`);
+  }
+
+  try {
+    const manifestRaw = JSON.parse(await readFile(skeleton.manifestPath, "utf-8")) as unknown;
+    if (isPlainRecord(manifestRaw) && isPlainRecord(manifestRaw["profile"])) {
+      const profile = manifestRaw["profile"];
+      const checkDup = (section: string, nameKey: string): string[] => {
+        const rec = profile[section];
+        if (!isPlainRecord(rec)) return [];
+        const seen = new Map<string, number>();
+        for (const v of Object.values(rec)) {
+          if (!isPlainRecord(v)) continue;
+          const n = typeof v[nameKey] === "string" ? v[nameKey] : "";
+          if (n) seen.set(n, (seen.get(n) ?? 0) + 1);
+        }
+        return [...seen.entries()].filter(([, cnt]) => cnt > 1).map(([n, cnt]) => `${section}.${n}(×${cnt})`);
+      };
+      const dups = [
+        ...checkDup("boards", "title"),
+        ...checkDup("schematics", "name"),
+        ...checkDup("pcbs", "title")
+      ];
+      if (dups.length > 0) {
+        throw new Error(`客户端保存后 .eprj3 清单出现重复工程树节点: ${dups.join(", ")}`);
+      }
+    }
+  } catch (err: unknown) {
+    if (err instanceof Error && err.message.includes("重复工程树节点")) {
+      throw err;
+    }
+  }
+
+  return { ok: true, skeleton, notes };
+}

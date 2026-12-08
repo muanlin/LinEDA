@@ -1,0 +1,40 @@
+# LinEDA P16 Web 工作台预设（离线 Mock + JSONL 持久化 + Web UI，不装配 cli-tui）
+# 启动: npm.cmd run dev:web
+autoDiscover:
+  enabled: true
+  dirs:
+    - .lineda/plugins
+
+plugins:
+  - id: model-mock
+  - id: commands
+  - id: mode-manager
+    config:
+      defaultMode: build
+      defaultPermission: ask
+  - id: task-plan
+  - id: approval-tui
+  - id: policy-mode
+  - id: tools
+  - id: tool-calculator
+  - id: tool-files-read
+  - id: tool-files-edit
+  - id: tool-files-write
+  - id: tool-files-delete
+  - id: tool-code-search
+  - id: sandbox-local
+  - id: tool-shell
+  - id: tool-question
+  - id: plugin-builder
+  - id: storage-jsonl
+  - id: session-manager
+  - id: context-basic
+  - id: compaction-basic
+  - id: agent-loop
+  - id: model-switcher
+  - id: trajectory
+  - id: plugin-manager
+  - id: web-ui
+    config:
+      host: 127.0.0.1
+      port: 3847

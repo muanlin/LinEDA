@@ -1,0 +1,514 @@
+/**
+ * LinEDA - 结构化设计规范 (DesignSpec) 运行时校验器 (spec-validator)
+ *
+ * 严格按 `unknown` 对外部 JSON / Tool 参数执行全量结构校验，零 `any`，
+ * 并提供常见电子元件数值简写解析（如 `4k7`、`5.1k`、`100nF`、`10u`）。
+ */
+
+import type {
+  DesignBoardSpec,
+  DesignComponentSpec,
+  DesignIntentRule,
+  DesignPadSpec,
+  DesignPcbAutoPlaceOptions,
+  DesignPcbPlaceSpec,
+  DesignPcbTrackSpec,
+  DesignPcbViaSpec,
+  DesignPinSpec,
+  DesignSchFlagSpec,
+  DesignSchPlaceSpec,
+  DesignSchWireSpec,
+  DesignSpec
+} from "../../contracts/services/eda.ts";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function reqString(obj: Record<string, unknown>, key: string, ctx: string): string {
+  const val = obj[key];
+  if (typeof val !== "string" || val.trim() === "") {
+    throw new Error(`${ctx}.${key} 必须是非空字符串`);
+  }
+  return val.trim();
+}
+
+function optString(obj: Record<string, unknown>, key: string, ctx: string): string | undefined {
+  const val = obj[key];
+  if (val === undefined) return undefined;
+  if (typeof val !== "string") {
+    throw new Error(`${ctx}.${key} 必须是字符串`);
+  }
+  const trimmed = val.trim();
+  return trimmed === "" ? undefined : trimmed;
+}
+
+function reqNumber(obj: Record<string, unknown>, key: string, ctx: string): number {
+  const val = obj[key];
+  if (typeof val !== "number" || !Number.isFinite(val)) {
+    throw new Error(`${ctx}.${key} 必须是有限数字`);
+  }
+  return val;
+}
+
+function optNumber(obj: Record<string, unknown>, key: string, ctx: string): number | undefined {
+  const val = obj[key];
+  if (val === undefined) return undefined;
+  if (typeof val !== "number" || !Number.isFinite(val)) {
+    throw new Error(`${ctx}.${key} 必须是有限数字`);
+  }
+  return val;
+}
+
+function parsePoints(raw: unknown, ctx: string): readonly (readonly [number, number])[] {
+  if (!Array.isArray(raw) || raw.length < 2) {
+    throw new Error(`${ctx} 必须是至少包含 2 个坐标点 [x, y] 的数组`);
+  }
+  const out: [number, number][] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const pt = raw[i];
+    if (
+      !Array.isArray(pt) ||
+      pt.length !== 2 ||
+      typeof pt[0] !== "number" ||
+      !Number.isFinite(pt[0]) ||
+      typeof pt[1] !== "number" ||
+      !Number.isFinite(pt[1])
+    ) {
+      throw new Error(`${ctx}[${i}] 必须是二元有限数字坐标 [x, y]`);
+    }
+    out.push([pt[0], pt[1]]);
+  }
+  return out;
+}
+
+function parseCustomPins(raw: unknown, ctx: string): readonly DesignPinSpec[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new Error(`${ctx}.customPins 必须是非空数组`);
+  }
+  return raw.map((item, idx) => {
+    const sub = `${ctx}.customPins[${idx}]`;
+    if (!isRecord(item)) throw new Error(`${sub} 必须是对象`);
+    const rotation = optNumber(item, "rotation", sub);
+    const length = optNumber(item, "length", sub);
+    return {
+      number: reqString(item, "number", sub),
+      name: reqString(item, "name", sub),
+      x: reqNumber(item, "x", sub),
+      y: reqNumber(item, "y", sub),
+      ...(rotation !== undefined ? { rotation } : {}),
+      ...(length !== undefined ? { length } : {})
+    };
+  });
+}
+
+function parseCustomPads(raw: unknown, ctx: string): readonly DesignPadSpec[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new Error(`${ctx}.customPads 必须是非空数组`);
+  }
+  return raw.map((item, idx) => {
+    const sub = `${ctx}.customPads[${idx}]`;
+    if (!isRecord(item)) throw new Error(`${sub} 必须是对象`);
+    const layerId = optNumber(item, "layerId", sub);
+    const holeDiameter = optNumber(item, "holeDiameter", sub);
+    const shapeRaw = optString(item, "shape", sub);
+    if (
+      shapeRaw !== undefined &&
+      shapeRaw !== "RECT" &&
+      shapeRaw !== "OVAL" &&
+      shapeRaw !== "ELLIPSE" &&
+      shapeRaw !== "POLYGON"
+    ) {
+      throw new Error(`${sub}.shape 仅支持 RECT | OVAL | ELLIPSE | POLYGON`);
+    }
+    return {
+      number: reqString(item, "number", sub),
+      x: reqNumber(item, "x", sub),
+      y: reqNumber(item, "y", sub),
+      width: reqNumber(item, "width", sub),
+      height: reqNumber(item, "height", sub),
+      ...(layerId !== undefined ? { layerId } : {}),
+      ...(holeDiameter !== undefined ? { holeDiameter } : {}),
+      ...(shapeRaw !== undefined ? { shape: shapeRaw } : {})
+    };
+  });
+}
+
+/**
+ * 解析电子元件标称值简写（如 `5.1k`、`4k7`、`100nF`、`10u`、`1M`、`470R`），返回 SI 基本单位数值。
+ * 无法解析时返回 `undefined`。
+ */
+export function parseEngineeringValue(raw: string): number | undefined {
+  const cleaned = raw.trim().replace(/(Ω|ohm|ohms|f|h|v|a)$/i, "").trim();
+  const suffixScale: Readonly<Record<string, number>> = {
+    p: 1e-12,
+    n: 1e-9,
+    u: 1e-6,
+    µ: 1e-6,
+    m: 1e-3,
+    r: 1,
+    k: 1e3,
+    M: 1e6,
+    G: 1e9
+  };
+
+  // 欧式简写，例如 4k7 / 5R1 / 2M2 / 100n
+  const infixMatch = /^(\d+)([pnuµmrkMG])(\d+)$/.exec(cleaned);
+  if (infixMatch) {
+    const intPart = infixMatch[1]!;
+    const unitKey = infixMatch[2]!;
+    const fracPart = infixMatch[3]!;
+    const scale = suffixScale[unitKey] ?? suffixScale[unitKey.toLowerCase()];
+    if (scale === undefined) return undefined;
+    return Number(`${intPart}.${fracPart}`) * scale;
+  }
+
+  const stdMatch = /^(\d+(?:\.\d+)?)([pnuµmrkMG])?$/.exec(cleaned);
+  if (stdMatch) {
+    const num = Number(stdMatch[1]!);
+    const unitKey = stdMatch[2];
+    if (!unitKey) return Number.isFinite(num) ? num : undefined;
+    const scale = suffixScale[unitKey] ?? suffixScale[unitKey.toLowerCase()];
+    if (scale === undefined) return undefined;
+    return num * scale;
+  }
+  return undefined;
+}
+
+/** 运行时校验并规整外部传入的 `DesignSpec` */
+export function validateDesignSpec(raw: unknown): DesignSpec {
+  if (!isRecord(raw)) {
+    throw new Error("DesignSpec 必须是 JSON 对象");
+  }
+
+  const projectName = reqString(raw, "projectName", "design");
+  if (/[\\/:*?"<>|]/.test(projectName)) {
+    throw new Error(`design.projectName 包含非法文件名字符: '${projectName}'`);
+  }
+  const schematicTitle = optString(raw, "schematicTitle", "design");
+  const pcbTitle = optString(raw, "pcbTitle", "design");
+
+  let sheets: readonly string[] | undefined;
+  if (raw["sheets"] !== undefined) {
+    if (!Array.isArray(raw["sheets"]) || raw["sheets"].length === 0) {
+      throw new Error("design.sheets 必须是非空字符串数组");
+    }
+    sheets = raw["sheets"].map((s, idx) => {
+      if (typeof s !== "string" || s.trim() === "") {
+        throw new Error(`design.sheets[${idx}] 必须是非空字符串`);
+      }
+      return s.trim();
+    });
+  }
+
+  // board
+  if (!isRecord(raw["board"])) {
+    throw new Error("design.board 必须是对象");
+  }
+  const b = raw["board"];
+  const widthMm = reqNumber(b, "widthMm", "design.board");
+  const heightMm = reqNumber(b, "heightMm", "design.board");
+  if (widthMm <= 0 || heightMm <= 0) {
+    throw new Error("design.board.widthMm 与 heightMm 必须大于 0");
+  }
+  const layersRaw = optNumber(b, "layers", "design.board");
+  if (layersRaw !== undefined && layersRaw !== 2 && layersRaw !== 4) {
+    throw new Error("design.board.layers 仅支持 2 或 4");
+  }
+  const originXMil = optNumber(b, "originXMil", "design.board");
+  const originYMil = optNumber(b, "originYMil", "design.board");
+  const board: DesignBoardSpec = {
+    widthMm,
+    heightMm,
+    ...(layersRaw !== undefined ? { layers: layersRaw } : {}),
+    ...(originXMil !== undefined ? { originXMil } : {}),
+    ...(originYMil !== undefined ? { originYMil } : {})
+  };
+
+  // components
+  if (!Array.isArray(raw["components"]) || raw["components"].length === 0) {
+    throw new Error("design.components 必须是非空数组");
+  }
+  const seenRefs = new Set<string>();
+  const components: DesignComponentSpec[] = raw["components"].map((item, idx) => {
+    const ctx = `design.components[${idx}]`;
+    if (!isRecord(item)) throw new Error(`${ctx} 必须是对象`);
+    const ref = reqString(item, "ref", ctx);
+    if (seenRefs.has(ref)) {
+      throw new Error(`${ctx}.ref 位号重复: '${ref}'`);
+    }
+    seenRefs.add(ref);
+    const lcsc = optString(item, "lcsc", ctx);
+    const device = optString(item, "device", ctx);
+    let ncPins: readonly string[] | undefined;
+    if (item["ncPins"] !== undefined) {
+      if (!Array.isArray(item["ncPins"])) throw new Error(`${ctx}.ncPins 必须是字符串数组`);
+      ncPins = item["ncPins"].map((p, pi) => {
+        if (typeof p !== "string" && typeof p !== "number") {
+          throw new Error(`${ctx}.ncPins[${pi}] 必须是引脚编号字符串`);
+        }
+        return String(p).trim();
+      });
+    }
+    const customPins = parseCustomPins(item["customPins"], ctx);
+    const customPads = parseCustomPads(item["customPads"], ctx);
+    return {
+      ref,
+      value: reqString(item, "value", ctx),
+      symbol: reqString(item, "symbol", ctx),
+      footprint: reqString(item, "footprint", ctx),
+      ...(lcsc !== undefined ? { lcsc } : {}),
+      ...(device !== undefined ? { device } : {}),
+      ...(ncPins !== undefined ? { ncPins } : {}),
+      ...(customPins !== undefined ? { customPins } : {}),
+      ...(customPads !== undefined ? { customPads } : {})
+    };
+  });
+
+  // nets
+  if (!isRecord(raw["nets"])) {
+    throw new Error("design.nets 必须是 { netName: ['REF.PIN', ...] } 对象");
+  }
+  const nets: Record<string, readonly string[]> = {};
+  for (const [netName, members] of Object.entries(raw["nets"])) {
+    const trimmedNet = netName.trim();
+    if (trimmedNet === "") throw new Error("design.nets 包含空网络名");
+    if (!Array.isArray(members)) {
+      throw new Error(`design.nets['${trimmedNet}'] 必须是字符串数组`);
+    }
+    nets[trimmedNet] = members.map((m, idx) => {
+      if (typeof m !== "string" || !m.includes(".")) {
+        throw new Error(`design.nets['${trimmedNet}'][${idx}] 必须是 'REF.PIN' 格式`);
+      }
+      return m.trim();
+    });
+  }
+
+  // sch
+  if (!isRecord(raw["sch"])) {
+    throw new Error("design.sch 必须是对象");
+  }
+  const schRaw = raw["sch"];
+  if (!Array.isArray(schRaw["place"])) {
+    throw new Error("design.sch.place 必须是数组");
+  }
+  const schPlace: DesignSchPlaceSpec[] = schRaw["place"].map((item, idx) => {
+    const ctx = `design.sch.place[${idx}]`;
+    if (!isRecord(item)) throw new Error(`${ctx} 必须是对象`);
+    const sheet = optString(item, "sheet", ctx);
+    const rotation = optNumber(item, "rotation", ctx);
+    const isMirror = typeof item["isMirror"] === "boolean" ? item["isMirror"] : undefined;
+    return {
+      ref: reqString(item, "ref", ctx),
+      ...(sheet !== undefined ? { sheet } : {}),
+      x: reqNumber(item, "x", ctx),
+      y: reqNumber(item, "y", ctx),
+      ...(rotation !== undefined ? { rotation } : {}),
+      ...(isMirror !== undefined ? { isMirror } : {})
+    };
+  });
+
+  const autoWire = typeof schRaw["autoWire"] === "boolean" ? schRaw["autoWire"] : undefined;
+
+  let schWires: DesignSchWireSpec[] = [];
+  if (schRaw["wires"] === undefined) {
+    if (autoWire !== true) {
+      throw new Error("design.sch.wires 必须是数组（若需自动布线请显式设置 sch.autoWire: true）");
+    }
+  } else if (!Array.isArray(schRaw["wires"])) {
+    throw new Error("design.sch.wires 必须是数组");
+  } else {
+    schWires = schRaw["wires"].map((item, idx) => {
+      const ctx = `design.sch.wires[${idx}]`;
+      if (!isRecord(item)) throw new Error(`${ctx} 必须是对象`);
+      const sheet = optString(item, "sheet", ctx);
+      const net = optString(item, "net", ctx);
+      return {
+        ...(sheet !== undefined ? { sheet } : {}),
+        ...(net !== undefined ? { net } : {}),
+        points: parsePoints(item["points"], `${ctx}.points`)
+      };
+    });
+  }
+
+  let schFlags: readonly DesignSchFlagSpec[] | undefined;
+  if (schRaw["flags"] !== undefined) {
+    if (!Array.isArray(schRaw["flags"])) throw new Error("design.sch.flags 必须是数组");
+    schFlags = schRaw["flags"].map((item, idx) => {
+      const ctx = `design.sch.flags[${idx}]`;
+      if (!isRecord(item)) throw new Error(`${ctx} 必须是对象`);
+      const kind = reqString(item, "kind", ctx);
+      if (kind !== "power" && kind !== "ground" && kind !== "port") {
+        throw new Error(`${ctx}.kind 仅支持 power | ground | port`);
+      }
+      const sheet = optString(item, "sheet", ctx);
+      const rotation = optNumber(item, "rotation", ctx);
+      return {
+        ...(sheet !== undefined ? { sheet } : {}),
+        net: reqString(item, "net", ctx),
+        kind,
+        x: reqNumber(item, "x", ctx),
+        y: reqNumber(item, "y", ctx),
+        ...(rotation !== undefined ? { rotation } : {})
+      };
+    });
+  }
+
+  // pcb (optional)
+  let pcb: DesignSpec["pcb"];
+  if (raw["pcb"] !== undefined) {
+    if (!isRecord(raw["pcb"])) throw new Error("design.pcb 必须是对象");
+    const pcbRaw = raw["pcb"];
+    let autoPlace: boolean | DesignPcbAutoPlaceOptions | undefined;
+    if (typeof pcbRaw["autoPlace"] === "boolean") {
+      autoPlace = pcbRaw["autoPlace"];
+    } else if (isRecord(pcbRaw["autoPlace"])) {
+      const marginMil = optNumber(pcbRaw["autoPlace"], "marginMil", "design.pcb.autoPlace");
+      const clearanceMil = optNumber(pcbRaw["autoPlace"], "clearanceMil", "design.pcb.autoPlace");
+      autoPlace = {
+        ...(marginMil !== undefined ? { marginMil } : {}),
+        ...(clearanceMil !== undefined ? { clearanceMil } : {})
+      };
+    } else if (pcbRaw["autoPlace"] !== undefined) {
+      throw new Error("design.pcb.autoPlace 必须是布尔值或 { marginMil?, clearanceMil? } 对象");
+    }
+
+    let pcbPlace: DesignPcbPlaceSpec[] = [];
+    if (pcbRaw["place"] === undefined) {
+      if (!autoPlace) {
+        throw new Error("design.pcb.place 必须是数组（若需自动布局请显式设置 pcb.autoPlace: true）");
+      }
+    } else if (!Array.isArray(pcbRaw["place"])) {
+      throw new Error("design.pcb.place 必须是数组");
+    } else {
+      pcbPlace = pcbRaw["place"].map((item, idx) => {
+        const ctx = `design.pcb.place[${idx}]`;
+        if (!isRecord(item)) throw new Error(`${ctx} 必须是对象`);
+        const angle = optNumber(item, "angle", ctx);
+        const layer = optString(item, "layer", ctx);
+        if (layer !== undefined && layer !== "top" && layer !== "bottom") {
+          throw new Error(`${ctx}.layer 仅支持 top | bottom`);
+        }
+        const locked = typeof item["locked"] === "boolean" ? item["locked"] : undefined;
+        return {
+          ref: reqString(item, "ref", ctx),
+          xMil: reqNumber(item, "xMil", ctx),
+          yMil: reqNumber(item, "yMil", ctx),
+          ...(angle !== undefined ? { angle } : {}),
+          ...(layer !== undefined ? { layer } : {}),
+          ...(locked !== undefined ? { locked } : {})
+        };
+      });
+    }
+
+    let tracks: readonly DesignPcbTrackSpec[] | undefined;
+    if (pcbRaw["tracks"] !== undefined) {
+      if (!Array.isArray(pcbRaw["tracks"])) throw new Error("design.pcb.tracks 必须是数组");
+      tracks = pcbRaw["tracks"].map((item, idx) => {
+        const ctx = `design.pcb.tracks[${idx}]`;
+        if (!isRecord(item)) throw new Error(`${ctx} 必须是对象`);
+        const layerRaw = item["layer"];
+        if (layerRaw !== "top" && layerRaw !== "bottom" && typeof layerRaw !== "number") {
+          throw new Error(`${ctx}.layer 必须是 'top' | 'bottom' 或数字层号`);
+        }
+        const locked = typeof item["locked"] === "boolean" ? item["locked"] : undefined;
+        return {
+          net: reqString(item, "net", ctx),
+          layer: layerRaw,
+          widthMil: reqNumber(item, "widthMil", ctx),
+          points: parsePoints(item["points"], `${ctx}.points`),
+          ...(locked !== undefined ? { locked } : {})
+        };
+      });
+    }
+
+    let vias: readonly DesignPcbViaSpec[] | undefined;
+    if (pcbRaw["vias"] !== undefined) {
+      if (!Array.isArray(pcbRaw["vias"])) throw new Error("design.pcb.vias 必须是数组");
+      vias = pcbRaw["vias"].map((item, idx) => {
+        const ctx = `design.pcb.vias[${idx}]`;
+        if (!isRecord(item)) throw new Error(`${ctx} 必须是对象`);
+        const locked = typeof item["locked"] === "boolean" ? item["locked"] : undefined;
+        return {
+          net: reqString(item, "net", ctx),
+          xMil: reqNumber(item, "xMil", ctx),
+          yMil: reqNumber(item, "yMil", ctx),
+          holeMil: reqNumber(item, "holeMil", ctx),
+          diameterMil: reqNumber(item, "diameterMil", ctx),
+          ...(locked !== undefined ? { locked } : {})
+        };
+      });
+    }
+
+    pcb = {
+      place: pcbPlace,
+      ...(tracks !== undefined ? { tracks } : {}),
+      ...(vias !== undefined ? { vias } : {}),
+      ...(autoPlace !== undefined ? { autoPlace } : {})
+    };
+  }
+
+  // intent (optional)
+  let intent: readonly DesignIntentRule[] | undefined;
+  if (raw["intent"] !== undefined) {
+    if (!Array.isArray(raw["intent"])) throw new Error("design.intent 必须是数组");
+    intent = raw["intent"].map((item, idx) => {
+      const ctx = `design.intent[${idx}]`;
+      if (!isRecord(item)) throw new Error(`${ctx} 必须是对象`);
+      const kind = reqString(item, "kind", ctx);
+      if (
+        kind !== "usb_c_cc" &&
+        kind !== "ldo_decoupling" &&
+        kind !== "voltage_divider" &&
+        kind !== "led_current_limit" &&
+        kind !== "diff_pair" &&
+        kind !== "buck_converter"
+      ) {
+        throw new Error(`${ctx}.kind 不受支持: '${kind}'`);
+      }
+      if (!Array.isArray(item["refs"])) throw new Error(`${ctx}.refs 必须是字符串数组`);
+      const refs = item["refs"].map((r, ri) => {
+        if (typeof r !== "string" || r.trim() === "") {
+          throw new Error(`${ctx}.refs[${ri}] 必须是非空字符串`);
+        }
+        return r.trim();
+      });
+      let params: Record<string, string | number | boolean> | undefined;
+      if (item["params"] !== undefined) {
+        if (!isRecord(item["params"])) throw new Error(`${ctx}.params 必须是对象`);
+        params = {};
+        for (const [pk, pv] of Object.entries(item["params"])) {
+          if (typeof pv === "string" || typeof pv === "number" || typeof pv === "boolean") {
+            params[pk] = pv;
+          }
+        }
+      }
+      return {
+        kind,
+        description: reqString(item, "description", ctx),
+        refs,
+        ...(params !== undefined ? { params } : {})
+      };
+    });
+  }
+
+  return {
+    projectName,
+    ...(schematicTitle !== undefined ? { schematicTitle } : {}),
+    ...(pcbTitle !== undefined ? { pcbTitle } : {}),
+    ...(sheets !== undefined ? { sheets } : {}),
+    board,
+    components,
+    nets,
+    sch: {
+      place: schPlace,
+      wires: schWires,
+      ...(schFlags !== undefined ? { flags: schFlags } : {}),
+      ...(autoWire !== undefined ? { autoWire } : {})
+    },
+    ...(pcb !== undefined ? { pcb } : {}),
+    ...(intent !== undefined ? { intent } : {})
+  };
+}

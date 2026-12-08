@@ -1,0 +1,57 @@
+# LinEDA - EDA Web UI 启动配置（默认装配 eda-eprj3 与本地 Web 控制面）
+plugins:
+  - id: model-mock
+    config:
+      replies:
+        - "LinEDA Web 工作台已启动（Mock 模型），可通过 /models 切换真实多模态模型。"
+  - id: mode-manager
+    config:
+      defaultMode: plan
+  - id: policy-mode
+    config:
+      requireApprovalInBuild: true
+  - id: tools
+    config:
+      toolTimeoutMs: 90000
+  - id: tool-files-read
+  - id: tool-files-edit
+  - id: tool-files-write
+  - id: tool-code-search
+  - id: tool-question
+  - id: eda-eprj3
+  - id: eda-verify
+  - id: eda-cli
+  - id: eda-library
+  - id: eda-manufacture
+  - id: eda-workflow
+  - id: sandbox-local
+  - id: tool-shell
+  - id: storage-jsonl
+  - id: context-basic
+    config:
+      maxMessages: 80
+      maxToolOutputChars: 6000
+      olderToolOutputChars: 1200
+      recentFullGroups: 3
+      maxTotalChars: 160000
+  - id: compaction-basic
+    config:
+      maxContextTokens: 96000
+      thresholdRatio: 0.72
+      preserveRecentGroups: 6
+      maxUncompactedMessages: 32
+  - id: agent-loop
+    config:
+      maxSteps: 50
+      maxToolCalls: 80
+  - id: commands
+  - id: dialog-selector
+  - id: model-switcher
+  - id: task-plan
+  - id: session-manager
+  - id: plugin-manager
+  - id: web-ui
+    config:
+      host: 127.0.0.1
+      port: 3847
+  - id: eda-web-panel

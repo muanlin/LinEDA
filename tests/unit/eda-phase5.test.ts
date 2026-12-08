@@ -1,0 +1,311 @@
+/**
+ * LinEDA - Phase 5 客户端制造交付、多模态截图自检与三角色工作流端到端离线测试
+ */
+
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import type { DesignSpec } from "../../src/contracts/services/eda.ts";
+import {
+  CommandRegistryKey,
+  definePlugin,
+  EdaManufactureServiceKey,
+  EdaWorkflowServiceKey,
+  ModeServiceKey,
+  PLUGIN_API_VERSION,
+  ToolExecutorKey,
+  ToolRegistryKey,
+  type SlashCommandIo
+} from "../../src/sdk.ts";
+import { PluginRuntime } from "../../src/runtime/plugin-runtime.ts";
+import { createCommandsPlugin } from "../../src/plugins/commands.ts";
+import { createModeManagerPlugin } from "../../src/plugins/mode-manager.ts";
+import { createModePolicyPlugin } from "../../src/plugins/policy-mode.ts";
+import { createToolsPlugin } from "../../src/plugins/tools.ts";
+import { createEdaEprj3Plugin } from "../../src/plugins/eda-eprj3.ts";
+import { createEdaVerifyPlugin } from "../../src/plugins/eda-verify.ts";
+import { createEdaCliPlugin } from "../../src/plugins/eda-cli.ts";
+import { createEdaManufacturePlugin } from "../../src/plugins/eda-manufacture.ts";
+import { createEdaWorkflowPlugin } from "../../src/plugins/eda-workflow.ts";
+import { evaluateRepairConvergence } from "../../src/eda/workflow/orchestrator.ts";
+import type { CliExecOutput, CliProcessRunner } from "../../src/eda/cli/locator.ts";
+
+// 1x1 透明 PNG 的 Base64 数据，用于离线验证多模态 PNG 截图落盘与 ToolArtifact 透传
+const TINY_PNG_B64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+function createMockMfgRunner(): CliProcessRunner {
+  let seq = 1;
+  return {
+    async exec(_bin: string, args: readonly string[]): Promise<CliExecOutput> {
+      const cmd = args[0];
+      if (cmd === "--help") return { exitCode: 0, stdout: "ok", stderr: "" };
+      if (cmd === "doctor") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            value: { bridgeVersion: "4.1.96", editorVersion: "4.1.96", connected: true }
+          }),
+          stderr: ""
+        };
+      }
+      if (cmd === "open") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ ok: true, value: { sessionId: `mfg-sess-${seq++}` } }),
+          stderr: ""
+        };
+      }
+      if (cmd === "session" && args[1] === "close") {
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, value: true }), stderr: "" };
+      }
+      if (cmd === "invoke") {
+        const cfIdx = args.indexOf("--code-file");
+        const codeFile = cfIdx >= 0 ? args[cfIdx + 1] : undefined;
+        const code = codeFile ? await readFile(codeFile, "utf-8") : "";
+
+        if (code.includes("getNetlistFile")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              value: {
+                parts: [{ ref: "R1", name: "5.1k", footprint: "R0603" }],
+                nets: { CC1: ["J1.A5", "R1.1"] }
+              }
+            }),
+            stderr: ""
+          };
+        }
+        if (code.includes("sch_Drc.check")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ ok: true, value: { violations: [] } }),
+            stderr: ""
+          };
+        }
+        if (code.includes("pcb_PrimitivePour")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ ok: true, value: { rebuilt: true } }),
+            stderr: ""
+          };
+        }
+        if (code.includes("autoRouting")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ ok: true, value: { routed: true, saved: true } }),
+            stderr: ""
+          };
+        }
+        if (code.includes("getCurrentRenderedAreaImage")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              value: {
+                captured: [
+                  { kind: "sch", title: "P1", base64: TINY_PNG_B64 },
+                  { kind: "pcb", title: "PowerPcb", base64: TINY_PNG_B64 }
+                ]
+              }
+            }),
+            stderr: ""
+          };
+        }
+        if (code.includes("getGerberFile")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              value: { files: ["gerber.zip", "bom.csv", "cpl.csv"] }
+            }),
+            stderr: ""
+          };
+        }
+      }
+      return { exitCode: 1, stdout: "", stderr: "unexpected mock cli call" };
+    },
+    spawnDetached(): void {}
+  };
+}
+
+const SIMPLE_SPEC: DesignSpec = {
+  projectName: "Phase5_Demo",
+  board: { widthMm: 30, heightMm: 20, layers: 2 },
+  components: [
+    { ref: "R1", value: "5.1k", symbol: "RES", footprint: "R0603" },
+    { ref: "R2", value: "5.1k", symbol: "RES", footprint: "R0603" }
+  ],
+  nets: {
+    SIG: ["R1.2", "R2.1"],
+    GND: ["R1.1", "R2.2"]
+  },
+  sch: {
+    place: [
+      { ref: "R1", x: 100, y: 200 },
+      { ref: "R2", x: 200, y: 200 }
+    ],
+    wires: [{ net: "SIG", points: [[120, 200], [180, 200]] }],
+    flags: [
+      { kind: "ground", net: "GND", x: 80, y: 200 },
+      { kind: "ground", net: "GND", x: 220, y: 200 }
+    ]
+  },
+  pcb: {
+    place: [
+      { ref: "R1", xMil: 300, yMil: 300 },
+      { ref: "R2", xMil: 600, yMil: 300 }
+    ],
+    tracks: [{ net: "SIG", layer: "top", widthMil: 10, points: [[329.7, 300], [570.3, 300]] }]
+  }
+};
+
+test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角色工作流", async (t) => {
+  await t.test("1. 防震荡收敛守卫正确识别清零、达上限与连续停滞震荡", () => {
+    assert.equal(evaluateRepairConvergence([3, 1, 0]).shouldStop, true);
+    assert.equal(evaluateRepairConvergence([5, 3, 2]).shouldStop, false);
+    const stalled = evaluateRepairConvergence([4, 4, 5]);
+    assert.equal(stalled.shouldStop, true);
+    assert.match(stalled.reason ?? "", /震荡|停滞/);
+    const maxHit = evaluateRepairConvergence([8, 6, 4, 2, 1], 5);
+    assert.equal(maxHit.shouldStop, true);
+    assert.match(maxHit.reason ?? "", /上限/);
+  });
+
+  await t.test("2. eda-manufacture 与 eda-workflow 端到端闭环（含多模态 PNG 产物与透明交付报告）", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "lineda-phase5-"));
+    const runtime = new PluginRuntime(() => ({ info: () => {}, warn: () => {}, error: () => {} }));
+    const capturedEvents: number[] = [];
+
+    try {
+      const spyPlugin = definePlugin({
+        id: "test-phase5-spy",
+        version: "0.1.0",
+        apiVersion: PLUGIN_API_VERSION,
+        activate(ctx) {
+          ctx.on("eda:render:captured", (p) => {
+            capturedEvents.push(p.imagePaths.length);
+          });
+        }
+      });
+
+      await runtime.startAll([
+        { plugin: createCommandsPlugin(), config: {} },
+        { plugin: createModeManagerPlugin(), config: { defaultMode: "build" } },
+        { plugin: createModePolicyPlugin(), config: { rootDir: workDir, requireApprovalInBuild: false } },
+        { plugin: createToolsPlugin(), config: {} },
+        { plugin: createEdaEprj3Plugin(), config: { rootDir: workDir } },
+        { plugin: createEdaVerifyPlugin(), config: { rootDir: workDir } },
+        {
+          plugin: createEdaCliPlugin(),
+          config: { rootDir: workDir, cliPath: "mock-lceda-pro", runner: createMockMfgRunner() }
+        },
+        { plugin: createEdaManufacturePlugin(), config: { rootDir: workDir } },
+        { plugin: createEdaWorkflowPlugin(), config: {} },
+        { plugin: spyPlugin, config: {} }
+      ]);
+
+      assert.ok(runtime.hasService(EdaManufactureServiceKey));
+      assert.ok(runtime.hasService(EdaWorkflowServiceKey));
+
+      const executor = runtime.getService(ToolExecutorKey);
+      const registry = runtime.getService(ToolRegistryKey);
+      const mode = runtime.getService(ModeServiceKey);
+      const commands = runtime.getService(CommandRegistryKey);
+
+      for (const tool of [
+        "eda_client_netlist",
+        "eda_client_drc",
+        "eda_pcb_pour",
+        "eda_pcb_autoroute",
+        "eda_render_screenshot",
+        "eda_export_mfg",
+        "eda_delivery_report"
+      ]) {
+        assert.ok(registry.get(tool), `应注册工具 ${tool}`);
+      }
+
+      // 构建测试工程
+      const built = await executor.execute({
+        id: "p5-build",
+        name: "eda_project_build",
+        rawArguments: JSON.stringify({ projectDir: "demo", design: SIMPLE_SPEC })
+      });
+      assert.equal(built.ok, true);
+
+      // 截图工具应产出真实 PNG 文件、透传 image ToolArtifact 并派发 eda:render:captured
+      const shotRes = await executor.execute({
+        id: "p5-shot",
+        name: "eda_render_screenshot",
+        rawArguments: JSON.stringify({ projectDir: "demo", outDir: "shots", doc: "both" })
+      });
+      assert.equal(shotRes.ok, true);
+      assert.equal(shotRes.artifacts?.length, 2);
+      assert.equal(shotRes.artifacts?.[0]?.kind, "image");
+      const firstShotPath = shotRes.artifacts?.[0]?.path;
+      assert.ok(firstShotPath);
+      assert.equal(existsSync(firstShotPath), true);
+      assert.deepEqual(capturedEvents, [2]);
+
+      // 铺铜、自动布线与制造导出
+      const pourRes = await executor.execute({
+        id: "p5-pour",
+        name: "eda_pcb_pour",
+        rawArguments: JSON.stringify({ projectDir: "demo", net: "GND", layers: [1, 2] })
+      });
+      assert.equal(pourRes.ok, true);
+      assert.match(pourRes.output, /"rebuilt": true/);
+
+      const routeRes = await executor.execute({
+        id: "p5-route",
+        name: "eda_pcb_autoroute",
+        rawArguments: JSON.stringify({ projectDir: "demo" })
+      });
+      assert.equal(routeRes.ok, true);
+      assert.match(routeRes.output, /overwrite=true/);
+
+      const mfgRes = await executor.execute({
+        id: "p5-mfg",
+        name: "eda_export_mfg",
+        rawArguments: JSON.stringify({ projectDir: "demo", outDir: "mfg-out" })
+      });
+      assert.equal(mfgRes.ok, true);
+      assert.equal(existsSync(join(workDir, "mfg-out", "bom_offline_audit.csv")), true);
+
+      // Plan 模式下依然放行透明交付报告工具与 /eda-deliver 命令
+      mode.setMode("plan");
+      const reportRes = await executor.execute({
+        id: "p5-report",
+        name: "eda_delivery_report",
+        rawArguments: JSON.stringify({ projectDir: "demo", runClientChecks: true })
+      });
+      assert.equal(reportRes.ok, true);
+      assert.match(reportRes.output, /本地离线引擎已证明/);
+      assert.match(reportRes.output, /嘉立创EDA客户端已复核/);
+      assert.match(reportRes.output, /必须交由嘉立创EDA客户端与人工复核/);
+
+      const logs: string[] = [];
+      const io: SlashCommandIo = {
+        info: (m) => logs.push(m),
+        warn: (m) => logs.push(m),
+        error: (m) => logs.push(m),
+        raw: (m) => logs.push(m)
+      };
+      assert.equal(await commands.execute("/eda-verify demo", workDir, io), true);
+      assert.ok(logs.some((l) => l.includes("[EDA Verify] PASS")));
+
+      const newRes = await commands.executeWithResult("/eda-new Type-C 5V转3.3V LDO", workDir, io);
+      assert.equal(newRes.handled, true);
+      assert.equal(newRes.action, "prompt");
+      assert.match(newRes.prompt ?? "", /资深原理图硬件工程师/);
+    } finally {
+      await runtime.shutdown();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+});

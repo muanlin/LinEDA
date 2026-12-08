@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LinEDA</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body class="mode-build view-welcome">
+  <!-- 令牌缺失时的引导层：令牌仅存 sessionStorage，不进地址栏与日志 -->
+  <div id="token-gate" class="token-gate hidden">
+    <div class="token-card">
+      <div class="token-brand">
+        <span class="brand-mark">◆</span>
+        <h2>LinEDA</h2>
+        <span class="brand-badge">TUI-TWIN WEB</span>
+      </div>
+      <p>请粘贴启动横幅中的访问令牌（<code>#token=</code> 后的字符串）。令牌仅保存在当前标签页的 <code>sessionStorage</code> 中。</p>
+      <input id="token-input" type="password" placeholder="输入访问令牌…" autocomplete="off" />
+      <button id="token-submit" class="btn primary">连接工作台</button>
+      <p id="token-error" class="error-text"></p>
+    </div>
+  </div>
+
+  <!-- 可选左侧会话抽屉（默认收起，保持与 TUI 1:1 两栏专注画布） -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="session-drawer" class="session-drawer hidden" aria-label="会话列表">
+    <div class="drawer-head">
+      <div class="brand" id="drawer-brand-logo" aria-label="LinEDA"></div>
+      <button id="close-drawer-btn" class="tui-icon-btn" title="关闭会话列表">✕</button>
+    </div>
+    <div class="drawer-actions">
+      <button id="drawer-new-session" class="tui-btn primary">+ 新建会话 (/new)</button>
+      <button id="drawer-sessions-modal" class="tui-btn">完整管理 (/sessions)</button>
+    </div>
+    <div class="drawer-search-wrap">
+      <input id="session-filter" class="tui-input" type="search" placeholder="搜索会话 ID 或内容…" autocomplete="off" />
+    </div>
+    <ul id="session-list" class="session-list"></ul>
+  </aside>
+
+  <div class="tui-viewport">
+    <!-- 欢迎首页态（空会话时居中显示，与 cli-tui 1:1 对齐） -->
+    <section id="welcome-screen" class="welcome-screen">
+      <div class="welcome-center">
+        <div id="welcome-logo" class="welcome-logo"></div>
+        <div class="welcome-subtitle">
+          <button id="welcome-help-link" class="link-btn theme-text" type="button">/help</button>
+          <span class="dim-text" id="welcome-version">for commands</span>
+        </div>
+
+        <div id="welcome-card-slot" class="card-slot"></div>
+
+        <div class="welcome-hint-row">
+          <span id="welcome-cwd" class="dim-text truncate"></span>
+          <span class="hint-keys">
+            <span class="key-cap">tab</span> <span class="dim-text">mode</span>
+            <span class="key-cap">/</span> <span class="dim-text">commands</span>
+            <span class="key-cap">F1</span> <span class="dim-text">keys</span>
+          </span>
+        </div>
+        <div id="welcome-notice" class="welcome-notice hidden"></div>
+      </div>
+
+      <footer class="welcome-footer">
+        <div class="footer-left">
+          <span class="dot-ok">●</span>
+          <span id="welcome-tools-count" class="dim-text">0 tools loaded</span>
+          <button id="welcome-tools-link" class="link-btn muted-link" type="button">/tools</button>
+        </div>
+        <div class="footer-right dim-text" id="welcome-footer-version"></div>
+      </footer>
+    </section>
+
+    <!-- 会话工作台态（有消息或 Dock 激活时显示：主对话区 + 右侧常驻边栏 + 单行底栏） -->
+    <section id="chat-screen" class="chat-screen">
+      <div class="chat-main-grid">
+        <main class="main-pane">
+          <!-- 极简顶部导航行（保留 1 行呼吸感并支持快速切换会话/弹窗） -->
+          <div class="main-top-strip">
+            <div class="strip-left">
+              <button id="open-drawer-btn" class="tui-chip-btn" title="会话列表 (Alt+S)">◧ 会话</button>
+              <button id="open-commands-btn" class="tui-chip-btn" title="命令面板 (/help)">/ 命令</button>
+              <button id="open-models-btn" class="tui-chip-btn" title="切换模型与配置 Key (/models)">◈ 模型</button>
+            </div>
+            <div class="strip-right">
+              <button id="toggle-groups-btn" class="tui-chip-btn" title="折叠/展开工具组 (Ctrl+E)">▾ 工具组</button>
+              <button id="toggle-tools-btn" class="tui-chip-btn" title="折叠/展开长输出 (Ctrl+O)">⇳ 输出</button>
+              <button id="open-diff-modal-btn" class="tui-chip-btn hidden" title="完整 Diff 弹窗 (Ctrl+G)">± Diff</button>
+              <button id="toggle-sidebar-btn" class="tui-chip-btn" title="折叠/展开右侧边栏 (Ctrl+B)">◨ 边栏</button>
+            </div>
+          </div>
+
+          <!-- 对话消息流 -->
+          <div id="timeline" class="timeline" tabindex="0"></div>
+
+          <!-- 底部弹性悬浮区域：Jump to latest + InputCard/PromptDock -->
+          <div class="dock-container">
+            <button id="jump-latest-btn" class="jump-latest-pill hidden" type="button">Jump to latest ↓</button>
+            <div id="chat-card-slot" class="card-slot"></div>
+            <div id="prompt-dock" class="prompt-dock hidden"></div>
+          </div>
+        </main>
+
+        <!-- 右侧常驻边栏（1:1 复刻 renderRightSidebar：会话头 + 任务规划 + 文件变更 & 内联 Diff） -->
+        <aside id="right-sidebar" class="right-sidebar" aria-label="任务与变更">
+          <div class="sidebar-block sidebar-head-block">
+            <div id="sb-session-title" class="sb-session-title">New Session</div>
+            <div id="sb-session-meta" class="sb-session-meta">0 tokens · 0 tools</div>
+          </div>
+
+          <div class="sidebar-block">
+            <div class="sb-section-head">
+              <span class="sb-section-title theme-text">▼ 任务规划</span>
+              <span id="sb-plan-ratio" class="sb-section-count">0</span>
+            </div>
+            <div id="sb-plan-progress-wrap" class="sb-progress-wrap hidden">
+              <div class="sb-progress-track"><div id="sb-plan-progress-fill" class="sb-progress-fill"></div></div>
+              <span id="sb-plan-failed" class="sb-failed-badge hidden"></span>
+            </div>
+            <div id="sb-plan-goal" class="sb-plan-goal hidden"></div>
+            <div id="sb-plan-steps" class="sb-plan-steps"></div>
+          </div>
+
+          <div id="sb-subagents-block" class="sidebar-block hidden">
+            <div class="sb-section-head">
+              <span class="sb-section-title theme-text">▼ 子代理观测</span>
+              <span class="sb-section-right">
+                <span id="sb-subagents-ratio" class="sb-section-count">0</span>
+                <button id="sb-agents-modal-btn" class="link-btn muted-link" type="button" title="打开子代理监控面板 (/agents)">/agents</button>
+              </span>
+            </div>
+            <div id="sb-subagents-budget" class="sb-step-preview hidden"></div>
+            <div id="sb-subagents-list" class="sb-plan-steps"></div>
+          </div>
+
+          <div class="sidebar-block sidebar-files-block">
+            <div class="sb-section-head">
+              <span class="sb-section-title theme-text">▼ 文件变更</span>
+              <span id="sb-files-count" class="sb-section-count">0</span>
+            </div>
+            <div id="sb-files-list" class="sb-files-list"></div>
+            <div id="sb-diff-preview" class="sb-diff-preview hidden">
+              <div id="sb-diff-title" class="sb-diff-title theme-text"></div>
+              <pre id="sb-diff-lines" class="sb-diff-lines"></pre>
+              <button id="sb-diff-expand" class="sb-diff-more" type="button">点击或 /diff 查看完整变更</button>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <!-- 底部单行状态栏（1:1 复刻 TuiRenderer 底栏） -->
+      <footer class="tui-status-bar">
+        <div class="status-left">
+          <span id="pulse-bar" class="pulse-bar hidden" aria-hidden="true"></span>
+          <span id="conn-dot" class="conn-dot offline" title="SSE 连接状态">●</span>
+          <span id="status-cwd" class="dim-text truncate"></span>
+          <span id="status-msg" class="status-msg"></span>
+        </div>
+        <div id="status-right" class="status-right"></div>
+      </footer>
+    </section>
+  </div>
+
+  <!-- 共享 InputCard 模板（由 JS 在欢迎页与对话页之间迁移复用，保持输入框光标与状态无损） -->
+  <div id="input-card" class="input-card">
+    <div id="slash-popup" class="slash-popup hidden" role="listbox"></div>
+    <div id="perm-popup" class="perm-popup hidden" role="listbox"></div>
+    <div id="attachment-bar" class="attachment-bar hidden"></div>
+    <input id="attach-file-input" type="file" multiple class="hidden" />
+    <div class="input-card-body">
+      <textarea id="chat-input" rows="1" placeholder='Ask anything... (/help 查看命令)'></textarea>
+    </div>
+    <div class="input-card-meta">
+      <div class="meta-left">
+        <button id="meta-mode-btn" class="meta-link theme-text" type="button" title="切换 Plan / Build (Tab)">Build</button>
+        <span class="meta-sep">·</span>
+        <button id="meta-model-btn" class="meta-link bright-link" type="button" title="切换模型 (/models)">LinEDA</button>
+        <span class="meta-sep">·</span>
+        <button id="meta-thinking-btn" class="meta-link muted-link" type="button" title="调整思考强度 (/thinking)">默认</button>
+        <span class="meta-sep">·</span>
+        <button id="attach-btn" class="meta-link muted-link" type="button" title="附加图片或文件">📎 附件</button>
+      </div>
+      <div class="meta-right">
+        <button id="meta-perm-btn" class="perm-badge" type="button" title="权限档位 (Ctrl+P / Shift+Tab)">⚑ 每次询问 ▾</button>
+        <button id="send-btn" class="send-btn" type="button" title="发送 / 停止" aria-label="发送或停止">→</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 统一居中模态弹窗（覆盖 /models /thinking /sessions /tasks /diff /trajectory /plugins /mcp /rag /agents /keys /help） -->
+  <div id="dialog-modal" class="modal-overlay hidden" role="dialog" aria-modal="true">
+    <div id="dialog-box" class="dialog-box size-medium">
+      <div class="dialog-head">
+        <div class="dialog-title-wrap">
+          <span id="dialog-title" class="dialog-title theme-text">弹窗</span>
+          <span id="dialog-subtitle" class="dialog-subtitle"></span>
+        </div>
+        <div class="dialog-head-btns">
+          <button id="dialog-back-btn" class="tui-chip-btn hidden" type="button">[← 返回]</button>
+          <button id="dialog-close-btn" class="tui-chip-btn" type="button">[Esc 关闭]</button>
+        </div>
+      </div>
+
+      <div id="dialog-search-row" class="dialog-input-row hidden">
+        <span class="prompt-arrow theme-text">&gt;</span>
+        <input id="dialog-search-input" class="dialog-text-input" type="text" autocomplete="off" />
+      </div>
+
+      <div id="dialog-input-mode" class="dialog-input-mode hidden">
+        <div id="dialog-input-hint" class="dialog-input-hint"></div>
+        <div class="dialog-input-row">
+          <span class="prompt-arrow theme-text">&gt;</span>
+          <input id="dialog-value-input" class="dialog-text-input" type="text" autocomplete="off" />
+          <button id="dialog-value-submit" class="tui-btn primary" type="button">确认</button>
+        </div>
+      </div>
+
+      <div id="dialog-body" class="dialog-body"></div>
+
+      <div id="dialog-status" class="dialog-status hidden"></div>
+
+      <div class="dialog-foot">
+        <span id="dialog-hint" class="dialog-hint"></span>
+        <div id="dialog-actions" class="dialog-actions"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

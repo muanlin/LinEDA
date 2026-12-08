@@ -1,0 +1,37 @@
+# LinEDA P16 Web 工作台预设（DeepSeek + JSONL 持久化 + Web UI，不装配 cli-tui）
+# 需先设置环境变量 DEEPSEEK_API_KEY；远程绑定需显式 allowRemote 并提供 LINCODE_WEB_TOKEN（>= 32 字符）
+plugins:
+  - id: model-deepseek
+    config:
+      model: deepseek-flash
+  - id: commands
+  - id: mode-manager
+    config:
+      defaultMode: build
+      defaultPermission: ask
+  - id: task-plan
+  - id: approval-tui
+  - id: policy-mode
+  - id: tools
+  - id: tool-calculator
+  - id: tool-files-read
+  - id: tool-files-edit
+  - id: tool-files-write
+  - id: tool-files-delete
+  - id: tool-code-search
+  - id: sandbox-local
+  - id: tool-shell
+  - id: tool-question
+  - id: plugin-builder
+  - id: storage-jsonl
+  - id: session-manager
+  - id: context-basic
+  - id: compaction-basic
+  - id: agent-loop
+  - id: model-switcher
+  - id: trajectory
+  - id: plugin-manager
+  - id: web-ui
+    config:
+      host: 127.0.0.1
+      port: 3847

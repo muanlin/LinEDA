@@ -1,0 +1,362 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { DesignSpec } from "../../src/contracts/services/eda.ts";
+import {
+  definePlugin,
+  Eprj3EngineServiceKey,
+  ModeServiceKey,
+  PLUGIN_API_VERSION,
+  ToolExecutorKey,
+  ToolRegistryKey
+} from "../../src/sdk.ts";
+import { parseEngineeringValue } from "../../src/eda/design/spec-validator.ts";
+import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
+import { PluginRuntime } from "../../src/runtime/plugin-runtime.ts";
+import { createEdaEprj3Plugin } from "../../src/plugins/eda-eprj3.ts";
+import { createModeManagerPlugin } from "../../src/plugins/mode-manager.ts";
+import { createModePolicyPlugin } from "../../src/plugins/policy-mode.ts";
+import { createToolsPlugin } from "../../src/plugins/tools.ts";
+
+/**
+ * 样板基准电路：Type-C 5V 转 3.3V LDO（AMS1117-3.3）电源模块
+ * - J1 (USB_C_6P): 双 5.1k 独立 CC1/CC2 下拉电阻 R1/R2
+ * - U1 (AMS1117-3.3, SOT223): 输入去耦 C1 (10uF)、输出去耦 C2 (10uF)
+ * - R3 (1k) + D1 (LED0603): 3.3V 电源指示灯（遵循 LED pin1=A, pin2=K）
+ * - J2 (HDR2): 3.3V / GND 排针输出
+ */
+function createTypeCLdoDesignSpec(): DesignSpec {
+  return {
+    projectName: "TypeC_3V3_LDO",
+    schematicTitle: "PowerMain",
+    pcbTitle: "PowerBoard",
+    sheets: ["P1"],
+    board: {
+      widthMm: 30,
+      heightMm: 20,
+      layers: 2,
+      originXMil: 0,
+      originYMil: 0
+    },
+    components: [
+      { ref: "J1", value: "USB-C-6P", symbol: "USB_C_6P", footprint: "USB_C_6P", lcsc: "C165948" },
+      { ref: "R1", value: "5.1k", symbol: "RES", footprint: "R0603", lcsc: "C23186" },
+      { ref: "R2", value: "5.1k", symbol: "RES", footprint: "R0603", lcsc: "C23186" },
+      { ref: "C1", value: "10uF", symbol: "CAP", footprint: "C0603", lcsc: "C19702" },
+      { ref: "U1", value: "AMS1117-3.3", symbol: "AMS1117", footprint: "SOT223", lcsc: "C6186" },
+      { ref: "C2", value: "10uF", symbol: "CAP", footprint: "C0603", lcsc: "C19702" },
+      { ref: "R3", value: "1k", symbol: "RES", footprint: "R0603", lcsc: "C21190" },
+      { ref: "D1", value: "LED-GREEN", symbol: "LED", footprint: "LED0603", lcsc: "C2286" },
+      { ref: "J2", value: "HDR-1x2", symbol: "HDR2", footprint: "HDR2" }
+    ],
+    nets: {
+      VBUS_5V: ["J1.A4B9", "J1.B4A9", "C1.1", "U1.3"],
+      CC1: ["J1.A5", "R1.1"],
+      CC2: ["J1.B5", "R2.1"],
+      V3V3: ["U1.2", "U1.4", "C2.1", "R3.1", "J2.1"],
+      LED_A: ["R3.2", "D1.1"],
+      GND: ["J1.A1B12", "J1.B1A12", "R1.2", "R2.2", "C1.2", "U1.1", "C2.2", "D1.2", "J2.2"]
+    },
+    sch: {
+      place: [
+        // J1 @ (100, 300): A4B9=(140,320), B4A9=(140,310), A5=(140,300), B5=(140,290), A1B12=(140,280), B1A12=(140,270)
+        { ref: "J1", x: 100, y: 300, rotation: 0 },
+        // R1 @ (200, 300): pin1=(180,300), pin2=(220,300)
+        { ref: "R1", x: 200, y: 300, rotation: 0 },
+        // R2 @ (200, 290): pin1=(180,290), pin2=(220,290)
+        { ref: "R2", x: 200, y: 290, rotation: 0 },
+        // C1 @ (260, 350), rot=270: pin1=(260,370), pin2=(260,330)
+        { ref: "C1", x: 260, y: 350, rotation: 270 },
+        // U1 @ (340, 360): VIN(3)=(300,370), VOUT(2)=(380,370), TAB(4)=(380,360), GND(1)=(340,330)
+        { ref: "U1", x: 340, y: 360, rotation: 0 },
+        // C2 @ (440, 350), rot=270: pin1=(440,370), pin2=(440,330)
+        { ref: "C2", x: 440, y: 350, rotation: 270 },
+        // R3 @ (520, 370): pin1=(500,370), pin2=(540,370)
+        { ref: "R3", x: 520, y: 370, rotation: 0 },
+        // D1 @ (580, 370), rot=180: LED pin1(A)=(560,370), pin2(K)=(600,370)
+        { ref: "D1", x: 580, y: 370, rotation: 180 },
+        // J2 @ (660, 360): pin1=(640,370), pin2=(640,360)
+        { ref: "J2", x: 660, y: 360, rotation: 0 }
+      ],
+      wires: [
+        // VBUS_5V 干线
+        { net: "VBUS_5V", points: [[140, 320], [140, 310]] },
+        { net: "VBUS_5V", points: [[140, 320], [140, 370], [260, 370], [300, 370]] },
+        // CC1 / CC2 各自独立下拉
+        { net: "CC1", points: [[140, 300], [180, 300]] },
+        { net: "CC2", points: [[140, 290], [180, 290]] },
+        // V3V3 输出干线（U1.2 + U1.4 + C2.1 + R3.1 + J2.1）
+        { net: "V3V3", points: [[380, 360], [380, 370], [440, 370], [500, 370]] },
+        { net: "V3V3", points: [[500, 370], [500, 410], [640, 410], [640, 370]] },
+        // LED_A（R3.2 -> D1.1）
+        { net: "LED_A", points: [[540, 370], [560, 370]] },
+        // GND 支线汇入全局 GND 符号
+        { net: "GND", points: [[140, 280], [140, 270], [140, 250]] },
+        { net: "GND", points: [[220, 300], [220, 290], [220, 250]] },
+        { net: "GND", points: [[260, 330], [260, 310]] },
+        { net: "GND", points: [[340, 330], [340, 310]] },
+        { net: "GND", points: [[440, 330], [440, 310]] },
+        { net: "GND", points: [[600, 370], [600, 310]] },
+        { net: "GND", points: [[640, 360], [640, 310]] }
+      ],
+      flags: [
+        { kind: "ground", net: "GND", x: 140, y: 250 },
+        { kind: "ground", net: "GND", x: 220, y: 250 },
+        { kind: "ground", net: "GND", x: 260, y: 310 },
+        { kind: "ground", net: "GND", x: 340, y: 310 },
+        { kind: "ground", net: "GND", x: 440, y: 310 },
+        { kind: "ground", net: "GND", x: 600, y: 310 },
+        { kind: "ground", net: "GND", x: 640, y: 310 }
+      ]
+    },
+    pcb: {
+      place: [
+        { ref: "J1", xMil: 200, yMil: 400, angle: 270, locked: true },
+        { ref: "R1", xMil: 380, yMil: 320, angle: 0 },
+        { ref: "R2", xMil: 380, yMil: 420, angle: 0 },
+        { ref: "C1", xMil: 480, yMil: 520, angle: 90 },
+        { ref: "U1", xMil: 650, yMil: 420, angle: 0 },
+        { ref: "C2", xMil: 820, yMil: 520, angle: 90 },
+        { ref: "R3", xMil: 820, yMil: 280, angle: 0 },
+        { ref: "D1", xMil: 920, yMil: 280, angle: 0 },
+        { ref: "J2", xMil: 1020, yMil: 400, angle: 90, locked: true }
+      ],
+      tracks: [
+        {
+          net: "VBUS_5V",
+          layer: "top",
+          widthMil: 20,
+          points: [[280, 463], [480, 490.3], [740.5, 303.1]]
+        }
+      ],
+      vias: [
+        { net: "GND", xMil: 560, yMil: 300, holeMil: 12, diameterMil: 24 }
+      ]
+    },
+    intent: [
+      {
+        kind: "usb_c_cc",
+        description: "USB-C CC1/CC2 各自独立 5.1k 下拉电阻到 GND",
+        refs: ["J1", "R1", "R2"]
+      },
+      {
+        kind: "ldo_decoupling",
+        description: "AMS1117-3.3 输入/输出 10uF 就近去耦",
+        refs: ["U1", "C1", "C2"]
+      }
+    ]
+  };
+}
+
+test("Phase 2: DesignSpec 校验、写盘前连通性预检、构建、几何提取与增量 Patch", async (t) => {
+  const workspaceRoot = mkdtempSync(join(tmpdir(), "lineda-eprj3-test-"));
+
+  try {
+    const engine = createEprj3EngineService(workspaceRoot);
+
+    await t.test("1. parseEngineeringValue 正确解析 4k7 / 5.1k / 100nF / 10u", () => {
+      assert.equal(parseEngineeringValue("4k7"), 4700);
+      assert.equal(parseEngineeringValue("5.1k"), 5100);
+      assert.ok(Math.abs((parseEngineeringValue("100nF") ?? 0) - 1e-7) < 1e-13);
+      assert.ok(Math.abs((parseEngineeringValue("10u") ?? 0) - 1e-5) < 1e-11);
+    });
+
+    await t.test("2. Type-C 5V->3.3V LDO 样板电路通过预检、成功构建并可无损回读几何", async () => {
+      const spec = createTypeCLdoDesignSpec();
+      const plan = engine.planDesign(spec);
+      assert.equal(plan.ok, true, `预期连通性预检通过，实际错误: ${JSON.stringify(plan.errors)}`);
+      assert.equal(plan.errors.length, 0);
+      assert.deepEqual(plan.resolvedPins["U1"]?.["3"], { sheet: "P1", x: 300, y: 370 });
+
+      const buildRes = await engine.buildDesign(spec, { projectDir: "boards/typec-ldo" });
+      assert.equal(buildRes.ok, true);
+      assert.equal(buildRes.written, true);
+      assert.ok(buildRes.summary);
+      assert.equal(buildRes.summary.projectName, "TypeC_3V3_LDO");
+      assert.equal(buildRes.summary.sheets.length, 1);
+      assert.equal(buildRes.summary.sheets[0]?.componentCount, 9);
+      assert.equal(buildRes.summary.sheets[0]?.powerCount, 7);
+      assert.equal(buildRes.summary.pcbs.length, 1);
+      assert.equal(buildRes.summary.pcbs[0]?.componentCount, 9);
+      assert.equal(buildRes.summary.pcbs[0]?.hasBoardOutline, true);
+
+      // 再次构建默认拒绝覆写，防止误删手工成果
+      await assert.rejects(
+        () => engine.buildDesign(spec, { projectDir: "boards/typec-ldo" }),
+        /目标工程已存在/
+      );
+
+      // 几何提取核验：板框、焊盘网络与走线/过孔坐标一致
+      const geom = await engine.queryGeometry("boards/typec-ldo");
+      assert.equal(geom.sheets.length, 1);
+      assert.equal(geom.pcbs.length, 1);
+      const pcbGeom = geom.pcbs[0]!;
+      assert.ok(pcbGeom.outline);
+      assert.ok(Math.abs(pcbGeom.outline.widthMil - 1181.1024) < 0.01);
+      assert.equal(pcbGeom.tracks.length, 2);
+      assert.equal(pcbGeom.vias.length, 1);
+      const u1Pcb = pcbGeom.components.find((c) => c.designator === "U1");
+      assert.ok(u1Pcb);
+      assert.equal(u1Pcb.pads.find((p) => p.number === "3")?.netName, "VBUS_5V");
+      assert.equal(u1Pcb.pads.find((p) => p.number === "2")?.netName, "V3V3");
+    });
+
+    await t.test("3. 写盘前连通性门禁精准拦截悬空导线(PRE001)、断路(PRE003)、跨页缺口(PRE004)与 NC 误连(PRE005)", () => {
+      // (a) 导线端点偏移 5 unit 悬空 -> PRE001 + PRE003
+      const brokenSpec = createTypeCLdoDesignSpec();
+      const badWires = brokenSpec.sch.wires.map((w, idx) =>
+        idx === 2 ? { ...w, points: [[140, 300], [175, 300]] as const } : w
+      );
+      const plan1 = engine.planDesign({
+        ...brokenSpec,
+        sch: { ...brokenSpec.sch, wires: badWires }
+      });
+      assert.equal(plan1.ok, false);
+      assert.ok(plan1.errors.some((e) => e.code === "PRE001" && e.fixHint.includes("R1.1")));
+      assert.ok(plan1.errors.some((e) => e.code === "PRE003" && e.net === "CC1"));
+
+      // (b) 跨页网络缺少显式端口 -> PRE004
+      const multiSheetPlan = engine.planDesign({
+        projectName: "CrossSheetBad",
+        sheets: ["P1", "P2"],
+        board: { widthMm: 20, heightMm: 20 },
+        components: [
+          { ref: "R1", value: "10k", symbol: "RES", footprint: "R0603" },
+          { ref: "R2", value: "10k", symbol: "RES", footprint: "R0603", ncPins: ["2"] }
+        ],
+        nets: { SIG: ["R1.2", "R2.1"] },
+        sch: {
+          place: [
+            { ref: "R1", sheet: "P1", x: 100, y: 100 },
+            { ref: "R2", sheet: "P2", x: 100, y: 100 }
+          ],
+          wires: [
+            { sheet: "P1", net: "SIG", points: [[120, 100], [150, 100]] },
+            // 故意把导线连到 R2 的 NC 引脚 (120, 100) 触发 PRE005
+            { sheet: "P2", net: "BAD_NC", points: [[120, 100], [140, 100]] }
+          ]
+        }
+      });
+      assert.equal(multiSheetPlan.ok, false);
+      assert.ok(multiSheetPlan.errors.some((e) => e.code === "PRE004" && e.net === "SIG"));
+      assert.ok(multiSheetPlan.errors.some((e) => e.code === "PRE005" && e.ref === "R2" && e.pin === "2"));
+    });
+
+    await t.test("4. 增量 Patch 保护 locked 器件、支持未锁定器件移动与走线追加并保留原手工成果", async () => {
+      // J1 为 locked: true，默认拒绝静默移动
+      await assert.rejects(
+        () =>
+          engine.patchProject("boards/typec-ldo", [
+            { op: "move_pcb_component", ref: "J1", xMil: 250, yMil: 400 }
+          ]),
+        /锁定/
+      );
+
+      // 移动未锁定的 U1 并追加一条 3.3V 铜线
+      const patchRes = await engine.patchProject("boards/typec-ldo", [
+        { op: "move_pcb_component", ref: "U1", xMil: 680, yMil: 430, angle: 90 },
+        {
+          op: "add_pcb_track",
+          net: "V3V3",
+          layerId: 1,
+          widthMil: 16,
+          startXMil: 680,
+          startYMil: 430,
+          endXMil: 820,
+          endYMil: 520
+        }
+      ]);
+
+      assert.equal(patchRes.ok, true);
+      assert.equal(patchRes.appliedCount, 2);
+      assert.equal(patchRes.summary.pcbs[0]?.trackCount, 3); // 原 2 条保留 + 新增 1 条
+
+      const reloadedGeom = await engine.queryGeometry("boards/typec-ldo");
+      const u1 = reloadedGeom.pcbs[0]?.components.find((c) => c.designator === "U1");
+      assert.ok(u1);
+      assert.equal(u1.origin.x, 680);
+      assert.equal(u1.origin.y, 430);
+      assert.equal(u1.angle, 90);
+    });
+
+    await t.test("5. eda-eprj3 插件接入 PluginRuntime 与 policy-mode（Plan 只读 / Build 放行写入）", async () => {
+      const runtime = new PluginRuntime(() => ({ info: () => {}, warn: () => {}, error: () => {} }));
+      const events: string[] = [];
+
+      const eventSpyPlugin = definePlugin({
+        id: "test-eda-event-spy",
+        version: "0.1.0",
+        apiVersion: PLUGIN_API_VERSION,
+        activate(ctx) {
+          ctx.on("eda:project:loaded", (p) => {
+            events.push(`loaded:${p.projectName}`);
+          });
+          ctx.on("eda:project:changed", (p) => {
+            events.push(`changed:${p.action}:${p.projectName}`);
+          });
+        }
+      });
+
+      await runtime.startAll([
+        { plugin: createModeManagerPlugin(), config: { defaultMode: "plan" } },
+        { plugin: createModePolicyPlugin(), config: { rootDir: workspaceRoot, requireApprovalInBuild: false } },
+        { plugin: createToolsPlugin(), config: {} },
+        { plugin: createEdaEprj3Plugin(), config: { rootDir: workspaceRoot } },
+        { plugin: eventSpyPlugin, config: {} }
+      ]);
+
+      try {
+        assert.ok(runtime.hasService(Eprj3EngineServiceKey));
+        const registry = runtime.getService(ToolRegistryKey);
+        const executor = runtime.getService(ToolExecutorKey);
+        const mode = runtime.getService(ModeServiceKey);
+
+        assert.ok(registry.get("eda_project_inspect"));
+        assert.ok(registry.get("eda_geometry_query"));
+        assert.ok(registry.get("eda_design_plan"));
+        assert.ok(registry.get("eda_project_build"));
+        assert.ok(registry.get("eda_project_patch"));
+
+        // Plan 模式下允许只读 inspect，拒绝 build 写入
+        const inspectRes = await executor.execute({
+          id: "c1",
+          name: "eda_project_inspect",
+          rawArguments: JSON.stringify({ projectDir: "boards/typec-ldo" })
+        });
+        assert.equal(inspectRes.ok, true);
+        assert.match(inspectRes.output, /TypeC_3V3_LDO/);
+        assert.ok(events.includes("loaded:TypeC_3V3_LDO"));
+
+        const deniedBuild = await executor.execute({
+          id: "c2",
+          name: "eda_project_build",
+          rawArguments: JSON.stringify({
+            projectDir: "boards/plan-denied",
+            design: createTypeCLdoDesignSpec()
+          })
+        });
+        assert.equal(deniedBuild.ok, false);
+        assert.match(deniedBuild.output, /Plan 只读模式/);
+
+        // 切换 Build 模式后允许构建并派发 eda:project:changed
+        mode.setMode("build");
+        const okBuild = await executor.execute({
+          id: "c3",
+          name: "eda_project_build",
+          rawArguments: JSON.stringify({
+            projectDir: "boards/from-tool",
+            design: createTypeCLdoDesignSpec()
+          })
+        });
+        assert.equal(okBuild.ok, true);
+        assert.ok(events.includes("changed:build:TypeC_3V3_LDO"));
+      } finally {
+        await runtime.shutdown();
+      }
+    });
+  } finally {
+    rmSync(workspaceRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

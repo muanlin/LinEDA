@@ -1,0 +1,92 @@
+{
+  "plugins": [
+    {
+      "id": "model-anthropic",
+      "config": {
+        "providerLabel": "Anthropic",
+        "baseUrl": "https://api.anthropic.com",
+        "model": "claude-sonnet-5-5",
+        "apiKeyEnvName": "ANTHROPIC_API_KEY"
+      }
+    },
+    {
+      "id": "commands"
+    },
+    {
+      "id": "mode-manager",
+      "config": {
+        "defaultMode": "build",
+        "defaultPermission": "ask"
+      }
+    },
+    {
+      "id": "task-plan"
+    },
+    {
+      "id": "approval-tui"
+    },
+    {
+      "id": "policy-mode"
+    },
+    {
+      "id": "tools"
+    },
+    {
+      "id": "tool-calculator"
+    },
+    {
+      "id": "tool-files-read"
+    },
+    {
+      "id": "tool-files-edit"
+    },
+    {
+      "id": "tool-files-write"
+    },
+    {
+      "id": "tool-files-delete"
+    },
+    {
+      "id": "tool-code-search"
+    },
+    {
+      "id": "sandbox-local"
+    },
+    {
+      "id": "tool-shell"
+    },
+    {
+      "id": "tool-question"
+    },
+    {
+      "id": "plugin-builder"
+    },
+    {
+      "id": "storage-jsonl"
+    },
+    {
+      "id": "session-manager"
+    },
+    {
+      "id": "context-basic"
+    },
+    {
+      "id": "agent-loop"
+    },
+    {
+      "id": "dialog-selector"
+    },
+    {
+      "id": "model-switcher"
+    },
+    {
+      "id": "trajectory"
+    },
+    {
+      "id": "plugin-manager"
+    },
+    {
+      "id": "cli-tui"
+    }
+  ]
+}

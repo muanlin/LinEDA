@@ -1,0 +1,67 @@
+# LinEDA - DeepSeek V4.1 Flash (1M 上下文) + 全套 EDA 插件 Web 工作台配置
+# 运行方式：node --env-file=.env src/bootstrap.ts --config configs/eda-deepseek-web.yaml
+plugins:
+  - id: model-deepseek
+    config:
+      model: deepseek-flash
+      thinking: low
+      maxCalls: 500
+      defaultMaxTokens: 32768
+      timeoutMs: 120000
+  - id: storage-jsonl
+    config:
+      dir: ".lineda/sessions"
+  - id: mode-manager
+    config:
+      defaultMode: plan
+      defaultPermission: ask
+  - id: policy-mode
+    config:
+      requireApprovalInBuild: true
+  - id: tools
+    config:
+      toolTimeoutMs: 240000
+  - id: sandbox-local
+  - id: tool-files-read
+  - id: tool-files-edit
+  - id: tool-files-write
+  - id: tool-code-search
+  - id: tool-shell
+  - id: tool-question
+  - id: eda-eprj3
+  - id: eda-verify
+  - id: eda-cli
+  - id: eda-library
+  - id: eda-manufacture
+  - id: eda-workflow
+  - id: context-basic
+    config:
+      maxMessages: 1000
+      maxToolOutputChars: 16000
+      olderToolOutputChars: 3000
+      recentFullGroups: 8
+      maxTotalChars: 2400000
+  - id: compaction-basic
+    config:
+      maxContextTokens: 1000000
+      thresholdRatio: 0.75
+      preserveRecentGroups: 12
+      maxUncompactedMessages: 0
+  - id: task-plan
+  - id: trajectory
+  - id: hooks
+  - id: commands
+  - id: model-switcher
+  - id: session-manager
+  - id: plugin-manager
+  - id: updater
+  - id: agent-loop
+    config:
+      maxSteps: 100
+      maxToolCalls: 200
+  - id: subagent
+  - id: web-ui
+    config:
+      host: 127.0.0.1
+      port: 3847
+  - id: eda-web-panel

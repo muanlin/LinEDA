@@ -1,0 +1,138 @@
+/**
+ * LinEDA - 五级离线校验引擎总调度服务 (service)
+ *
+ * 组合 Format / ERC / Layout Lint / Design Intent / Netlist Audit / Local DRC，
+ * 输出统一结构化 `EdaVerifyReport`，强制附带「本地已证明 vs 客户端必须复核」双栏边界声明。
+ */
+
+import type {
+  DesignSpec,
+  EdaVerifyFinding,
+  EdaVerifyGate,
+  EdaVerifyOptions,
+  EdaVerifyReport,
+  EdaVerifyService
+} from "../../contracts/services/eda.ts";
+import { validateDesignSpec } from "../design/spec-validator.ts";
+import { extractProjectGeometry } from "../eprj3/geometry.ts";
+import { loadEprj3Project } from "../eprj3/project-loader.ts";
+import { runErcAndLint } from "./erc-lint.ts";
+import { runFormatGate } from "./format-gate.ts";
+import { runDesignIntentGate, runNetlistAudit } from "./intent-netlist.ts";
+import { runLocalDrcGate } from "./local-drc.ts";
+
+const ALL_GATES: readonly EdaVerifyGate[] = [
+  "format",
+  "erc",
+  "lint",
+  "intent",
+  "netlist",
+  "drc"
+];
+
+const MUST_VERIFY_IN_CLIENT: readonly string[] = [
+  "嘉立创EDA客户端真实 PCB DRC（生产公差、差分规则、阻抗规则与泪滴/圆弧几何）",
+  "铺铜实际填充结果、孤岛检测、散热花焊盘连接与回流路径连续性",
+  "板厂叠层参数、特征阻抗、差分对等长与 SI / PI / EMC 电磁兼容",
+  "3D 结构干涉、装配空间、器件高度与机械禁布区",
+  "底层（BottomLayer）贴装器件的精确镜像焊盘与丝印方向（本地引擎仅作近似换算）"
+];
+
+const GATE_LOCAL_CLAIMS: Readonly<Record<EdaVerifyGate, string>> = {
+  format: "Format Gate (F001–F006)：.eprj3 清单无重复节点/UUID 冲突、文档头、嵌入符号/封装引用、标准 A4 图框与板框存在性",
+  erc: "ERC (E001–E006)：原理图悬空引脚、单脚网络、电源-地短路、悬空导线、跨页端口与重复位号",
+  lint: "Layout Lint (L001–L010)：原理图元件重叠、导线穿体、PCB 重复位号、电源/地朝向、属性完整性、符号非空、文字/标签碰撞、超长显示名、A4 越界/标题栏侵入与电感/电容布局方向",
+  intent: "Design Intent (I001–I010)：USB-C CC 下拉、LDO/Buck 去耦、LED 极性、分压比/Vref 校验、差分对、异步 Buck 续流二极管与开关节点保护",
+  netlist: "Netlist Audit (N001–N004)：DesignSpec ↔ 原理图 ↔ PCB 逐脚网表全量比对与 NC 隔离验证",
+  drc: "Local AABB DRC (D001–D016)：线宽、异网间距、板边安全距、过孔钻孔/焊环、锐角(<45°)、器件重叠/出板框、封装丝印完整性与散热焊盘过孔（AABB 近似）"
+};
+
+export function createEdaVerifyService(workspaceRoot: string): EdaVerifyService {
+  return {
+    async verifyProject(
+      projectDir: string,
+      options: EdaVerifyOptions = {}
+    ): Promise<EdaVerifyReport> {
+      const gatesExecuted: readonly EdaVerifyGate[] =
+        options.gates && options.gates.length > 0 ? [...new Set(options.gates)] : ALL_GATES;
+      const gateSet = new Set<EdaVerifyGate>(gatesExecuted);
+
+      const loaded = await loadEprj3Project(workspaceRoot, projectDir);
+      const geometry = extractProjectGeometry(loaded);
+      const spec: DesignSpec | undefined =
+        options.designSpec !== undefined ? validateDesignSpec(options.designSpec) : undefined;
+
+      const findings: EdaVerifyFinding[] = [];
+
+      if (gateSet.has("format")) {
+        findings.push(...runFormatGate(loaded, geometry));
+      }
+
+      const needSchAnalysis =
+        gateSet.has("erc") ||
+        gateSet.has("lint") ||
+        gateSet.has("intent") ||
+        gateSet.has("netlist");
+
+      if (needSchAnalysis) {
+        const { netlist, ercFindings, lintFindings } = runErcAndLint(geometry, spec, loaded);
+        if (gateSet.has("erc")) {
+          findings.push(...ercFindings);
+        }
+        if (gateSet.has("lint")) {
+          findings.push(...lintFindings);
+        }
+        if (gateSet.has("netlist")) {
+          findings.push(...runNetlistAudit(geometry, netlist, spec));
+        }
+        if (gateSet.has("intent")) {
+          findings.push(...runDesignIntentGate(geometry, netlist, spec));
+        }
+      }
+
+      if (gateSet.has("drc")) {
+        findings.push(...runLocalDrcGate(geometry, options.drcRules, loaded));
+      }
+
+      const countsByGate: Record<EdaVerifyGate, { errors: number; warnings: number }> = {
+        format: { errors: 0, warnings: 0 },
+        erc: { errors: 0, warnings: 0 },
+        lint: { errors: 0, warnings: 0 },
+        intent: { errors: 0, warnings: 0 },
+        netlist: { errors: 0, warnings: 0 },
+        drc: { errors: 0, warnings: 0 }
+      };
+
+      let errorCount = 0;
+      let warningCount = 0;
+      let infoCount = 0;
+      for (const f of findings) {
+        if (f.severity === "error") {
+          errorCount += 1;
+          countsByGate[f.gate].errors += 1;
+        } else if (f.severity === "warning") {
+          warningCount += 1;
+          countsByGate[f.gate].warnings += 1;
+        } else {
+          infoCount += 1;
+        }
+      }
+
+      const verifiedLocally = gatesExecuted.map((g) => GATE_LOCAL_CLAIMS[g]);
+
+      return {
+        ok: errorCount === 0,
+        projectName: loaded.projectName,
+        projectDir: loaded.projectDir,
+        gatesExecuted,
+        errorCount,
+        warningCount,
+        infoCount,
+        countsByGate,
+        findings,
+        verifiedLocally,
+        mustVerifyInClient: MUST_VERIFY_IN_CLIENT
+      };
+    }
+  };
+}

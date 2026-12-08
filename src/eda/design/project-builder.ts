@@ -1,0 +1,1295 @@
+/**
+ * LinEDA - .eprj3 确定性离线工程构建器 (project-builder)
+ *
+ * 将通过运行时校验的 `DesignSpec` 转换为符合嘉立创EDA专业版规范的 `.eprj3` 文件夹工程：
+ * - 支持 `planDesignSpec()` 零落盘预检（解析全部引脚/焊盘绝对坐标 + 运行 `PRE001–PRE006` 连通性门禁）
+ * - 写入前强制过连通性预检，未通过时绝不写出残缺工程
+ * - 严格按真实 `.eprj3` 目录树与 V3 双段日志格式输出 `.eprj3` / `.esch2` / `.epcb2`
+ * - 写盘后自动回读校验并输出 `Eprj3ProjectSummary`
+ */
+
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import type {
+  BoundingBox2D,
+  DesignComponentSpec,
+  DesignPadSpec,
+  DesignPinSpec,
+  DesignSpec,
+  Eprj3BuildOptions,
+  Eprj3BuildResult,
+  Eprj3PlanReport
+} from "../../contracts/services/eda.ts";
+import { resolveSafeWritePath } from "../../core/shared/path-guard.ts";
+import { serializeV3LogRecord } from "../eprj3/log-codec.ts";
+import { loadEprj3Project, summarizeLoadedProject } from "../eprj3/project-loader.ts";
+import { mmToMil, roundCoord } from "../eprj3/units.ts";
+import { autoPlacePcb } from "./auto-place.ts";
+import { autoWireSchematic } from "./auto-wire.ts";
+import { runPrewriteConnectivityGate } from "./connectivity-gate.ts";
+import {
+  buildA4FrameEmbeddedDocs,
+  buildA4FrameSheetRecords,
+  buildFootprintSilkAndCourtyardRecords,
+  buildSchematicEcfgContent,
+  buildSymbolVectorGraphics
+} from "./graphics.ts";
+import { buildOfficialPcbPreambleLines } from "./pcb-preamble.ts";
+import { resolveFootprintPads, resolveSymbolPins } from "./presets.ts";
+import { validateDesignSpec } from "./spec-validator.ts";
+
+/** 基于稳定种子生成确定性 16 位十六进制 UUID（保证相同 DesignSpec 构建出确定性 Diff） */
+function deterministicUuid(seed: string, length = 16): string {
+  return createHash("sha256").update(seed).digest("hex").slice(0, length);
+}
+
+/** 嘉立创官方约定：clientId = md5(owner_uuid).slice(0, 16) */
+function deriveClientId(ownerUuid: string): string {
+  return createHash("md5").update(ownerUuid).digest("hex").slice(0, 16);
+}
+
+function resolvePcbLayerId(layer: "top" | "bottom" | number): number {
+  if (layer === "top") return 1;
+  if (layer === "bottom") return 2;
+  return layer;
+}
+
+function buildEmbeddedSymbolDoc(
+  symbolUuid: string,
+  title: string,
+  pins: readonly DesignPinSpec[],
+  specialKind?: "power" | "ground" | "port"
+): string[] {
+  const specialDocType: 18 | 19 | undefined =
+    specialKind === "port" ? 19 : specialKind === "power" || specialKind === "ground" ? 18 : undefined;
+  const lines: string[] = [];
+  let ticket = 1;
+  lines.push(
+    serializeV3LogRecord(
+      { type: "DOCHEAD", ticket: ticket++ },
+      { docType: "SYMBOL", uuid: symbolUuid, version: "4.1", editVersion: "4.1.126" }
+    )
+  );
+  lines.push(
+    serializeV3LogRecord(
+      { type: "META", ticket: ticket++, id: "META" },
+      {
+        title,
+        ...(specialDocType !== undefined ? { docType: specialDocType } : { docType: 2 }),
+        ...(specialDocType !== undefined ? { tags: ["特殊器件", "网络标识"] } : {})
+      }
+    )
+  );
+  lines.push(
+    serializeV3LogRecord(
+      { type: "CANVAS", ticket: ticket++, id: "CANVAS" },
+      { originX: 0, originY: 0 }
+    )
+  );
+
+  const graphics = buildSymbolVectorGraphics(title, pins, "part_1", specialKind);
+  // JLCEDA Pro 4.1 要求每个 SYMBOL 子文档显式声明与 PIN.partId / COMPONENT.partId 匹配的 PART 记录
+  lines.push(
+    serializeV3LogRecord(
+      { type: "PART", ticket: ticket++, id: "part_1" },
+      { title: `${title}.1`, BBOX: [...graphics.bbox], Footprints: [] }
+    )
+  );
+
+  for (let gi = 0; gi < graphics.records.length; gi += 1) {
+    const rec = graphics.records[gi]!;
+    lines.push(
+      serializeV3LogRecord(
+        { type: rec.type, ticket: ticket++, id: `gfx_${gi + 1}` },
+        rec.body
+      )
+    );
+  }
+
+  for (let i = 0; i < pins.length; i += 1) {
+    const pin = pins[i]!;
+    const pinId = `pin_${i + 1}`;
+    const showPinMeta = specialDocType === undefined;
+    lines.push(
+      serializeV3LogRecord(
+        { type: "PIN", ticket: ticket++, id: pinId },
+        {
+          partId: "part_1",
+          x: roundCoord(pin.x),
+          y: roundCoord(pin.y),
+          length: roundCoord(pin.length ?? 10),
+          rotation: roundCoord(pin.rotation ?? 0),
+          locked: false,
+          zIndex: graphics.records.length + i + 1,
+          yAxisDirection: "up"
+        }
+      )
+    );
+    lines.push(
+      serializeV3LogRecord(
+        { type: "ATTR", ticket: ticket++, id: `attr_pnum_${i + 1}` },
+        { parentId: pinId, key: "Pin Number", value: pin.number, valueVisible: showPinMeta, yAxisDirection: "up" }
+      )
+    );
+    lines.push(
+      serializeV3LogRecord(
+        { type: "ATTR", ticket: ticket++, id: `attr_pname_${i + 1}` },
+        { parentId: pinId, key: "Pin Name", value: pin.name, valueVisible: showPinMeta, yAxisDirection: "up" }
+      )
+    );
+  }
+  return lines;
+}
+
+function buildEmbeddedFootprintDoc(
+  footprintUuid: string,
+  title: string,
+  pads: readonly DesignPadSpec[]
+): string[] {
+  const lines: string[] = [];
+  let ticket = 1;
+  const nextTicket = (): number => ticket++;
+  lines.push(
+    serializeV3LogRecord(
+      { type: "DOCHEAD", ticket: nextTicket() },
+      { docType: "FOOTPRINT", uuid: footprintUuid, version: "4.1", editVersion: "4.1.126" }
+    )
+  );
+  lines.push(
+    serializeV3LogRecord(
+      { type: "META", ticket: nextTicket(), id: "META" },
+      { title, docType: 4 }
+    )
+  );
+  lines.push(
+    serializeV3LogRecord(
+      { type: "CANVAS", ticket: nextTicket(), id: "CANVAS" },
+      { originX: 0, originY: 0, unit: "mil" }
+    )
+  );
+
+  // 顶层丝印框（layerId: 3）、1 脚圆点标识与 Courtyard（layerId: 48）
+  lines.push(...buildFootprintSilkAndCourtyardRecords(pads, nextTicket));
+
+  for (let i = 0; i < pads.length; i += 1) {
+    const pad = pads[i]!;
+    const padId = `pad_${i + 1}`;
+    const isThruHole = pad.holeDiameter !== undefined && pad.holeDiameter > 0;
+    lines.push(
+      serializeV3LogRecord(
+        { type: "PAD", ticket: nextTicket(), id: padId },
+        {
+          groupId: 0,
+          netName: "",
+          layerId: pad.layerId ?? (isThruHole ? 12 : 1),
+          num: pad.number,
+          centerX: roundCoord(pad.x),
+          centerY: roundCoord(pad.y),
+          padAngle: 0,
+          hole:
+            isThruHole
+              ? { holeType: "ROUND", diameter: roundCoord(pad.holeDiameter!) }
+              : null,
+          defaultPad: {
+            padType: pad.shape ?? "RECT",
+            width: roundCoord(pad.width),
+            height: roundCoord(pad.height),
+            radius: 0
+          },
+          plated: true,
+          padType: "NORMAL",
+          locked: false,
+          zIndex: i + 10
+        }
+      )
+    );
+  }
+  return lines;
+}
+
+/**
+ * 将器件标称值/系统库原始名称规范化为原理图简洁可读的工程显示名（<= 22 字符）。
+ *
+ * 彻底消除立创系统库超长中文物料描述（如 "功率电感(贴片),CKST0502-10uH/M,10uH,±20%,3A,封装5.7mm*5.1mm*2.0mm,岑科,RoHS" -> "10uH/3A"）
+ * 以及超长料号在原理图上横向贯穿压字的问题。
+ */
+export function formatCleanDisplayName(
+  value: string,
+  deviceName?: string | undefined,
+  ref?: string | undefined
+): string {
+  const raw = (value || deviceName || ref || "").trim();
+  if (!raw) return "";
+
+  // 若包含逗号分隔的系统库物料描述（常见于立创电感/连接器/二极管），优先提取标称值 + 关键额定参数
+  if (raw.includes(",") || raw.includes("，") || raw.length > 24) {
+    const tokens = raw
+      .split(/[,，\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const electricVal = tokens.find((t) =>
+      /^\d+(?:\.\d+)?(?:pF|nF|uF|μF|mF|nH|uH|μH|mH|Ω|R|kΩ|k|MΩ|M|V|mV|A|mA|W|Hz|kHz|MHz)$/i.test(t)
+    );
+    const ratingVal = tokens.find(
+      (t) =>
+        t !== electricVal &&
+        /^\d+(?:\.\d+)?(?:V|A|mA|W)$/i.test(t)
+    );
+    if (electricVal) {
+      return ratingVal ? `${electricVal}/${ratingVal}` : electricVal;
+    }
+    // 对 IC / 连接器等非无源件，提取第一个纯 ASCII 型号字段
+    const partToken = tokens.find((t) => /^[A-Za-z0-9][A-Za-z0-9_.+/-]{2,20}$/.test(t));
+    if (partToken) {
+      return partToken.length > 22 ? partToken.slice(0, 22) : partToken;
+    }
+    const stripped = raw.replace(/\([^)]*\)|（[^）]*）/g, "").trim();
+    return stripped.length > 22 ? stripped.slice(0, 22) : stripped;
+  }
+
+  return raw;
+}
+
+export interface SchAttrPlacement {
+  readonly designator: { readonly x: number; readonly y: number; readonly align: string };
+  readonly name: { readonly x: number; readonly y: number; readonly align: string };
+}
+
+/** 计算离线/客户端统一使用的原理图组件 Designator / Name 放置坐标（基于真实本体框避让引脚与导线） */
+export function computeSchAttrPositions(
+  x: number,
+  y: number,
+  pins: readonly DesignPinSpec[],
+  rotation = 0,
+  symbolBBox?: BoundingBox2D | undefined
+): SchAttrPlacement {
+  const rad = (rotation * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+
+  const rotatePt = (lx: number, ly: number): { x: number; y: number } => ({
+    x: x + lx * cos - ly * sin,
+    y: y + lx * sin + ly * cos
+  });
+
+  // 1. 优先依据引脚内端（扣除引脚长度）或官方 symbolBBox 推导本体框
+  let bodyMinX = Number.POSITIVE_INFINITY;
+  let bodyMaxX = Number.NEGATIVE_INFINITY;
+  let bodyMinY = Number.POSITIVE_INFINITY;
+  let bodyMaxY = Number.NEGATIVE_INFINITY;
+
+  let pinMinX = Number.POSITIVE_INFINITY;
+  let pinMaxX = Number.NEGATIVE_INFINITY;
+  let pinMinY = Number.POSITIVE_INFINITY;
+  let pinMaxY = Number.NEGATIVE_INFINITY;
+
+  for (const p of pins) {
+    const tip = rotatePt(p.x, p.y);
+    if (tip.x < pinMinX) pinMinX = tip.x;
+    if (tip.x > pinMaxX) pinMaxX = tip.x;
+    if (tip.y < pinMinY) pinMinY = tip.y;
+    if (tip.y > pinMaxY) pinMaxY = tip.y;
+
+    const len = p.length ?? 10;
+    const pRot = ((p.rotation ?? 0) % 360 + 360) % 360;
+    let ix = p.x;
+    let iy = p.y;
+    if (pRot === 0) ix = p.x - len;
+    else if (pRot === 180) ix = p.x + len;
+    else if (pRot === 90) iy = p.y - len;
+    else if (pRot === 270) iy = p.y + len;
+    const inner = rotatePt(ix, iy);
+    if (inner.x < bodyMinX) bodyMinX = inner.x;
+    if (inner.x > bodyMaxX) bodyMaxX = inner.x;
+    if (inner.y < bodyMinY) bodyMinY = inner.y;
+    if (inner.y > bodyMaxY) bodyMaxY = inner.y;
+  }
+
+  if (symbolBBox) {
+    const corners = [
+      rotatePt(symbolBBox.minX, symbolBBox.minY),
+      rotatePt(symbolBBox.maxX, symbolBBox.minY),
+      rotatePt(symbolBBox.maxX, symbolBBox.maxY),
+      rotatePt(symbolBBox.minX, symbolBBox.maxY)
+    ];
+    let sbMinX = Number.POSITIVE_INFINITY;
+    let sbMaxX = Number.NEGATIVE_INFINITY;
+    let sbMinY = Number.POSITIVE_INFINITY;
+    let sbMaxY = Number.NEGATIVE_INFINITY;
+    for (const c of corners) {
+      if (c.x < sbMinX) sbMinX = c.x;
+      if (c.x > sbMaxX) sbMaxX = c.x;
+      if (c.y < sbMinY) sbMinY = c.y;
+      if (c.y > sbMaxY) sbMaxY = c.y;
+    }
+    if (Number.isFinite(sbMinX)) {
+      bodyMinX = Number.isFinite(bodyMinX) ? Math.min(bodyMinX, sbMinX) : sbMinX;
+      bodyMaxX = Number.isFinite(bodyMaxX) ? Math.max(bodyMaxX, sbMaxX) : sbMaxX;
+      bodyMinY = Number.isFinite(bodyMinY) ? Math.min(bodyMinY, sbMinY) : sbMinY;
+      bodyMaxY = Number.isFinite(bodyMaxY) ? Math.max(bodyMaxY, sbMaxY) : sbMaxY;
+    }
+  }
+
+  if (!Number.isFinite(bodyMinX)) {
+    bodyMinX = x - 10;
+    bodyMaxX = x + 10;
+    bodyMinY = y - 10;
+    bodyMaxY = y + 10;
+  }
+  if (!Number.isFinite(pinMinX)) {
+    pinMinX = bodyMinX;
+    pinMaxX = bodyMaxX;
+    pinMinY = bodyMinY;
+    pinMaxY = bodyMaxY;
+  }
+
+  // 2. 两脚元件区分竖直与水平摆放（参考 easyeda-eprj3-skill attrRows 规范）：
+  //    - 竖直两脚件（两脚沿 Y 轴排列，导线从上下接入）：Designator 与 Name 统一放本体右侧，避免压导线
+  //    - 水平两脚件（两脚沿 X 轴排列，导线从左右接入）：Designator 放正上方、Name 放正下方
+  if (pins.length === 2) {
+    const spanX = pinMaxX - pinMinX;
+    const spanY = pinMaxY - pinMinY;
+    const isVertical = spanY > spanX + 2;
+    if (isVertical) {
+      const cy = (bodyMinY + bodyMaxY) / 2;
+      const rightEdge = Math.max(bodyMaxX, x + 8);
+      return {
+        designator: { x: roundCoord(rightEdge + 8, 2), y: roundCoord(cy + 7, 2), align: "LEFT_MIDDLE" },
+        name: { x: roundCoord(rightEdge + 8, 2), y: roundCoord(cy - 7, 2), align: "LEFT_MIDDLE" }
+      };
+    }
+    const topEdge = Math.max(bodyMaxY, y + 7);
+    const botEdge = Math.min(bodyMinY, y - 7);
+    return {
+      designator: { x: roundCoord(x, 2), y: roundCoord(topEdge + 11, 2), align: "CENTER_MIDDLE" },
+      name: { x: roundCoord(x, 2), y: roundCoord(botEdge - 13, 2), align: "CENTER_MIDDLE" }
+    };
+  }
+
+  // 3. 多引脚 IC / 连接器：留出充足上下安全距，杜绝型号文字压芯片底边线或端子本体
+  const topY = roundCoord(Math.max(bodyMaxY, pinMaxY, y + 10) + 16, 2);
+  const botY = roundCoord(Math.min(bodyMinY, pinMinY, y - 10) - 18, 2);
+  return {
+    designator: { x: roundCoord(x, 2), y: topY, align: "CENTER_MIDDLE" },
+    name: { x: roundCoord(x, 2), y: botY, align: "CENTER_MIDDLE" }
+  };
+}
+
+export interface SchAttrItemForAvoidance {
+  readonly pageName: string;
+  readonly designator: string;
+  readonly key: "Designator" | "Name";
+  readonly value: string;
+  readonly x: number;
+  readonly y: number;
+  readonly align: string;
+}
+
+/**
+ * 原理图文字标签轻量碰撞避让器（参考 tscircuit TraceLabelOverlapAvoidanceSolver 思路）：
+ * 检测同一图页内文字彼此重叠以及压在元件本体/旗标上，尝试小步偏移至无碰撞空位。
+ */
+export function resolveNonOverlappingSchAttrs(
+  items: readonly SchAttrItemForAvoidance[],
+  obstaclesByPage: ReadonlyMap<string, readonly BoundingBox2D[]>
+): readonly SchAttrItemForAvoidance[] {
+  const estimateBox = (x: number, y: number, text: string, align: string): BoundingBox2D => {
+    const w = Math.max(14, Math.min(130, text.length * 5.2));
+    const h = 9;
+    if (align.startsWith("LEFT")) {
+      return { minX: x, maxX: x + w, minY: y - h / 2, maxY: y + h / 2 };
+    }
+    if (align.startsWith("RIGHT")) {
+      return { minX: x - w, maxX: x, minY: y - h / 2, maxY: y + h / 2 };
+    }
+    return { minX: x - w / 2, maxX: x + w / 2, minY: y - h / 2, maxY: y + h / 2 };
+  };
+
+  const overlaps = (a: BoundingBox2D, b: BoundingBox2D): boolean =>
+    a.minX < b.maxX && a.maxX > b.minX && a.minY < b.maxY && a.maxY > b.minY;
+
+  const placedByPage = new Map<string, BoundingBox2D[]>();
+  const out: SchAttrItemForAvoidance[] = [];
+  const offsets: readonly (readonly [number, number])[] = [
+    [0, 0],
+    [0, 12],
+    [0, -12],
+    [18, 0],
+    [-18, 0],
+    [18, 12],
+    [-18, 12],
+    [18, -12],
+    [-18, -12],
+    [0, 24],
+    [0, -24]
+  ];
+
+  for (const item of items) {
+    const placed = placedByPage.get(item.pageName) ?? [];
+    const obs = obstaclesByPage.get(item.pageName) ?? [];
+    let bestX = item.x;
+    let bestY = item.y;
+    let bestBox = estimateBox(item.x, item.y, item.value, item.align);
+    let bestHits = Number.POSITIVE_INFINITY;
+
+    for (const [dx, dy] of offsets) {
+      const cx = roundCoord(item.x + dx, 2);
+      const cy = roundCoord(item.y + dy, 2);
+      const box = estimateBox(cx, cy, item.value, item.align);
+      let hits = 0;
+      for (const p of placed) {
+        if (overlaps(box, p)) hits += 2;
+      }
+      for (const o of obs) {
+        if (overlaps(box, o)) hits += 1;
+      }
+      if (hits < bestHits) {
+        bestHits = hits;
+        bestX = cx;
+        bestY = cy;
+        bestBox = box;
+        if (hits === 0) break;
+      }
+    }
+
+    placed.push(bestBox);
+    placedByPage.set(item.pageName, placed);
+    out.push({ ...item, x: bestX, y: bestY });
+  }
+
+  return out;
+}
+
+function buildSheetContent(
+  spec: DesignSpec,
+  schematicTitle: string,
+  schematicUuid: string,
+  sheetName: string,
+  sheetUuid: string,
+  clientId: string,
+  ownerUuid: string,
+  pageNo: number,
+  pageCount: number,
+  compByRef: ReadonlyMap<string, DesignComponentSpec>,
+  skeletonOnly = false
+): string {
+  const defaultSheet = spec.sheets?.[0] ?? "P1";
+  const frameSymbolUuid = deterministicUuid(`frame_sym:A4:${spec.projectName}:${sheetUuid}`);
+  const frameDeviceUuid = deterministicUuid(`frame_dev:A4:${spec.projectName}:${sheetUuid}`);
+  const frameSource = `${deterministicUuid(`frame_src:${spec.projectName}:${sheetUuid}`, 32)}|${ownerUuid}`;
+  const frameCompId = deterministicUuid(`frame_comp:${sheetName}:${sheetUuid}`);
+  const mainLines: string[] = [];
+  let ticket = 1;
+  const nextTicket = (): number => ticket++;
+
+  const now = Date.now();
+  mainLines.push(
+    serializeV3LogRecord(
+      { type: "DOCHEAD", ticket: nextTicket() },
+      {
+        docType: "SCH_PAGE",
+        client: clientId,
+        uuid: sheetUuid,
+        updateTime: now,
+        version: String(now),
+        editVersion: "2.3.0",
+        user: {}
+      }
+    )
+  );
+  mainLines.push(
+    serializeV3LogRecord(
+      { type: "META", ticket: nextTicket(), id: "META" },
+      { title: sheetName, schematic: schematicUuid, source: "", zIndex: pageNo }
+    )
+  );
+  mainLines.push(
+    serializeV3LogRecord(
+      { type: "CANVAS", ticket: nextTicket(), id: "CANVAS" },
+      { originX: 0, originY: 0, gridXSize: 10, gridYSize: 10, snapXSize: 5, snapYSize: 5 }
+    )
+  );
+
+  // 0. 官方原生 A4 原理图图框（Drawing-Symbol_A4, 1170×825）
+  mainLines.push(
+    ...buildA4FrameSheetRecords(
+      frameCompId,
+      frameSymbolUuid,
+      frameDeviceUuid,
+      spec.projectName,
+      sheetName,
+      nextTicket,
+      schematicTitle,
+      pageNo,
+      pageCount
+    )
+  );
+
+  // 收集本页引用的嵌入式符号文档（官方格式要求嵌入式文档全部位于主文档 SCH_PAGE 之前）
+  const embeddedSymbols = new Map<
+    string,
+    {
+      readonly title: string;
+      readonly pins: readonly DesignPinSpec[];
+      readonly specialKind?: "power" | "ground" | "port";
+    }
+  >();
+
+  // 1. 常规器件（skeletonOnly 模式下由嘉立创客户端 Session 1 通过官方系统库 API 实例化）
+  if (!skeletonOnly) {
+    const sheetPlaces = spec.sch.place.filter((p) => (p.sheet ?? defaultSheet) === sheetName);
+    for (const place of sheetPlaces) {
+      const comp = compByRef.get(place.ref);
+      if (!comp) continue;
+      const pins = resolveSymbolPins(comp.symbol, comp.customPins);
+      const symKey = `${comp.symbol}:${comp.customPins ? comp.ref : "preset"}`;
+      const symbolUuid = deterministicUuid(`sym:${symKey}`);
+      const deviceUuid = deterministicUuid(`dev:${comp.device ?? comp.symbol}:${comp.footprint}`);
+      if (!embeddedSymbols.has(symbolUuid)) {
+        embeddedSymbols.set(symbolUuid, { title: comp.symbol, pins });
+      }
+
+      const compId = deterministicUuid(`sch_comp:${sheetName}:${comp.ref}`);
+      const attrPos = computeSchAttrPositions(place.x, place.y, pins, place.rotation ?? 0);
+      const cleanName = formatCleanDisplayName(comp.value, comp.device, comp.ref);
+      mainLines.push(
+        serializeV3LogRecord(
+          { type: "COMPONENT", ticket: nextTicket(), id: compId },
+          {
+            partId: "part_1",
+            x: roundCoord(place.x),
+            y: roundCoord(place.y),
+            rotation: roundCoord(place.rotation ?? 0),
+            isMirror: place.isMirror === true,
+            attrs: {
+              Footprints: "[]",
+              Devices: "[]",
+              DeviceName: JSON.stringify({
+                uuid: deviceUuid,
+                name: comp.device ?? comp.symbol,
+                source: ""
+              }),
+              FootprintName: comp.footprint,
+              pinClass: {},
+              differentialPairClass: {},
+              Symbols: "[]"
+            },
+            zIndex: ticket,
+            yAxisDirection: "up"
+          }
+        )
+      );
+      mainLines.push(
+        serializeV3LogRecord(
+          { type: "ATTR", ticket: nextTicket(), id: `${compId}_sym` },
+          { parentId: compId, key: "Symbol", value: symbolUuid, valueVisible: false, yAxisDirection: "up" }
+        )
+      );
+      mainLines.push(
+        serializeV3LogRecord(
+          { type: "ATTR", ticket: nextTicket(), id: `${compId}_dev` },
+          { parentId: compId, key: "Device", value: deviceUuid, valueVisible: false, yAxisDirection: "up" }
+        )
+      );
+      mainLines.push(
+        serializeV3LogRecord(
+          { type: "ATTR", ticket: nextTicket(), id: `${compId}_des` },
+          {
+            parentId: compId,
+            key: "Designator",
+            value: comp.ref,
+            x: attrPos.designator.x,
+            y: attrPos.designator.y,
+            rotation: 0,
+            align: attrPos.designator.align,
+            valueVisible: true,
+            yAxisDirection: "up"
+          }
+        )
+      );
+      mainLines.push(
+        serializeV3LogRecord(
+          { type: "ATTR", ticket: nextTicket(), id: `${compId}_name` },
+          {
+            parentId: compId,
+            key: "Name",
+            value: cleanName,
+            x: attrPos.name.x,
+            y: attrPos.name.y,
+            rotation: 0,
+            align: attrPos.name.align,
+            valueVisible: true,
+            yAxisDirection: "up"
+          }
+        )
+      );
+      mainLines.push(
+        serializeV3LogRecord(
+          { type: "ATTR", ticket: nextTicket(), id: `${compId}_val` },
+          { parentId: compId, key: "Value", value: cleanName, valueVisible: false, yAxisDirection: "up" }
+        )
+      );
+      mainLines.push(
+        serializeV3LogRecord(
+          { type: "ATTR", ticket: nextTicket(), id: `${compId}_fp` },
+          { parentId: compId, key: "Footprint", value: comp.footprint, valueVisible: false, yAxisDirection: "up" }
+        )
+      );
+      if (comp.lcsc) {
+        mainLines.push(
+          serializeV3LogRecord(
+            { type: "ATTR", ticket: nextTicket(), id: `${compId}_lcsc` },
+            { parentId: compId, key: "Supplier Part", value: comp.lcsc, valueVisible: false, yAxisDirection: "up" }
+          )
+        );
+      }
+    }
+  }
+
+  // 2. 电源/地（docType: 18）与网络端口（docType: 19）特殊器件
+  //    skeletonOnly 模式下仅写出 port（power/ground 由 Session 1 的 addNetFlag 放置官方原生符号）
+  const sheetFlags = (spec.sch.flags ?? []).filter(
+    (f) => (f.sheet ?? defaultSheet) === sheetName && (!skeletonOnly || f.kind === "port")
+  );
+  for (let i = 0; i < sheetFlags.length; i += 1) {
+    const flag = sheetFlags[i]!;
+    const specialDocType: 18 | 19 = flag.kind === "port" ? 19 : 18;
+    const title =
+      flag.kind === "port"
+        ? `Port-${flag.net}`
+        : flag.kind === "ground"
+          ? `Ground-${flag.net}`
+          : `Power-${flag.net}`;
+    const symbolUuid = deterministicUuid(`special_sym:${specialDocType}:${title}`);
+    const deviceUuid = deterministicUuid(`special_dev:${specialDocType}:${title}`);
+    if (!embeddedSymbols.has(symbolUuid)) {
+      embeddedSymbols.set(symbolUuid, {
+        title,
+        pins: [{ number: "1", name: flag.net, x: 0, y: 0, rotation: 0, length: 0 }],
+        specialKind: flag.kind
+      });
+    }
+
+    const flagId = deterministicUuid(`sch_flag:${sheetName}:${i}:${flag.net}:${flag.x}:${flag.y}`);
+    const flagRot = ((flag.rotation ?? 0) % 360 + 360) % 360;
+    const labelOffset =
+      flag.kind === "power"
+        ? { x: roundCoord(flag.x), y: roundCoord(flag.y + 15), align: "CENTER_BOTTOM" }
+        : flag.kind === "ground"
+          ? { x: roundCoord(flag.x), y: roundCoord(flag.y - 22), align: "CENTER_TOP" }
+          : flagRot === 180
+            ? { x: roundCoord(flag.x - 32), y: roundCoord(flag.y), align: "RIGHT_MIDDLE" }
+            : flagRot === 90
+              ? { x: roundCoord(flag.x + 12), y: roundCoord(flag.y + 16), align: "LEFT_MIDDLE" }
+              : flagRot === 270
+                ? { x: roundCoord(flag.x + 12), y: roundCoord(flag.y - 16), align: "LEFT_MIDDLE" }
+                : { x: roundCoord(flag.x + 32), y: roundCoord(flag.y), align: "LEFT_MIDDLE" };
+
+    mainLines.push(
+      serializeV3LogRecord(
+        { type: "COMPONENT", ticket: nextTicket(), id: flagId },
+        {
+          partId: "part_1",
+          x: roundCoord(flag.x),
+          y: roundCoord(flag.y),
+          rotation: roundCoord(flag.rotation ?? 0),
+          isMirror: false,
+          attrs: {
+            Footprints: "[]",
+            Devices: "[]",
+            DeviceName: null,
+            FootprintName: null
+          },
+          zIndex: ticket,
+          yAxisDirection: "up"
+        }
+      )
+    );
+    mainLines.push(
+      serializeV3LogRecord(
+        { type: "ATTR", ticket: nextTicket(), id: `${flagId}_sym` },
+        { parentId: flagId, key: "Symbol", value: symbolUuid, valueVisible: false, yAxisDirection: "up" }
+      )
+    );
+    mainLines.push(
+      serializeV3LogRecord(
+        { type: "ATTR", ticket: nextTicket(), id: `${flagId}_dev` },
+        { parentId: flagId, key: "Device", value: deviceUuid, valueVisible: false, yAxisDirection: "up" }
+      )
+    );
+    mainLines.push(
+      serializeV3LogRecord(
+        { type: "ATTR", ticket: nextTicket(), id: `${flagId}_name` },
+        {
+          parentId: flagId,
+          key: "Name",
+          value: flag.net,
+          x: labelOffset.x,
+          y: labelOffset.y,
+          rotation: 0,
+          align: labelOffset.align,
+          valueVisible: flag.kind !== "ground",
+          yAxisDirection: "up"
+        }
+      )
+    );
+    mainLines.push(
+      serializeV3LogRecord(
+        { type: "ATTR", ticket: nextTicket(), id: `${flagId}_gnet` },
+        { parentId: flagId, key: "Global Net Name", value: flag.net, valueVisible: false, yAxisDirection: "up" }
+      )
+    );
+  }
+
+  // 3. 导线（skeletonOnly 模式下由 Session 1 的 sch_SourcePrimitiveWire.add 放置）
+  if (!skeletonOnly) {
+    const sheetWires = spec.sch.wires.filter((w) => (w.sheet ?? defaultSheet) === sheetName);
+    for (let wi = 0; wi < sheetWires.length; wi += 1) {
+      const wire = sheetWires[wi]!;
+      const wireId = deterministicUuid(`sch_wire:${sheetName}:${wi}`);
+      mainLines.push(
+        serializeV3LogRecord(
+          { type: "WIRE", ticket: nextTicket(), id: wireId },
+          { zIndex: ticket }
+        )
+      );
+      let midX = 0;
+      let midY = 0;
+      for (let pi = 0; pi + 1 < wire.points.length; pi += 1) {
+        const [x1, y1] = wire.points[pi]!;
+        const [x2, y2] = wire.points[pi + 1]!;
+        if (pi === 0) {
+          midX = roundCoord((x1 + x2) / 2);
+          midY = roundCoord((y1 + y2) / 2);
+        }
+        mainLines.push(
+          serializeV3LogRecord(
+            { type: "LINE", ticket: nextTicket(), id: deterministicUuid(`sch_line:${sheetName}:${wi}:${pi}`) },
+            {
+              fillColor: null,
+              fillStyle: null,
+              strokeColor: null,
+              strokeStyle: null,
+              strokeWidth: null,
+              startX: roundCoord(x1),
+              startY: roundCoord(y1),
+              endX: roundCoord(x2),
+              endY: roundCoord(y2),
+              lineGroup: wireId,
+              yAxisDirection: "up"
+            }
+          )
+        );
+      }
+      if (wire.net) {
+        mainLines.push(
+          serializeV3LogRecord(
+            { type: "ATTR", ticket: nextTicket(), id: `${wireId}_net` },
+            {
+              parentId: wireId,
+              key: "NET",
+              value: wire.net,
+              x: midX,
+              y: midY,
+              keyVisible: false,
+              valueVisible: false,
+              yAxisDirection: "up"
+            }
+          )
+        );
+      }
+    }
+  }
+
+  // 4. 严格按嘉立创官方容器块序拼装：先全部嵌入式库文档（Drawing-Symbol_A4 + SYMBOL），最后主文档 SCH_PAGE
+  const prefixLines: string[] = [
+    ...buildA4FrameEmbeddedDocs(frameSymbolUuid, frameDeviceUuid, clientId, frameSource)
+  ];
+  for (const [symbolUuid, sym] of embeddedSymbols.entries()) {
+    prefixLines.push(...buildEmbeddedSymbolDoc(symbolUuid, sym.title, sym.pins, sym.specialKind));
+  }
+
+  return `${[...prefixLines, ...mainLines].join("\n")}\n`;
+}
+
+function buildPcbContent(
+  spec: DesignSpec,
+  pcbTitle: string,
+  pcbUuid: string,
+  boardUuid: string,
+  clientId: string,
+  compByRef: ReadonlyMap<string, DesignComponentSpec>,
+  skeletonOnly = false
+): string {
+  const preamble = buildOfficialPcbPreambleLines({
+    pcbUuid,
+    pcbTitle,
+    boardUuid,
+    clientId,
+    layersCount: spec.board.layers ?? 2
+  });
+  const mainLines: string[] = [...preamble.lines];
+  let ticket = preamble.maxTicket + 1;
+  const nextTicket = (): number => ticket++;
+
+  // 非空网络表声明（官方 preamble 已含必填空网络 ""）
+  for (const net of Object.keys(spec.nets)) {
+    if (!net) continue;
+    mainLines.push(
+      serializeV3LogRecord(
+        { type: "NET", ticket: nextTicket(), id: JSON.stringify(["NET", net]) },
+        {
+          netType: null,
+          specialColor: null,
+          retLine: true,
+          differentialName: null,
+          isPositiveNet: false,
+          equalLengthGroupName: null
+        }
+      )
+    );
+  }
+
+  // 反查每个 REF.PIN 所属网络
+  const netByRefPin = new Map<string, string>();
+  for (const [netName, members] of Object.entries(spec.nets)) {
+    for (const member of members) {
+      netByRefPin.set(member, netName);
+    }
+  }
+
+  // 板框（BOARD_OUTLINE, layerId: 11, ["R", minX, maxY, widthMil, heightMil, 0, 0]）
+  const originX = roundCoord(spec.board.originXMil ?? 0);
+  const originY = roundCoord(spec.board.originYMil ?? 0);
+  const widthMil = mmToMil(spec.board.widthMm);
+  const heightMil = mmToMil(spec.board.heightMm);
+  const maxY = roundCoord(originY + heightMil);
+
+  mainLines.push(
+    serializeV3LogRecord(
+      { type: "POLY", ticket: nextTicket(), id: deterministicUuid(`pcb_outline:${pcbTitle}`) },
+      {
+        partitionId: "",
+        groupId: 0,
+        netName: "",
+        layerId: 11,
+        width: 10,
+        path: ["R", originX, maxY, widthMil, heightMil, 0, 0],
+        locked: false,
+        zIndex: -1,
+        polyType: "BOARD_OUTLINE"
+      }
+    )
+  );
+
+  if (skeletonOnly) {
+    return `${mainLines.join("\n")}\n`;
+  }
+
+  // 收集嵌入式 FOOTPRINT 子文档（官方格式要求置于主文档 PCB 之前）
+  const embeddedFootprints = new Map<
+    string,
+    { readonly title: string; readonly pads: readonly DesignPadSpec[] }
+  >();
+
+  for (const place of spec.pcb?.place ?? []) {
+    const comp = compByRef.get(place.ref);
+    if (!comp) continue;
+    const pads = resolveFootprintPads(comp.footprint, comp.customPads);
+    const fpKey = `${comp.footprint}:${comp.customPads ? comp.ref : "preset"}`;
+    const footprintUuid = deterministicUuid(`fp:${fpKey}`);
+    if (!embeddedFootprints.has(footprintUuid)) {
+      embeddedFootprints.set(footprintUuid, { title: comp.footprint, pads });
+    }
+
+    const compId = deterministicUuid(`pcb_comp:${pcbTitle}:${comp.ref}`);
+    const layerId = place.layer === "bottom" ? 2 : 1;
+    const silkLayerId = place.layer === "bottom" ? 4 : 3;
+    let maxPadY = 20;
+    for (const p of pads) {
+      const topEdge = Math.abs(p.y) + p.height / 2;
+      if (topEdge > maxPadY) maxPadY = topEdge;
+    }
+
+    mainLines.push(
+      serializeV3LogRecord(
+        { type: "COMPONENT", ticket: nextTicket(), id: compId },
+        {
+          partitionId: "",
+          groupId: 0,
+          layerId,
+          x: roundCoord(place.xMil),
+          y: roundCoord(place.yMil),
+          angle: roundCoord(place.angle ?? 0),
+          attrs: {
+            FootprintName: JSON.stringify({
+              uuid: footprintUuid,
+              name: comp.footprint,
+              source: ""
+            })
+          },
+          locked: place.locked === true,
+          zIndex: -1,
+          pinSwap: false,
+          footprintPrimitives: true
+        }
+      )
+    );
+    mainLines.push(
+      serializeV3LogRecord(
+        { type: "ATTR", ticket: nextTicket(), id: `${compId}_fp` },
+        { parentId: compId, key: "Footprint", value: footprintUuid, valueVisible: false }
+      )
+    );
+    mainLines.push(
+      serializeV3LogRecord(
+        { type: "ATTR", ticket: nextTicket(), id: `${compId}_des` },
+        {
+          parentId: compId,
+          key: "Designator",
+          value: comp.ref,
+          layerId: silkLayerId,
+          x: roundCoord(place.xMil),
+          y: roundCoord(place.yMil + maxPadY + 26),
+          fontSize: 32,
+          lineWidth: 5,
+          valueVisible: true
+        }
+      )
+    );
+    mainLines.push(
+      serializeV3LogRecord(
+        { type: "ATTR", ticket: nextTicket(), id: `${compId}_val` },
+        { parentId: compId, key: "Value", value: comp.value, valueVisible: false }
+      )
+    );
+
+    // PAD_NET 绑定每个焊盘的网络名
+    for (let i = 0; i < pads.length; i += 1) {
+      const pad = pads[i]!;
+      const padNet = netByRefPin.get(`${comp.ref}.${pad.number}`);
+      if (!padNet) continue;
+      const padNetId = JSON.stringify(["PAD_NET", compId, pad.number, `pad_${i + 1}`]);
+      mainLines.push(
+        serializeV3LogRecord(
+          { type: "PAD_NET", ticket: nextTicket(), id: padNetId },
+          { padNet }
+        )
+      );
+    }
+  }
+
+  // 走线（LINE）
+  for (let ti = 0; ti < (spec.pcb?.tracks ?? []).length; ti += 1) {
+    const trk = spec.pcb!.tracks![ti]!;
+    const layerId = resolvePcbLayerId(trk.layer);
+    for (let pi = 0; pi + 1 < trk.points.length; pi += 1) {
+      const [x1, y1] = trk.points[pi]!;
+      const [x2, y2] = trk.points[pi + 1]!;
+      mainLines.push(
+        serializeV3LogRecord(
+          { type: "LINE", ticket: nextTicket(), id: deterministicUuid(`pcb_trk:${ti}:${pi}`) },
+          {
+            partitionId: "",
+            groupId: 0,
+            netName: trk.net,
+            layerId,
+            startX: roundCoord(x1),
+            startY: roundCoord(y1),
+            endX: roundCoord(x2),
+            endY: roundCoord(y2),
+            width: roundCoord(trk.widthMil),
+            locked: trk.locked === true,
+            zIndex: -1
+          }
+        )
+      );
+    }
+  }
+
+  // 过孔（VIA）
+  for (let vi = 0; vi < (spec.pcb?.vias ?? []).length; vi += 1) {
+    const via = spec.pcb!.vias![vi]!;
+    mainLines.push(
+      serializeV3LogRecord(
+        { type: "VIA", ticket: nextTicket(), id: deterministicUuid(`pcb_via:${vi}`) },
+        {
+          partitionId: "",
+          groupId: 0,
+          netName: via.net,
+          ruleName: "viaSize",
+          centerX: roundCoord(via.xMil),
+          centerY: roundCoord(via.yMil),
+          holeDiameter: roundCoord(via.holeMil),
+          viaDiameter: roundCoord(via.diameterMil),
+          viaType: "NORMAL",
+          topSolderExpansion: null,
+          bottomSolderExpansion: null,
+          unusedInnerLayers: [],
+          locked: via.locked === true,
+          zIndex: -1
+        }
+      )
+    );
+  }
+
+  // 严格按官方容器块序：嵌入式 FOOTPRINT 子文档在前，PCB 主文档在最后
+  const prefixLines: string[] = [];
+  for (const [fpUuid, fp] of embeddedFootprints.entries()) {
+    prefixLines.push(...buildEmbeddedFootprintDoc(fpUuid, fp.title, fp.pads));
+  }
+
+  return `${[...prefixLines, ...mainLines].join("\n")}\n`;
+}
+
+export interface WrittenSkeletonInfo {
+  readonly projectDir: string;
+  readonly manifestPath: string;
+  readonly schematicTitle: string;
+  readonly schematicUuid: string;
+  readonly pcbTitle: string;
+  readonly pcbUuid: string;
+  readonly sheetNames: readonly string[];
+}
+
+/** 校验并物化 DesignSpec（执行 autoWire + autoPlace，返回确定性规范） */
+export function materializeDesignSpec(rawSpec: unknown): DesignSpec {
+  const validated = validateDesignSpec(rawSpec);
+  return autoPlacePcb(autoWireSchematic(validated));
+}
+
+/** 仅运行 DesignSpec 校验、自动连线/布局物化、双尺度几何解析与写盘前连通性预检，绝不触碰磁盘 */
+export function planDesignSpec(rawSpec: unknown): Eprj3PlanReport {
+  const spec = materializeDesignSpec(rawSpec);
+  return runPrewriteConnectivityGate(spec);
+}
+
+async function writeProjectFiles(
+  workspaceRoot: string,
+  spec: DesignSpec,
+  options: Eprj3BuildOptions,
+  skeletonOnly: boolean
+): Promise<WrittenSkeletonInfo> {
+  const projectDir = await resolveSafeWritePath(workspaceRoot, options.projectDir);
+  const manifestRel = `${spec.projectName}.eprj3`;
+  const manifestAbs = await resolveSafeWritePath(workspaceRoot, `${options.projectDir}/${manifestRel}`);
+  if (existsSync(manifestAbs) && options.overwrite !== true) {
+    throw new Error(
+      `目标工程已存在 '${manifestRel}'：为防止清空已有手工布局与走线，请优先使用 eda_project_patch 增量修改，或显式传 overwrite=true`
+    );
+  }
+
+  const schematicTitle = spec.schematicTitle ?? "Schematic1";
+  const pcbTitle = spec.pcbTitle ?? "PCB1";
+  const sheetNames = spec.sheets && spec.sheets.length > 0 ? spec.sheets : ["P1"];
+
+  // 覆写重建时彻底清理旧 .eprj3 清单与 sch/pcb/panel 目录，杜绝客户端合并出重复 boards/schematics/pcbs 节点与 UUID 冲突
+  if (options.overwrite === true && existsSync(projectDir)) {
+    const existingEntries = await readdir(projectDir, { withFileTypes: true }).catch(() => []);
+    for (const ent of existingEntries) {
+      if (ent.isFile() && ent.name.endsWith(".eprj3")) {
+        await rm(join(projectDir, ent.name), { force: true });
+      }
+    }
+    await rm(await resolveSafeWritePath(projectDir, "sch"), { recursive: true, force: true });
+    await rm(await resolveSafeWritePath(projectDir, "pcb"), { recursive: true, force: true });
+    await rm(await resolveSafeWritePath(projectDir, "panel"), { recursive: true, force: true });
+  }
+  const salt = skeletonOnly ? randomBytes(8).toString("hex") : "";
+  const ownerUuid = deterministicUuid(`owner:lineda:${salt}`, 32);
+  const clientId = deriveClientId(ownerUuid);
+  const boardUuid = deterministicUuid(`board:${spec.projectName}:${salt}`);
+  const schematicUuid = deterministicUuid(`schematic:${spec.projectName}:${schematicTitle}:${salt}`);
+  const pcbUuid = deterministicUuid(`pcb:${spec.projectName}:${pcbTitle}:${salt}`);
+  const now = Date.now();
+  const isoNow = new Date(now).toISOString().replace("T", " ").slice(0, 19);
+  const compByRef = new Map(spec.components.map((c) => [c.ref, c]));
+
+  const sheetsProfile: Record<
+    string,
+    {
+      readonly uuid: string;
+      readonly title: string;
+      readonly schematic_uuid: string;
+      readonly zIndex: number;
+      readonly source: string;
+      readonly version: string;
+      readonly updateTime: number;
+    }
+  > = {};
+  const sheetFilesToWrite: { readonly relPath: string; readonly content: string }[] = [];
+
+  for (let si = 0; si < sheetNames.length; si += 1) {
+    const sheetName = sheetNames[si]!;
+    const sheetUuid = deterministicUuid(`sheet:${spec.projectName}:${schematicTitle}:${sheetName}:${salt}`);
+    sheetsProfile[sheetUuid] = {
+      uuid: sheetUuid,
+      title: sheetName,
+      schematic_uuid: schematicUuid,
+      zIndex: si + 1,
+      source: "",
+      version: String(now),
+      updateTime: now
+    };
+    const content = buildSheetContent(
+      spec,
+      schematicTitle,
+      schematicUuid,
+      sheetName,
+      sheetUuid,
+      clientId,
+      ownerUuid,
+      si + 1,
+      sheetNames.length,
+      compByRef,
+      skeletonOnly
+    );
+    sheetFilesToWrite.push({
+      relPath: `sch/${schematicTitle}/${sheetName}.esch2`,
+      content
+    });
+  }
+
+  const ecfgContent = buildSchematicEcfgContent(schematicUuid, schematicTitle, boardUuid, clientId);
+  const pcbContent = buildPcbContent(spec, pcbTitle, pcbUuid, boardUuid, clientId, compByRef, skeletonOnly);
+
+  // 严格对齐嘉立创官方 templates/project-index.eprj3 清单结构（零冗余字段、panels 默认为空对象）
+  const manifestObj = {
+    name: spec.projectName,
+    owner_uuid: ownerUuid,
+    creator_uuid: ownerUuid,
+    created_at: isoNow,
+    updated_at: isoNow,
+    modifier_uuid: ownerUuid,
+    content: "",
+    archive: false,
+    cbb_project: 0,
+    thumb: "",
+    ticket: 1,
+    g_ticket: 1,
+    boards: [],
+    block_symbol_attrs_groups: {},
+    default_sheet: "",
+    branch_uuid: "",
+    pcb_count: 1,
+    format: "folder",
+    profile: {
+      boards: {
+        [boardUuid]: {
+          uuid: boardUuid,
+          title: "Board1",
+          zIndex: 1
+        }
+      },
+      schematics: {
+        [schematicUuid]: {
+          uuid: schematicUuid,
+          name: schematicTitle,
+          board: boardUuid,
+          source: "",
+          version: String(now),
+          updateTime: now
+        }
+      },
+      sheets: sheetsProfile,
+      pcbs: {
+        [pcbUuid]: {
+          uuid: pcbUuid,
+          title: pcbTitle,
+          board: boardUuid,
+          parent_uuid: "",
+          source: "",
+          version: String(now),
+          updateTime: now
+        }
+      },
+      panels: {},
+      blockSymbols: {},
+      owner: { uuid: ownerUuid },
+      simSchematics: {},
+      simulations: {}
+    },
+    config: {
+      defaultSheet: "",
+      settings: {}
+    }
+  };
+
+  // 安全落盘全部文件
+  await mkdir(projectDir, { recursive: true });
+  await writeFile(manifestAbs, `${JSON.stringify(manifestObj, null, 2)}\n`, "utf-8");
+
+  const ecfgAbs = await resolveSafeWritePath(projectDir, `sch/${schematicTitle}/${schematicTitle}.ecfg`);
+  await mkdir(dirname(ecfgAbs), { recursive: true });
+  await writeFile(ecfgAbs, ecfgContent, "utf-8");
+
+  const evarAbs = await resolveSafeWritePath(projectDir, `sch/${schematicTitle}/${schematicTitle}.evar`);
+  await writeFile(evarAbs, "", "utf-8");
+
+  for (const sf of sheetFilesToWrite) {
+    const abs = await resolveSafeWritePath(projectDir, sf.relPath);
+    await mkdir(dirname(abs), { recursive: true });
+    await writeFile(abs, sf.content, "utf-8");
+  }
+
+  const pcbAbs = await resolveSafeWritePath(projectDir, `pcb/${pcbTitle}.epcb2`);
+  await mkdir(dirname(pcbAbs), { recursive: true });
+  await writeFile(pcbAbs, pcbContent, "utf-8");
+
+  return {
+    projectDir,
+    manifestPath: manifestAbs,
+    schematicTitle,
+    schematicUuid,
+    pcbTitle,
+    pcbUuid,
+    sheetNames
+  };
+}
+
+/** 写入官方两阶段客户端实例化用的标准骨架工程（含 A4 图框、port、完整 PCB 层栈/规则与板框，无占位空壳封装） */
+export async function buildClientSkeletonProject(
+  workspaceRoot: string,
+  spec: DesignSpec,
+  options: Eprj3BuildOptions
+): Promise<WrittenSkeletonInfo> {
+  return writeProjectFiles(workspaceRoot, spec, options, true);
+}
+
+/** 将 DesignSpec 确定性构建为 `.eprj3` 文件夹工程（离线矢量模式），并在落盘后回读摘要校验 */
+export async function buildEprj3Project(
+  workspaceRoot: string,
+  rawSpec: unknown,
+  options: Eprj3BuildOptions
+): Promise<Eprj3BuildResult> {
+  const spec = materializeDesignSpec(rawSpec);
+  const plan = runPrewriteConnectivityGate(spec);
+  const projectDir = await resolveSafeWritePath(workspaceRoot, options.projectDir);
+
+  if (options.planOnly === true || !plan.ok) {
+    return {
+      ok: plan.ok,
+      written: false,
+      projectDir,
+      plan
+    };
+  }
+
+  await writeProjectFiles(workspaceRoot, spec, options, false);
+
+  // 写入后强制回读核验
+  const loaded = await loadEprj3Project(workspaceRoot, options.projectDir);
+  const summary = summarizeLoadedProject(loaded);
+
+  return {
+    ok: true,
+    written: true,
+    projectDir: loaded.projectDir,
+    manifestPath: loaded.manifestPath,
+    plan,
+    summary,
+    instantiationMode: "offline"
+  };
+}

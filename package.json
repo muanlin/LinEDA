@@ -1,0 +1,64 @@
+{
+  "name": "lineda",
+  "version": "1.0.0",
+  "license": "MIT",
+  "author": "muanlin",
+  "homepage": "https://github.com/muanlin/LinEDA#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/muanlin/LinEDA.git"
+  },
+  "bugs": {
+    "url": "https://github.com/muanlin/LinEDA/issues"
+  },
+  "description": "基于 LinCode 插件微内核架构、嘉立创EDA专业版 CLI 与 .eprj3 工程格式的本地 TypeScript AI EDA Agent",
+  "keywords": [
+    "ai-agent",
+    "eda",
+    "pcb",
+    "schematic",
+    "easyeda-pro",
+    "lceda-pro",
+    "eprj3",
+    "plugin-framework",
+    "typescript"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/src/sdk.d.ts",
+      "default": "./dist/src/sdk.js"
+    },
+    "./sdk": {
+      "types": "./dist/src/sdk.d.ts",
+      "default": "./dist/src/sdk.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "configs",
+    "README.md"
+  ],
+  "bin": {
+    "lineda": "./dist/bin/lineda.js"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node src/bootstrap.ts",
+    "build": "node scripts/build.mjs",
+    "prepack": "node scripts/build.mjs",
+    "pack:check": "npm pack --dry-run",
+    "plugin:check": "node scripts/verify-plugin-pkg.mjs",
+    "dev:tui": "node src/bootstrap.ts --config configs/mock-tui.yaml",
+    "dev:web": "node src/bootstrap.ts --config configs/mock-web.yaml",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/unit/version.test.ts tests/contracts/plugin-runtime.test.ts tests/contracts/architecture-boundaries.test.ts tests/unit/eda-eprj3-codec.test.ts tests/unit/eda-eprj3-engine.test.ts tests/unit/eda-cli-library.test.ts tests/unit/eda-verify.test.ts tests/unit/eda-phase5.test.ts tests/unit/eda-p0-p1-fixes.test.ts tests/unit/eda-v2-quality.test.ts tests/unit/eda-v3-openability-readability.test.ts tests/integration/eda-web-panel.test.ts tests/unit/mock-chat.test.ts tests/unit/deepseek-provider.test.ts tests/unit/anthropic-provider.test.ts tests/unit/model-presets.test.ts tests/unit/models-command.test.ts tests/unit/agent-loop.test.ts tests/unit/agent-resilience.test.ts tests/unit/updater.test.ts tests/unit/files-read.test.ts tests/integration/plugin-agent.test.ts tests/unit/jsonl-store.test.ts tests/unit/context-basic.test.ts tests/unit/compaction.test.ts tests/unit/project-memory.test.ts tests/unit/files-write-approval.test.ts tests/integration/external-and-mcp.test.ts tests/integration/e2e-full-scenario.test.ts tests/unit/streaming-provider.test.ts tests/unit/dialog-selector.test.ts tests/unit/cli-tui.test.ts tests/unit/dsh-compat.test.ts tests/unit/session-manager.test.ts tests/unit/build-mode.test.ts tests/unit/dev-tools.test.ts tests/unit/sandbox.test.ts tests/unit/command-guard.test.ts tests/unit/session-fork.test.ts tests/unit/trajectory.test.ts tests/unit/yaml-config.test.ts tests/unit/cli-args.test.ts tests/unit/headless.test.ts tests/unit/workspace-config.test.ts tests/unit/plugin-discovery.test.ts tests/unit/creator-mode.test.ts tests/unit/command-manager.test.ts tests/unit/custom-commands.test.ts tests/unit/tool-schema.test.ts tests/unit/tools-executor.test.ts tests/unit/hooks.test.ts tests/unit/subagent.test.ts tests/integration/external-subagent.test.ts tests/unit/npm-plugin-loader.test.ts tests/integration/p15-e2e.test.ts tests/unit/web-security.test.ts tests/unit/web-approval-bridge.test.ts tests/unit/web-question-bridge.test.ts tests/unit/web-frontend-helpers.test.ts tests/integration/web-ui-e2e.test.ts tests/unit/doctor.test.ts tests/integration/compaction-fork-regression.test.ts tests/unit/project-init.test.ts tests/unit/multimodal-and-artifacts.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.0"
+  }
+}

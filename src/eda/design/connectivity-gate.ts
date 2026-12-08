@@ -1,0 +1,649 @@
+/**
+ * LinEDA - 写盘前连通性预检与几何解析门禁 (connectivity-gate)
+ *
+ * 根治 AI-EDA 领域最高发的「静默断路」故障：
+ * - `PRE001`：原理图导线端点悬空，未落在任何引脚、导线端点/T 节点、电源符号或网络端口上（给出最近目标与精确偏移）
+ * - `PRE002`：声明网络引用的 `REF.PIN` 未在原理图放置或引脚号不存在
+ * - `PRE003`：同一网络成员引脚未通过导线与电源/端口形成连通图（按 Union-Find 精确判定断路分量）
+ * - `PRE004`：跨页网络在参与图页缺少显式端口/全局电源符号（嘉立创EDA 同名导线不会自动跨页）
+ * - `PRE005`：声明为 `ncPins` 的引脚被导线或网络符号误连
+ * - `PRE006`：PCB 器件位号不存在、焊盘/器件越出安全板框（D014）、同面器件重叠（D013）或异网焊盘间距不足（D004）
+ * - `PRE007`：原理图不同声明网络因导线/端口碰撞而发生电气短路（写盘前拦截整板短接）
+ */
+
+import type {
+  ConnectivityIssue,
+  DesignSpec,
+  Eprj3PlanReport
+} from "../../contracts/services/eda.ts";
+import {
+  footprintPadToPcb,
+  mmToMil,
+  normalizeAngleDeg,
+  pcbPoint,
+  roundCoord,
+  sheetPoint,
+  symbolPinToSheet
+} from "../eprj3/units.ts";
+import { resolveFootprintPads, resolveSymbolPins } from "./presets.ts";
+
+const SNAP_EPSILON = 0.5; // 原理图 0.5 unit = 5 mil 吸附容差
+
+function pointKey(sheet: string, x: number, y: number): string {
+  return `${sheet}|${roundCoord(x, 2)}|${roundCoord(y, 2)}`;
+}
+
+function isPointOnOrthogonalSegment(
+  px: number,
+  py: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number
+): boolean {
+  const minX = Math.min(x1, x2) - SNAP_EPSILON;
+  const maxX = Math.max(x1, x2) + SNAP_EPSILON;
+  const minY = Math.min(y1, y2) - SNAP_EPSILON;
+  const maxY = Math.max(y1, y2) + SNAP_EPSILON;
+  if (px < minX || px > maxX || py < minY || py > maxY) {
+    return false;
+  }
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-6) {
+    return Math.hypot(px - x1, py - y1) <= SNAP_EPSILON;
+  }
+  const cross = Math.abs((px - x1) * dy - (py - y1) * dx) / len;
+  return cross <= SNAP_EPSILON;
+}
+
+class UnionFind {
+  private readonly parent = new Map<string, string>();
+
+  find(x: string): string {
+    let cur = this.parent.get(x);
+    if (cur === undefined) {
+      this.parent.set(x, x);
+      return x;
+    }
+    while (cur !== this.parent.get(cur)) {
+      const next = this.parent.get(cur);
+      if (!next) break;
+      cur = next;
+    }
+    this.parent.set(x, cur);
+    return cur;
+  }
+
+  union(a: string, b: string): void {
+    const ra = this.find(a);
+    const rb = this.find(b);
+    if (ra !== rb) {
+      this.parent.set(ra, rb);
+    }
+  }
+}
+
+interface ResolvedPinEntry {
+  readonly ref: string;
+  readonly pin: string;
+  readonly sheet: string;
+  readonly x: number;
+  readonly y: number;
+  readonly isNc: boolean;
+}
+
+/**
+ * 解析 DesignSpec 全部原理图引脚与 PCB 焊盘绝对坐标，并执行写盘前连通性预检。
+ */
+export function runPrewriteConnectivityGate(spec: DesignSpec): Eprj3PlanReport {
+  const defaultSheet = spec.sheets?.[0] ?? "P1";
+  const compByRef = new Map(spec.components.map((c) => [c.ref, c]));
+  const errors: ConnectivityIssue[] = [];
+  const warnings: ConnectivityIssue[] = [];
+
+  // 1. 解析全部原理图引脚绝对坐标
+  const resolvedPinsRecord: Record<
+    string,
+    Record<string, { readonly sheet: string; readonly x: number; readonly y: number }>
+  > = {};
+  const allPins: ResolvedPinEntry[] = [];
+  const pinByKey = new Map<string, ResolvedPinEntry>();
+
+  for (const place of spec.sch.place) {
+    const comp = compByRef.get(place.ref);
+    if (!comp) {
+      errors.push({
+        code: "PRE002",
+        severity: "error",
+        sheet: place.sheet ?? defaultSheet,
+        ref: place.ref,
+        message: `原理图放置引用了未在 components 中定义的位号 '${place.ref}'`,
+        fixHint: `请在 design.components 中补充 '${place.ref}' 定义或移除多余的 sch.place 条目`
+      });
+      continue;
+    }
+    const sheet = place.sheet ?? defaultSheet;
+    const ncSet = new Set(comp.ncPins ?? []);
+    const symPins = resolveSymbolPins(comp.symbol, comp.customPins);
+    const origin = sheetPoint(place.x, place.y);
+    const rot = place.rotation ?? 0;
+    const mirror = place.isMirror === true;
+
+    const refMap: Record<string, { readonly sheet: string; readonly x: number; readonly y: number }> =
+      resolvedPinsRecord[comp.ref] ?? {};
+    for (const p of symPins) {
+      const abs = symbolPinToSheet(origin, sheetPoint(p.x, p.y), rot, mirror);
+      refMap[p.number] = { sheet, x: abs.x, y: abs.y };
+      const entry: ResolvedPinEntry = {
+        ref: comp.ref,
+        pin: p.number,
+        sheet,
+        x: abs.x,
+        y: abs.y,
+        isNc: ncSet.has(p.number)
+      };
+      allPins.push(entry);
+      pinByKey.set(`${comp.ref}.${p.number}`, entry);
+    }
+    resolvedPinsRecord[comp.ref] = refMap;
+  }
+
+  // 2. 解析全部 PCB 焊盘绝对坐标并执行 PCB 物理布局预检（PRE006：越框/重叠/异网焊盘间距）
+  const resolvedPadsRecord: Record<
+    string,
+    Record<string, { readonly xMil: number; readonly yMil: number; readonly layerId: number }>
+  > = {};
+  const boardMinX = roundCoord(spec.board.originXMil ?? 0);
+  const boardMinY = roundCoord(spec.board.originYMil ?? 0);
+  const boardMaxX = roundCoord(boardMinX + mmToMil(spec.board.widthMm));
+  const boardMaxY = roundCoord(boardMinY + mmToMil(spec.board.heightMm));
+  const BOARD_EDGE_MARGIN_MIL = 12;
+  const MIN_PAD_CLEARANCE_MIL = 6;
+
+  // 反查每个 REF.PIN 的声明网络名，供 PCB 异网焊盘间距预检使用
+  const netByRefPin = new Map<string, string>();
+  for (const [netName, members] of Object.entries(spec.nets)) {
+    for (const member of members) {
+      if (!netByRefPin.has(member)) {
+        netByRefPin.set(member, netName);
+      }
+    }
+  }
+
+  interface PcbPadBox {
+    readonly ref: string;
+    readonly pin: string;
+    readonly net?: string | undefined;
+    readonly layerId: number;
+    readonly minX: number;
+    readonly minY: number;
+    readonly maxX: number;
+    readonly maxY: number;
+    readonly cx: number;
+    readonly cy: number;
+  }
+  interface PcbCompBox {
+    readonly ref: string;
+    readonly layerId: number;
+    readonly minX: number;
+    readonly minY: number;
+    readonly maxX: number;
+    readonly maxY: number;
+    readonly xMil: number;
+    readonly yMil: number;
+  }
+  const allPcbPadBoxes: PcbPadBox[] = [];
+  const allPcbCompBoxes: PcbCompBox[] = [];
+
+  for (const pPlace of spec.pcb?.place ?? []) {
+    const comp = compByRef.get(pPlace.ref);
+    if (!comp) {
+      errors.push({
+        code: "PRE006",
+        severity: "error",
+        ref: pPlace.ref,
+        coord: { x: pPlace.xMil, y: pPlace.yMil, unit: "pcb_mil" },
+        message: `PCB 放置引用了未定义的位号 '${pPlace.ref}'`,
+        fixHint: `请在 design.components 中声明 '${pPlace.ref}' 或修正 pcb.place`
+      });
+      continue;
+    }
+    const layerId = pPlace.layer === "bottom" ? 2 : 1;
+    const angle = pPlace.angle ?? 0;
+    const normAngle = normalizeAngleDeg(angle);
+    const swapWH = normAngle === 90 || normAngle === 270;
+    const origin = pcbPoint(pPlace.xMil, pPlace.yMil);
+    const fpPads = resolveFootprintPads(comp.footprint, comp.customPads);
+    const padMap: Record<string, { readonly xMil: number; readonly yMil: number; readonly layerId: number }> = {};
+    let compMinX = Number.POSITIVE_INFINITY;
+    let compMinY = Number.POSITIVE_INFINITY;
+    let compMaxX = Number.NEGATIVE_INFINITY;
+    let compMaxY = Number.NEGATIVE_INFINITY;
+
+    for (const pad of fpPads) {
+      const abs = footprintPadToPcb(origin, pcbPoint(pad.x, pad.y), angle, layerId);
+      const padLayer = pad.layerId === 11 ? 11 : layerId;
+      padMap[pad.number] = { xMil: abs.x, yMil: abs.y, layerId: padLayer };
+
+      const halfW = (swapWH ? pad.height : pad.width) / 2;
+      const halfH = (swapWH ? pad.width : pad.height) / 2;
+      const pMinX = roundCoord(abs.x - halfW, 2);
+      const pMaxX = roundCoord(abs.x + halfW, 2);
+      const pMinY = roundCoord(abs.y - halfH, 2);
+      const pMaxY = roundCoord(abs.y + halfH, 2);
+
+      if (pMinX < compMinX) compMinX = pMinX;
+      if (pMaxX > compMaxX) compMaxX = pMaxX;
+      if (pMinY < compMinY) compMinY = pMinY;
+      if (pMaxY > compMaxY) compMaxY = pMaxY;
+
+      allPcbPadBoxes.push({
+        ref: comp.ref,
+        pin: pad.number,
+        net: netByRefPin.get(`${comp.ref}.${pad.number}`),
+        layerId: padLayer,
+        minX: pMinX,
+        minY: pMinY,
+        maxX: pMaxX,
+        maxY: pMaxY,
+        cx: abs.x,
+        cy: abs.y
+      });
+
+      if (
+        pMinX < boardMinX + BOARD_EDGE_MARGIN_MIL ||
+        pMaxX > boardMaxX - BOARD_EDGE_MARGIN_MIL ||
+        pMinY < boardMinY + BOARD_EDGE_MARGIN_MIL ||
+        pMaxY > boardMaxY - BOARD_EDGE_MARGIN_MIL
+      ) {
+        const outsideBoard =
+          pMinX < boardMinX || pMaxX > boardMaxX || pMinY < boardMinY || pMaxY > boardMaxY;
+        warnings.push({
+          code: "PRE006",
+          severity: "warning",
+          ref: comp.ref,
+          pin: pad.number,
+          coord: { x: abs.x, y: abs.y, unit: "pcb_mil" },
+          message: outsideBoard
+            ? `PCB 焊盘 ${comp.ref}.${pad.number} 外沿 [${pMinX}..${pMaxX}, ${pMinY}..${pMaxY}] 越出板框 [${boardMinX}..${boardMaxX}, ${boardMinY}..${boardMaxY}] mil（D014）`
+            : `PCB 焊盘 ${comp.ref}.${pad.number} (${abs.x}, ${abs.y}) 距板边不足 ${BOARD_EDGE_MARGIN_MIL} mil 安全距（D014）`,
+          fixHint: `请向板框内部平移器件 ${comp.ref}（或开启 pcb.autoPlace: true）确保所有焊盘距板边 >= ${BOARD_EDGE_MARGIN_MIL} mil`
+        });
+      }
+    }
+    if (Number.isFinite(compMinX)) {
+      allPcbCompBoxes.push({
+        ref: comp.ref,
+        layerId,
+        minX: compMinX,
+        minY: compMinY,
+        maxX: compMaxX,
+        maxY: compMaxY,
+        xMil: origin.x,
+        yMil: origin.y
+      });
+    }
+    resolvedPadsRecord[comp.ref] = padMap;
+  }
+
+  // PCB 同面器件包围盒重叠预检（对应 D013）
+  for (let i = 0; i < allPcbCompBoxes.length; i += 1) {
+    const a = allPcbCompBoxes[i]!;
+    for (let j = i + 1; j < allPcbCompBoxes.length; j += 1) {
+      const b = allPcbCompBoxes[j]!;
+      if (a.layerId !== b.layerId) continue;
+      const overlapX = Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX);
+      const overlapY = Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY);
+      if (overlapX > 0.5 && overlapY > 0.5) {
+        warnings.push({
+          code: "PRE006",
+          severity: "warning",
+          ref: b.ref,
+          coord: { x: b.xMil, y: b.yMil, unit: "pcb_mil" },
+          message: `PCB 同面器件 '${a.ref}' 与 '${b.ref}' 包围盒重叠（${roundCoord(overlapX, 1)} × ${roundCoord(overlapY, 1)} mil，将触发 D013）`,
+          fixHint: `请拉开 '${a.ref}' 与 '${b.ref}' 之间的间距（至少留 >= 15 mil 器件间安全距，或开启 pcb.autoPlace: true）`
+        });
+      }
+    }
+  }
+
+  // PCB 跨器件异网焊盘最小间距预检（对应 D004）
+  let padClearanceWarnCount = 0;
+  for (let i = 0; i < allPcbPadBoxes.length && padClearanceWarnCount < 20; i += 1) {
+    const a = allPcbPadBoxes[i]!;
+    for (let j = i + 1; j < allPcbPadBoxes.length && padClearanceWarnCount < 20; j += 1) {
+      const b = allPcbPadBoxes[j]!;
+      if (a.ref === b.ref) continue;
+      if (a.layerId !== 11 && b.layerId !== 11 && a.layerId !== b.layerId) continue;
+      if (a.net && b.net && a.net === b.net) continue;
+      const gapX = Math.max(0, Math.max(a.minX - b.maxX, b.minX - a.maxX));
+      const gapY = Math.max(0, Math.max(a.minY - b.maxY, b.minY - a.maxY));
+      const gap = Math.hypot(gapX, gapY);
+      if (gap < MIN_PAD_CLEARANCE_MIL) {
+        padClearanceWarnCount += 1;
+        warnings.push({
+          code: "PRE006",
+          severity: "warning",
+          ref: b.ref,
+          pin: b.pin,
+          coord: { x: b.cx, y: b.cy, unit: "pcb_mil" },
+          message: `PCB 异网焊盘间距不足：${a.ref}.${a.pin}(${a.net ?? "?"}) 与 ${b.ref}.${b.pin}(${b.net ?? "?"}) 实测仅 ${roundCoord(gap, 2)} mil < ${MIN_PAD_CLEARANCE_MIL} mil（将触发 D004）`,
+          fixHint: `请增大 '${a.ref}' 与 '${b.ref}' 间距使异网焊盘边缘间距 >= ${MIN_PAD_CLEARANCE_MIL} mil`
+        });
+      }
+    }
+  }
+
+  // 3. 构建每页的几何连接图（Union-Find）并检查 PRE001 / PRE005
+  const uf = new UnionFind();
+  const flags = (spec.sch.flags ?? []).map((f) => ({
+    ...f,
+    sheet: f.sheet ?? defaultSheet
+  }));
+
+  interface FlatSegment {
+    readonly sheet: string;
+    readonly net?: string | undefined;
+    readonly x1: number;
+    readonly y1: number;
+    readonly x2: number;
+    readonly y2: number;
+    readonly wireIdx: number;
+  }
+  const allSegments: FlatSegment[] = [];
+  spec.sch.wires.forEach((w, wireIdx) => {
+    const sheet = w.sheet ?? defaultSheet;
+    for (let i = 0; i + 1 < w.points.length; i += 1) {
+      const [x1, y1] = w.points[i]!;
+      const [x2, y2] = w.points[i + 1]!;
+      allSegments.push({ sheet, net: w.net, x1, y1, x2, y2, wireIdx });
+    }
+  });
+
+  // 连接所有导线的首尾端点
+  const endpointCount = new Map<string, number>();
+  for (const seg of allSegments) {
+    const k1 = pointKey(seg.sheet, seg.x1, seg.y1);
+    const k2 = pointKey(seg.sheet, seg.x2, seg.y2);
+    uf.union(k1, k2);
+    endpointCount.set(k1, (endpointCount.get(k1) ?? 0) + 1);
+    endpointCount.set(k2, (endpointCount.get(k2) ?? 0) + 1);
+  }
+
+  // 检查 T 型交点（某条导线端点落在另一条同页导线线段上）
+  for (const seg of allSegments) {
+    for (const [ex, ey] of [
+      [seg.x1, seg.y1],
+      [seg.x2, seg.y2]
+    ] as const) {
+      const ek = pointKey(seg.sheet, ex, ey);
+      for (const other of allSegments) {
+        if (other === seg || other.sheet !== seg.sheet) continue;
+        if (isPointOnOrthogonalSegment(ex, ey, other.x1, other.y1, other.x2, other.y2)) {
+          uf.union(ek, pointKey(other.sheet, other.x1, other.y1));
+          endpointCount.set(ek, (endpointCount.get(ek) ?? 0) + 1);
+        }
+      }
+    }
+  }
+
+  // 把引脚与导线/电源符号关联（容差内吸附）
+  const pinNodeKey = (p: ResolvedPinEntry): string => `PIN:${p.ref}.${p.pin}`;
+  const flagNodeKey = (net: string): string => `GLOBAL_NET:${net}`;
+
+  for (const pin of allPins) {
+    let touchedByWireOrFlag = false;
+    const pk = pinNodeKey(pin);
+    for (const seg of allSegments) {
+      if (seg.sheet !== pin.sheet) continue;
+      if (isPointOnOrthogonalSegment(pin.x, pin.y, seg.x1, seg.y1, seg.x2, seg.y2)) {
+        uf.union(pk, pointKey(seg.sheet, seg.x1, seg.y1));
+        touchedByWireOrFlag = true;
+      }
+    }
+    for (const flag of flags) {
+      if (flag.sheet !== pin.sheet) continue;
+      if (Math.hypot(pin.x - flag.x, pin.y - flag.y) <= SNAP_EPSILON) {
+        uf.union(pk, flagNodeKey(flag.net));
+        touchedByWireOrFlag = true;
+      }
+    }
+
+    if (pin.isNc && touchedByWireOrFlag) {
+      errors.push({
+        code: "PRE005",
+        severity: "error",
+        sheet: pin.sheet,
+        ref: pin.ref,
+        pin: pin.pin,
+        coord: { x: pin.x, y: pin.y, unit: "sheet_10mil" },
+        message: `NC 引脚 ${pin.ref}.${pin.pin} 被导线或网络符号连接`,
+        fixHint: `请移除连接到 (${pin.x}, ${pin.y}) 的导线或从 ncPins 中移除该脚`
+      });
+    }
+  }
+
+  // 电源/地/端口符号连接同页导线端点与全局网络节点
+  for (const flag of flags) {
+    const gk = flagNodeKey(flag.net);
+    const fk = pointKey(flag.sheet, flag.x, flag.y);
+    uf.union(gk, fk);
+    for (const seg of allSegments) {
+      if (seg.sheet !== flag.sheet) continue;
+      if (isPointOnOrthogonalSegment(flag.x, flag.y, seg.x1, seg.y1, seg.x2, seg.y2)) {
+        uf.union(gk, pointKey(seg.sheet, seg.x1, seg.y1));
+      }
+    }
+  }
+
+  // PRE001: 检查每条导线首尾端点是否有效吸附（落在引脚、flag 或 >=2 条线交汇点上）
+  for (const seg of allSegments) {
+    for (const [ex, ey] of [
+      [seg.x1, seg.y1],
+      [seg.x2, seg.y2]
+    ] as const) {
+      const ek = pointKey(seg.sheet, ex, ey);
+      const degree = endpointCount.get(ek) ?? 0;
+      if (degree >= 2) continue;
+
+      const hitsPin = allPins.some(
+        (p) => p.sheet === seg.sheet && Math.hypot(p.x - ex, p.y - ey) <= SNAP_EPSILON
+      );
+      const hitsFlag = flags.some(
+        (f) => f.sheet === seg.sheet && Math.hypot(f.x - ex, f.y - ey) <= SNAP_EPSILON
+      );
+      if (hitsPin || hitsFlag) continue;
+
+      // 查找最近引脚作为精准修复线索
+      let nearestHint = "请确认导线端点落在真实引脚、节点或电源/端口坐标上";
+      let bestDist = Number.POSITIVE_INFINITY;
+      let bestPin: ResolvedPinEntry | undefined;
+      for (const p of allPins) {
+        if (p.sheet !== seg.sheet) continue;
+        const d = Math.hypot(p.x - ex, p.y - ey);
+        if (d < bestDist) {
+          bestDist = d;
+          bestPin = p;
+        }
+      }
+      if (bestPin && bestDist <= 50) {
+        nearestHint = `最近引脚为 ${bestPin.ref}.${bestPin.pin} (${bestPin.x}, ${bestPin.y})，偏移 dx=${roundCoord(bestPin.x - ex, 2)}, dy=${roundCoord(bestPin.y - ey, 2)}`;
+      }
+
+      errors.push({
+        code: "PRE001",
+        severity: "error",
+        sheet: seg.sheet,
+        ...(seg.net !== undefined ? { net: seg.net } : {}),
+        coord: { x: ex, y: ey, unit: "sheet_10mil" },
+        message: `导线 #${seg.wireIdx} 端点 (${ex}, ${ey}) 悬空，未落到任何引脚、电源/端口或节点`,
+        fixHint: nearestHint
+      });
+    }
+  }
+
+  // 4. 检查声明网表完整性（PRE002 / PRE003 / PRE004）
+  for (const [netName, memberStrs] of Object.entries(spec.nets)) {
+    const resolvedMembers: ResolvedPinEntry[] = [];
+    const sheetsUsed = new Set<string>();
+
+    for (const member of memberStrs) {
+      const entry = pinByKey.get(member);
+      if (!entry) {
+        const [refPart, pinPart] = member.split(".");
+        errors.push({
+          code: "PRE002",
+          severity: "error",
+          net: netName,
+          ...(refPart ? { ref: refPart } : {}),
+          ...(pinPart ? { pin: pinPart } : {}),
+          message: `网络 '${netName}' 声明的引脚 '${member}' 未在原理图中解析到（器件未放置或引脚号不存在）`,
+          fixHint: `请检查 design.sch.place 中是否放置了 '${refPart ?? member}' 且符号引脚号拼写正确`
+        });
+        continue;
+      }
+      resolvedMembers.push(entry);
+      sheetsUsed.add(entry.sheet);
+    }
+
+    // PRE004: 跨页网络每页必须有 port / power / ground 符号
+    if (sheetsUsed.size > 1) {
+      for (const sh of sheetsUsed) {
+        const hasSheetGlobal = flags.some((f) => f.sheet === sh && f.net === netName);
+        if (!hasSheetGlobal) {
+          errors.push({
+            code: "PRE004",
+            severity: "error",
+            sheet: sh,
+            net: netName,
+            message: `跨页网络 '${netName}' 在图页 '${sh}' 缺少显式端口或电源/地符号（同名导线不会自动跨页）`,
+            fixHint: `请在图页 '${sh}' 为网络 '${netName}' 添加 kind='port'（或 power/ground）并连接至对应导线`
+          });
+        }
+      }
+    }
+
+    // PRE003: 所有成员引脚必须在同一个连通分量内（按连通分量聚类并给出最短桥接坐标建议）
+    if (resolvedMembers.length >= 2) {
+      const groupsByRoot = new Map<string, ResolvedPinEntry[]>();
+      for (const m of resolvedMembers) {
+        const root = uf.find(pinNodeKey(m));
+        const list = groupsByRoot.get(root) ?? [];
+        list.push(m);
+        groupsByRoot.set(root, list);
+      }
+      if (groupsByRoot.size > 1) {
+        const groups = [...groupsByRoot.values()];
+        const primary = groups[0]!;
+        for (let gi = 1; gi < groups.length; gi += 1) {
+          const detached = groups[gi]!;
+          let bestA = primary[0]!;
+          let bestB = detached[0]!;
+          let bestDist = Number.POSITIVE_INFINITY;
+          for (const a of primary) {
+            for (const b of detached) {
+              if (a.sheet !== b.sheet) continue;
+              const d = Math.hypot(a.x - b.x, a.y - b.y);
+              if (d < bestDist) {
+                bestDist = d;
+                bestA = a;
+                bestB = b;
+              }
+            }
+          }
+          const detachedLabel = detached.map((d) => `${d.ref}.${d.pin}`).join(", ");
+          const primaryLabel = primary
+            .slice(0, 3)
+            .map((d) => `${d.ref}.${d.pin}`)
+            .join(", ");
+          const bridgeHint = Number.isFinite(bestDist)
+            ? `最短桥接建议：在图页 '${bestB.sheet}' 连接 (${bestB.x}, ${bestB.y}) 到 (${bestA.x}, ${bestA.y})，或在断路引脚处添加同名电源/端口 '${netName}'，或设置 sch.autoWire: true`
+            : `请为跨页断路引脚 [${detachedLabel}] 添加同名电源/端口 '${netName}'，或设置 sch.autoWire: true`;
+
+          errors.push({
+            code: "PRE003",
+            severity: "error",
+            sheet: bestB.sheet,
+            net: netName,
+            ref: bestB.ref,
+            pin: bestB.pin,
+            coord: { x: bestB.x, y: bestB.y, unit: "sheet_10mil" },
+            message: `网络 '${netName}' 断路：连通分量 [${detachedLabel}] (${bestB.x}, ${bestB.y}) 未与主分量 [${primaryLabel}] 连通`,
+            fixHint: bridgeHint
+          });
+        }
+      }
+    }
+  }
+
+  // 5. PRE007: 原理图异网短路预检（检查不同声明网络是否被重复声明或因导线/端口碰撞合并入同一连通分量）
+  const declaredNetOwnership = new Map<string, string>();
+  for (const [netName, memberStrs] of Object.entries(spec.nets)) {
+    for (const ep of memberStrs) {
+      const prevNet = declaredNetOwnership.get(ep);
+      if (prevNet && prevNet !== netName) {
+        const [refPart, pinPart] = ep.split(".");
+        errors.push({
+          code: "PRE007",
+          severity: "error",
+          net: netName,
+          ...(refPart ? { ref: refPart } : {}),
+          ...(pinPart ? { pin: pinPart } : {}),
+          message: `网表声明冲突：引脚 '${ep}' 同时出现在网络 '${prevNet}' 与 '${netName}' 中`,
+          fixHint: `请检查 design.nets，确保 '${ep}' 仅归属于唯一网络`
+        });
+      } else {
+        declaredNetOwnership.set(ep, netName);
+      }
+    }
+  }
+
+  const netsByUfRoot = new Map<string, { nets: Set<string>; samples: Map<string, ResolvedPinEntry> }>();
+  for (const [netName, memberStrs] of Object.entries(spec.nets)) {
+    for (const ep of memberStrs) {
+      const entry = pinByKey.get(ep);
+      if (!entry) continue;
+      const root = uf.find(pinNodeKey(entry));
+      const bucket = netsByUfRoot.get(root) ?? {
+        nets: new Set<string>(),
+        samples: new Map<string, ResolvedPinEntry>()
+      };
+      bucket.nets.add(netName);
+      if (!bucket.samples.has(netName)) {
+        bucket.samples.set(netName, entry);
+      }
+      netsByUfRoot.set(root, bucket);
+    }
+  }
+
+  for (const bucket of netsByUfRoot.values()) {
+    if (bucket.nets.size <= 1) continue;
+    const shortedNets = [...bucket.nets].sort();
+    const samplePins = shortedNets
+      .map((n) => {
+        const p = bucket.samples.get(n);
+        return p ? `${n}(${p.ref}.${p.pin}@${p.x},${p.y})` : n;
+      })
+      .join(" <-> ");
+    const firstPin = bucket.samples.get(shortedNets[0]!);
+    errors.push({
+      code: "PRE007",
+      severity: "error",
+      ...(firstPin ? { sheet: firstPin.sheet, coord: { x: firstPin.x, y: firstPin.y, unit: "sheet_10mil" } } : {}),
+      net: shortedNets.join("+"),
+      message: `原理图异网电气短路：不同声明网络 [${shortedNets.join(", ")}] 通过导线或网络符号合并为同一连通分量（${samplePins}）`,
+      fixHint: "请排查上述网络交叉重合的导线或同名旗标，或直接启用 sch.autoWire: true 由引擎生成无短路走线"
+    });
+  }
+
+  return {
+    ok: errors.length === 0,
+    projectName: spec.projectName,
+    errors,
+    warnings,
+    resolvedPins: resolvedPinsRecord,
+    resolvedPads: resolvedPadsRecord
+  };
+}
