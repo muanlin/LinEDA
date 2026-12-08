@@ -61,6 +61,7 @@ import { createEdaVerifyPlugin } from "./plugins/eda-verify.ts";
 import { createEdaManufacturePlugin } from "./plugins/eda-manufacture.ts";
 import { createEdaWorkflowPlugin } from "./plugins/eda-workflow.ts";
 import { createEdaWebPanelPlugin } from "./plugins/eda-web-panel.ts";
+import { createEdaJlcSkillPlugin } from "./plugins/eda-jlc-skill.ts";
 
 /**
  * 构建内置插件 ID -> 工厂函数映射表。
@@ -126,5 +127,6 @@ export function createBuiltinCatalog(
   catalog.set("eda-manufacture", () => createEdaManufacturePlugin() as PluginDefinition<unknown>);
   catalog.set("eda-workflow", () => createEdaWorkflowPlugin() as PluginDefinition<unknown>);
   catalog.set("eda-web-panel", () => createEdaWebPanelPlugin() as PluginDefinition<unknown>);
+  catalog.set("eda-jlc-skill", () => createEdaJlcSkillPlugin() as PluginDefinition<unknown>);
   return catalog;
 }

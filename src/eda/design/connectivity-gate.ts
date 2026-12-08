@@ -9,6 +9,7 @@
  * - `PRE005`：声明为 `ncPins` 的引脚被导线或网络符号误连
  * - `PRE006`：PCB 器件位号不存在、焊盘/器件越出安全板框（D014）、同面器件重叠（D013）或异网焊盘间距不足（D004）
  * - `PRE007`：原理图不同声明网络因导线/端口碰撞而发生电气短路（写盘前拦截整板短接）
+ * - `PRE008`：原理图同页器件间距过密（写盘前预警符号/位号/旗标重叠风险）
  */
 
 import type {
@@ -148,6 +149,66 @@ export function runPrewriteConnectivityGate(spec: DesignSpec): Eprj3PlanReport {
       pinByKey.set(`${comp.ref}.${p.number}`, entry);
     }
     resolvedPinsRecord[comp.ref] = refMap;
+  }
+
+  // 1b. PRE008: 原理图同页器件拥挤预警（在客户端实例化前提前提醒，避免类似 LED 与去耦电容垂直堆叠碰撞）
+  interface SchCompFootprint {
+    readonly ref: string;
+    readonly sheet: string;
+    readonly minX: number;
+    readonly minY: number;
+    readonly maxX: number;
+    readonly maxY: number;
+    readonly x: number;
+    readonly y: number;
+  }
+  const schBoxes: SchCompFootprint[] = [];
+  for (const place of spec.sch.place) {
+    const refPins = resolvedPinsRecord[place.ref];
+    if (!refPins) continue;
+    const sheet = place.sheet ?? defaultSheet;
+    let minX = place.x;
+    let maxX = place.x;
+    let minY = place.y;
+    let maxY = place.y;
+    for (const pt of Object.values(refPins)) {
+      if (pt.x < minX) minX = pt.x;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.y > maxY) maxY = pt.y;
+    }
+    const padX = 10;
+    const padY = 14;
+    schBoxes.push({
+      ref: place.ref,
+      sheet,
+      minX: roundCoord(minX - padX, 2),
+      minY: roundCoord(minY - padY, 2),
+      maxX: roundCoord(maxX + padX, 2),
+      maxY: roundCoord(maxY + padY, 2),
+      x: place.x,
+      y: place.y
+    });
+  }
+  for (let i = 0; i < schBoxes.length; i += 1) {
+    const a = schBoxes[i]!;
+    for (let j = i + 1; j < schBoxes.length; j += 1) {
+      const b = schBoxes[j]!;
+      if (a.sheet !== b.sheet) continue;
+      const ox = Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX);
+      const oy = Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY);
+      if (ox > 2 && oy > 2) {
+        warnings.push({
+          code: "PRE008",
+          severity: "warning",
+          sheet: a.sheet,
+          ref: b.ref,
+          coord: { x: b.x, y: b.y, unit: "sheet_10mil" },
+          message: `原理图器件 '${a.ref}' 与 '${b.ref}' 排布过密（留白重叠 ${roundCoord(ox, 1)}×${roundCoord(oy, 1)} 单位），易导致符号/标称值/网络旗标重叠`,
+          fixHint: `建议将 '${b.ref}' 沿 X 平移 >= ${roundCoord(ox + 20, 0)} 或沿 Y 平移 >= ${roundCoord(oy + 20, 0)}（10 mil 单位）留足引脚与标注空间`
+        });
+      }
+    }
   }
 
   // 2. 解析全部 PCB 焊盘绝对坐标并执行 PCB 物理布局预检（PRE006：越框/重叠/异网焊盘间距）

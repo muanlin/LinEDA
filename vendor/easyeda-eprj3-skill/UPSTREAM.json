@@ -1,0 +1,9 @@
+{
+  "name": "easyeda-eprj3-skill",
+  "upstreamRepo": "https://github.com/easyeda/easyeda-eprj3-skill.git",
+  "version": "2.2.11",
+  "commit": "acb1ed3a8c25cd4365cff95198885e46902b054d",
+  "license": "MIT",
+  "syncedAt": "2026-12-08",
+  "note": "本目录完整保留上游 easyeda-eprj3-skill 原始代码与模板，零改动移植；请通过 `npm run skill:sync` 跟随上游更新，所有 LinCode 适配逻辑均位于 src/eda/skill/jlc-skill-adapter.ts 与 src/plugins/eda-jlc-skill.ts。"
+}

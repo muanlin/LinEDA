@@ -6,6 +6,7 @@
  */
 
 import { readdir } from "node:fs/promises";
+import { COMPACT_EDA_DESIGN_CONSTRAINTS } from "../eda/workflow/design-rules.ts";
 import { PLUGIN_API_VERSION, type PluginDefinition } from "../contracts/plugin.ts";
 import {
   formatAttachmentSummary,
@@ -154,10 +155,13 @@ export function createAgentLoopPlugin(): PluginDefinition<AgentLoopPluginConfig>
       const OUTPUT_FORMAT_SYSTEM_PROMPT =
         "输出排版规范：回复保持紧凑精炼，避免连续空行与多余客套；" +
         "列举多个工具、插件、文件清单或对比项时，优先使用简洁的 Markdown 表格或紧凑分组展示。" +
-        "进行 EDA 硬件设计时：1) 选型必须核对 eda_lib_search/eda_lib_resolve 返回的 description，明确区分同步 Buck 与异步 Buck（异步 Buck 如 LMR14030/LM2596/MP1584/TPS5430 必须配置肖特基续流二极管 K→SW、A→GND；若希望最简紧凑BOM优先选用同步 Buck）；优先使用 eda_lib_resolve 一次批量拉取多颗器件的真实引脚与封装，在 DesignSpec.components 中填写 lcsc 即可自动注入真实几何；" +
-        "2) 强烈推荐设置 sch.autoWire: true（引擎自动生成正交信号连线与标准向上电源/向下地旗标）与 pcb.autoPlace: true（紧凑无重叠 PCB 布局），并调用 eda_project_build（默认 mode='auto' 自动走嘉立创客户端两阶段官方实例化，生成真符号、真丝印、位号与 3D 模型）；禁止翻阅 LinEDA 源码或在工作区写入 .tmp/*.mjs 调试脚本；" +
-        "3) 电源/Buck 拓扑提交前务必逐脚核对：BOOT 自举电容跨接 BOOT↔SW、大容量输入电容接 VIN↔GND（严禁接 SW）、RT/FREQ 定时电阻下拉至 GND、FB 分压比按芯片真实 Vref 计算（在 intent.voltage_divider 中填写 vref 与 expectedVout）、带散热焊盘(EP)的功率 IC 必须在 pcb.vias 中于 EP 区域配置 GND 散热过孔阵列（holeMil=12, diameterMil=24）；" +
-        "4) 完工红线（Definition of Done）：projectDir 传纯工程文件夹名（勿带 .eprj3 后缀）；落盘后必须完整执行 eda_pcb_autoroute（或完整显式走线）→ eda_pcb_pour（Top/Bottom GND 铺铜）→ eda_verify_all（drcRules.checkRouted=true，清零全部 Error/Warning 含 L006/D015/D016/I006–I010）→ eda_client_drc（0 error）→ eda_client_netlist（非空且与设计一致）→ eda_render_screenshot，任何一项未通过均不得宣称已完工，且严禁谎报失败或跳过的步骤。";
+        "进行 EDA 硬件设计时遵循最短高质量闭环（目标是高效驱动嘉立创EDA CLI 完成可交付工程）：" +
+        "1) 【先选型核库再画图】所有器件必须先用 eda_lib_search(queries=[...], preferredFootprint=...) 一次性批量从嘉立创系统库/立创商城检索，再用 eda_lib_resolve(items=[...]) 一次性批量核验真实立创 C 编号、符号引脚、真实封装名与物理尺寸 footprintSizeMm（优先选择尺寸适中且常规的立创贴片封装，核对 description 与芯片架构区分同步/异步 Buck——如 TPS54202/TPS54302/MP1584 等须按规格确认是否集成下管同步整流，勿仅凭 6 引脚误判为异步并多余添加续流肖特基二极管）；严禁凭记忆猜脚位或使用未入库假封装，在 DesignSpec.components 中只需填写 lcsc 即可自动注入真实引脚、焊盘与封装外框；" +
+        "2) 【原理图规范无重叠】设 sch.autoWire: true，元件置于 A4 安全区 x∈[100,1060], y∈[230,740]（严格避开右下角标题栏 y<=200），按「左输入端子/滤波 → 中主控 IC → 右水平功率电感/输出滤波/反馈分压/输出端子」清晰分区；并联电容水平间距 >= 75，主控周边留白 >= 150，value 写简洁工程值（如 10uH/3A、100k、100nF）；" +
+        "3) 【短走线功能分区 PCB 布局】设 pcb.autoPlace: true（引擎已按左输入右输出板边分区、同网引力、热回路紧贴、SW/FB 噪声隔离与真实封装外框计算 2D 最短走线位置），或按功能块显式提供 pcb.place（严禁把器件排成一排或把输入/输出端子堆在一起）；调用 eda_project_build(mode='auto') 走官方两阶段实例化（禁止降级 mode='offline'、禁止用 shell 手改工程或翻阅源码）；" +
+        "4) 【布线与铺铜规则管理器】布线前可调用 eda_pcb_rules(action='configure') 在嘉立创EDA规则管理器配置网络类线宽（Power/Signal）、安全间距与铺铜连接方式（规则自动同步至 eda_pcb_autoroute）；调用 eda_pcb_autoroute（默认 strategy='netclass_astar'：功率网加粗、FB 避让 SW、EP 散热过孔并原生写入客户端），再调用 eda_pcb_pour 选择实心/网格填充与焊盘连接方式（padConnection='spoke' 常规 SMD 防立碑 vs 'direct' 大电流散热直连，推荐电源板 SMD=spoke + multiLayerPadConnection='direct'，preserveSilos=false 清除孤岛）；如需详细电源/信号/铺铜规范可查 eda_design_rules，或用 eda_skill_guide/eda_skill_run 调用官方 Skill；" +
+        "5) 【省 Token 闭环验收】eda_project_build 成功后已自动缓存 DesignSpec，后续调用 eda_verify_all(drcRules={checkRouted:true}) 与 eda_delivery_report 时无需重复粘贴 designSpec 参数；完工前必须逐一通过：eda_verify_all（0 error/warning）→ eda_client_drc（0 error；若仅出现 ATTRMATCHCODE 良性警告则无需用 eda_cli_invoke 排查）→ eda_client_netlist（非空一致）→ eda_render_screenshot 视觉自检，任何未通过或跳过项须如实汇报。" +
+        COMPACT_EDA_DESIGN_CONSTRAINTS;
 
       const PLAN_MODE_SYSTEM_PROMPT =
         "当前处于 LinEDA Plan 模式（只读分析与规划）：仅可执行只读检索与契约查询工具，" +

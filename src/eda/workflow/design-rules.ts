@@ -1,0 +1,65 @@
+/**
+ * LinEDA - 权威硬件工程设计规范知识库 (design-rules)
+ *
+ * 综合开源硬件评审清单（azonenberg/pcb-checklist、jnoss/pcb-checklist、esp-hardware-design-guidelines）、
+ * IPC-2221 载流/间距准则与 TI/ADI/嘉立创EDA专业版量产实践，按「原理图 / 电源 / 信号与混模 / 铺铜与规则管理器」
+ * 提炼为可直接注入提示词或按需查询的精炼约束。
+ */
+
+export type EdaDesignRuleDomain = "schematic" | "power" | "signal" | "pour_and_rules" | "all";
+
+export const SCHEMATIC_DESIGN_RULES: readonly string[] = [
+  "信号流向「左输入 → 中核心 → 右输出」，电源流向「高电位朝上、GND 朝下」，分压电阻严格「上拉在上、下拉在下」；",
+  "所有器件先用 eda_lib_search + eda_lib_resolve 核验真实立创 C 编号、封装名、引脚号与 footprintSizeMm，严禁猜脚位或用假封装；",
+  "电容耐压遵循 MLCC 直流偏置降额（陶瓷电容耐压 >= 1.5–2× 工作电压，5V 轨选 >=10V/16V，12V 轨选 >=25V）；",
+  "复位/使能/引导（EN/NRST/BOOT/CC）与芯片未用数字输入不得悬空；USB-C Sink 必配独立 5.1kΩ CC1/CC2 下拉与靠近接口的 ESD；",
+  "同步 vs 异步开关电源须核对 datasheet/description（如 TPS54202/TPS54302 同步降压无需外置续流肖特基），FB 分压按真实 Vref 核算。"
+];
+
+export const POWER_PCB_DESIGN_RULES: readonly string[] = [
+  "功能与板边分区：输入端子锚左板边、输出端子锚右板边、主控居中偏左，螺钉端子出线口朝板外、焊盘朝板内；",
+  "Buck/Boost 热回路最小化：输入高频电容 Cin 紧贴 IC VIN/GND，功率电感紧贴 SW，BOOT 自举电容紧贴 BOOT/SW，同层宽短布线；",
+  "SW 开关节点铜皮「够载流但不过大」（避免变成 EMI 辐射天线），FB 敏感采样线从输出电容后端凯尔文回引并远离 SW 与电感（>=40 mil）；",
+  "载流线宽参考 IPC-2221（1oz 外层 ΔT≈10°C）：信号 8–10 mil、1A 电源 >=16–20 mil、2A 电源 >=28–36 mil、3A 电源 >=45–55 mil；",
+  "大功率 IC 散热露铜焊盘（EP）务必打 GND 散热过孔阵列连通底层地铜皮，输入大电流/热插拔场景建议预留电解电容或 TVS。"
+];
+
+export const SIGNAL_PCB_DESIGN_RULES: readonly string[] = [
+  "MCU/逻辑 IC 每组 VDD/VCC 电源脚紧贴放置 100nF 高频去耦电容，GND 端经短线/独立过孔直连完整参考地平面；",
+  "USB D+/D- 等高速差分对按 90Ω 差分阻抗紧耦合等长走线（45°/圆弧拐角），严禁跨越地平面分割槽；ESD 阵列串行穿过焊盘不留长 Stub；",
+  "晶振与负载电容（CL = C1*C2/(C1+C2) + Cstray）紧靠 MCU OSC 脚、周边包地保护，下方与内层严禁穿越高速开关或数字信号线；",
+  "I2C 上拉电阻就近放置且远离 SW/时钟强干扰线；高速 SPI 时钟线控制串扰，长线源端预留 22–33Ω 串联阻尼电阻；",
+  "高速信号换层尽量减少过孔，并在换层过孔旁就近补一颗 GND 回流伴随过孔以维持连续回流路径。"
+];
+
+export const POUR_AND_RULE_MANAGER_RULES: readonly string[] = [
+  "布线前优先用 eda_pcb_rules(action='configure') 在嘉立创EDA设计规则管理器中按网络类设定线宽与间距规则（Power 建议 defaultMil=24–36 主干加粗、minMil=8–10 允许 SOT-23/QFN 细间距引脚缩颈避免 DRC 报线宽不足；Signal 8–10mil；Clearance >=6.5mil），规则会自动同步至 eda_pcb_autoroute；",
+  "铺铜连接方式（eda_pcb_pour 的 padConnection / multiLayerPadConnection）须按工艺与电流权衡：",
+  "  - 发散/花焊盘（spoke，默认桥宽 10–12 mil）：适用于常规 SMD/THT 焊盘，防止焊接时散热过快导致虚焊、冷焊或立碑；",
+  "  - 全连接/直连（direct）：适用于 >=2A 大电流电源/地铺铜、大电流通孔/过孔与 EP 散热焊盘，降低寄生电阻与热阻；",
+  "  - 电源板推荐组合：padConnection='spoke'（SMD 焊盘防立碑，spokeWidthMil=12）+ multiLayerPadConnection='direct'（通孔与过孔全连接低阻抗散热），preserveSilos=false 清除孤岛死铜，clearanceMil=10–12。"
+];
+
+export function formatDesignRules(domain: EdaDesignRuleDomain): string {
+  const sections: string[] = [];
+  if (domain === "all" || domain === "schematic") {
+    sections.push("### 原理图规范\n" + SCHEMATIC_DESIGN_RULES.map((r, i) => `${i + 1}. ${r}`).join("\n"));
+  }
+  if (domain === "all" || domain === "power") {
+    sections.push("### 电源类 PCB 规范（Buck / Boost / LDO）\n" + POWER_PCB_DESIGN_RULES.map((r, i) => `${i + 1}. ${r}`).join("\n"));
+  }
+  if (domain === "all" || domain === "signal") {
+    sections.push("### 信号与混合信号 PCB 规范（MCU / USB / I2C / SPI / 晶振）\n" + SIGNAL_PCB_DESIGN_RULES.map((r, i) => `${i + 1}. ${r}`).join("\n"));
+  }
+  if (domain === "all" || domain === "pour_and_rules") {
+    sections.push("### 布线与铺铜规则管理器规范\n" + POUR_AND_RULE_MANAGER_RULES.map((r, i) => `${i + 1}. ${r}`).join("\n"));
+  }
+  return sections.join("\n\n");
+}
+
+/** 面向主 Agent 系统提示词的极简高密度工程约束（严格控制 Token 体积） */
+export const COMPACT_EDA_DESIGN_CONSTRAINTS =
+  "【硬件工程硬约束】" +
+  "电源类：左入右出板边端子、热回路(Cin/IC/SW/BOOT/L1)最小化、SW 够载流不过大、FB 凯尔文采样远离 SW>=40mil、1oz 线宽参考(信号8-10/1A>=16/2A>=28mil)、MLCC 耐压>=1.5-2×工作电压、分压上拉在上/下拉在下；" +
+  "信号类：每电源脚就近 100nF 去耦、USB 90Ω 等长差分不跨地分割、ESD 过焊盘不留 Stub、晶振紧靠 MCU 且下方禁走高速线、高速换层配伴随 GND 过孔；" +
+  "规则与铺铜：布线前可用 eda_pcb_rules 配置网络类线宽/间距与铺铜连接方式，铺铜 eda_pcb_pour 按需选 padConnection='spoke'(常规SMD防立碑)/'direct'(大电流散热直连) 与 multiLayerPadConnection='direct'，默认 preserveSilos=false 清死铜。";

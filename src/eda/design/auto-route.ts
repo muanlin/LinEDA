@@ -34,6 +34,17 @@ export interface RoutedVia {
   readonly diameterMil: number;
 }
 
+export interface AutoRoutePcbOptions {
+  /** 按网络名指定的线宽规则（由 eda_pcb_rules 同步，优先按 defaultMil -> minMil 阶梯尝试） */
+  readonly netTrackWidthsMil?: Readonly<
+    Record<string, { readonly defaultMil: number; readonly minMil: number }>
+  > | undefined;
+  /** 走线/过孔异网安全间距（mil，默认 6.5，最低 6.0） */
+  readonly clearanceMil?: number | undefined;
+  /** 铜元素距板边安全距离（mil，默认 13，最低 12） */
+  readonly boardEdgeMarginMil?: number | undefined;
+}
+
 export interface AutoRoutePcbResult {
   readonly ok: boolean;
   readonly tracks: readonly RoutedTrackSegment[];
@@ -46,12 +57,16 @@ export interface AutoRoutePcbResult {
 const POWER_OR_SW_NET_RE =
   /^(a|p|d)?(gnd|vss|vin|vout|vbus|vcc|vdd|sw|lx|ph|vbat|vsys)([a-z0-9_]*)$|^\+?\d+(v\d*|v)$/i;
 const GND_NET_RE = /^(a|p|d)?gnd(\d*|_.*)?$|^vss(\d*|_.*)?$/i;
+const SW_NOISY_NET_RE = /^(sw|lx|ph|switch)(_[a-z0-9]+|\d*)$/i;
+const SENSITIVE_ANALOG_NET_RE = /^(fb|comp|vref|vsense)(_[a-z0-9]+|\d*)$/i;
+const BOOT_NET_RE = /^(boot|bst|btst)(_[a-z0-9]+|\d*)$/i;
 const THERMAL_PAD_NUM_RE = /^(ep|pad|thermal|gnd_pad|0|9|17|25|33)$/i;
 
 const VIA_HOLE_MIL = 12;
 const VIA_DIAMETER_MIL = 22.5; // 焊环 5.25 mil > D009 最小 5 mil
 const VIA_RADIUS_MIL = VIA_DIAMETER_MIL / 2;
 const CLEARANCE_MIL = 6.5; // 严格高于 D002 / D010 默认 6 mil
+const HOLE_CLEARANCE_MIL = 13.5; // 严格高于嘉立创EDA原生 otherClearance 钻孔间距（0.3 mm = 11.811 mil）
 const EDGE_MARGIN_MIL = 13; // 严格高于 D003 默认 12 mil
 
 interface FlatPad {
@@ -262,7 +277,18 @@ function buildPadMstEdges(pads: readonly FlatPad[]): readonly (readonly [number,
 /**
  * 基于真实 PCB 几何执行确定性双层正交自动布线与 EP 散热过孔布置。
  */
-export function autoRoutePcbGeometry(pcb: Eprj3PcbGeometry): AutoRoutePcbResult {
+export function autoRoutePcbGeometry(
+  pcb: Eprj3PcbGeometry,
+  options?: AutoRoutePcbOptions
+): AutoRoutePcbResult {
+  const effectiveClearanceMil = Math.max(CLEARANCE_MIL, options?.clearanceMil ?? CLEARANCE_MIL);
+  const effectiveEdgeMarginMil = Math.max(EDGE_MARGIN_MIL, options?.boardEdgeMarginMil ?? EDGE_MARGIN_MIL);
+  const netRuleMap = new Map<string, { readonly defaultMil: number; readonly minMil: number }>();
+  if (options?.netTrackWidthsMil) {
+    for (const [netKey, spec] of Object.entries(options.netTrackWidthsMil)) {
+      netRuleMap.set(netKey.toUpperCase(), spec);
+    }
+  }
   const outline = pcb.outline?.bbox;
   if (!outline) {
     return {
@@ -322,31 +348,62 @@ export function autoRoutePcbGeometry(pcb: Eprj3PcbGeometry): AutoRoutePcbResult 
   const allCurrentTracks = (): readonly RoutedTrackSegment[] => [...existingTracks, ...newTracks];
   const allCurrentVias = (): readonly RoutedVia[] => [...existingVias, ...newVias];
 
-  const isViaClear = (net: string, vx: number, vy: number): boolean => {
+  const isViaClear = (net: string, vx: number, vy: number, allowThermalSmdPad = false): boolean => {
     if (
-      vx - VIA_RADIUS_MIL < outline.minX + EDGE_MARGIN_MIL ||
-      vx + VIA_RADIUS_MIL > outline.maxX - EDGE_MARGIN_MIL ||
-      vy - VIA_RADIUS_MIL < outline.minY + EDGE_MARGIN_MIL ||
-      vy + VIA_RADIUS_MIL > outline.maxY - EDGE_MARGIN_MIL
+      vx - VIA_RADIUS_MIL < outline.minX + effectiveEdgeMarginMil ||
+      vx + VIA_RADIUS_MIL > outline.maxX - effectiveEdgeMarginMil ||
+      vy - VIA_RADIUS_MIL < outline.minY + effectiveEdgeMarginMil ||
+      vy + VIA_RADIUS_MIL > outline.maxY - effectiveEdgeMarginMil
     ) {
       return false;
     }
     for (const fp of allPads) {
-      if (fp.net === net) continue;
-      if (pointToAabbDist(vx, vy, fp.box) - VIA_RADIUS_MIL < CLEARANCE_MIL) {
+      // 任何通孔焊盘（无论同网或异网）的钻孔与过孔钻孔均必须满足 HOLE_CLEARANCE_MIL（杜绝客户端 otherClearance 违规）
+      if (fp.pad.holeDiameter !== undefined && fp.pad.holeDiameter > 0) {
+        const holeGap =
+          Math.hypot(vx - fp.pad.pcbAt.x, vy - fp.pad.pcbAt.y) -
+          VIA_HOLE_MIL / 2 -
+          fp.pad.holeDiameter / 2;
+        if (holeGap < HOLE_CLEARANCE_MIL) {
+          return false;
+        }
+      }
+      if (fp.net === net) {
+        // 避免布线过孔直接打在普通同网 SMD 焊盘上引起焊锡虹吸（仅允许大型 EP 散热焊盘打散热孔）
+        if (
+          !allowThermalSmdPad &&
+          !(fp.pad.holeDiameter !== undefined && fp.pad.holeDiameter > 0) &&
+          fp.pad.width * fp.pad.height < 2500 &&
+          pointToAabbDist(vx, vy, fp.box) < 2
+        ) {
+          return false;
+        }
+        continue;
+      }
+      if (pointToAabbDist(vx, vy, fp.box) - VIA_RADIUS_MIL < effectiveClearanceMil) {
         return false;
       }
     }
     for (const trk of allCurrentTracks()) {
       if (trk.net === net) continue;
       const d = pointToSegmentDist(vx, vy, trk.startX, trk.startY, trk.endX, trk.endY);
-      if (d - VIA_RADIUS_MIL - trk.widthMil / 2 < CLEARANCE_MIL) {
+      if (d - VIA_RADIUS_MIL - trk.widthMil / 2 < effectiveClearanceMil) {
         return false;
       }
     }
     for (const v of allCurrentVias()) {
-      if (v.net === net) continue;
-      if (Math.hypot(vx - v.xMil, vy - v.yMil) - VIA_RADIUS_MIL - v.diameterMil / 2 < CLEARANCE_MIL) {
+      const centerDist = Math.hypot(vx - v.xMil, vy - v.yMil);
+      if (v.net === net) {
+        // 同网允许精确复用已有过孔坐标，禁止在钻孔净距内紧贴另打第二颗孔
+        if (centerDist > 0.5 && centerDist - VIA_HOLE_MIL / 2 - v.holeMil / 2 < HOLE_CLEARANCE_MIL) {
+          return false;
+        }
+        continue;
+      }
+      if (
+        centerDist - VIA_RADIUS_MIL - v.diameterMil / 2 < effectiveClearanceMil ||
+        centerDist - VIA_HOLE_MIL / 2 - v.holeMil / 2 < HOLE_CLEARANCE_MIL
+      ) {
         return false;
       }
     }
@@ -384,7 +441,7 @@ export function autoRoutePcbGeometry(pcb: Eprj3PcbGeometry): AutoRoutePcbResult 
       for (const [vx, vy] of candidates) {
         const rx = roundCoord(vx, 1);
         const ry = roundCoord(vy, 1);
-        if (isViaClear(gndNet, rx, ry)) {
+        if (isViaClear(gndNet, rx, ry, true)) {
           newVias.push({
             net: gndNet,
             xMil: rx,
@@ -402,10 +459,10 @@ export function autoRoutePcbGeometry(pcb: Eprj3PcbGeometry): AutoRoutePcbResult 
   const boardW = outline.maxX - outline.minX;
   const boardH = outline.maxY - outline.minY;
   const step = Math.max(10, Math.ceil(Math.max(boardW, boardH) / 200));
-  const minGx = Math.ceil((outline.minX + EDGE_MARGIN_MIL) / step) * step;
-  const minGy = Math.ceil((outline.minY + EDGE_MARGIN_MIL) / step) * step;
-  const maxGx = Math.floor((outline.maxX - EDGE_MARGIN_MIL) / step) * step;
-  const maxGy = Math.floor((outline.maxY - EDGE_MARGIN_MIL) / step) * step;
+  const minGx = Math.ceil((outline.minX + effectiveEdgeMarginMil) / step) * step;
+  const minGy = Math.ceil((outline.minY + effectiveEdgeMarginMil) / step) * step;
+  const maxGx = Math.floor((outline.maxX - effectiveEdgeMarginMil) / step) * step;
+  const maxGy = Math.floor((outline.maxY - effectiveEdgeMarginMil) / step) * step;
   const nx = Math.max(1, Math.floor((maxGx - minGx) / step) + 1);
   const ny = Math.max(1, Math.floor((maxGy - minGy) / step) + 1);
   const layerSize = nx * ny;
@@ -426,17 +483,17 @@ export function autoRoutePcbGeometry(pcb: Eprj3PcbGeometry): AutoRoutePcbResult 
   ): boolean => {
     const hw = widthMil / 2;
     if (
-      Math.min(x1, x2) - hw < outline.minX + EDGE_MARGIN_MIL - 0.5 ||
-      Math.max(x1, x2) + hw > outline.maxX - EDGE_MARGIN_MIL + 0.5 ||
-      Math.min(y1, y2) - hw < outline.minY + EDGE_MARGIN_MIL - 0.5 ||
-      Math.max(y1, y2) + hw > outline.maxY - EDGE_MARGIN_MIL + 0.5
+      Math.min(x1, x2) - hw < outline.minX + effectiveEdgeMarginMil - 0.5 ||
+      Math.max(x1, x2) + hw > outline.maxX - effectiveEdgeMarginMil + 0.5 ||
+      Math.min(y1, y2) - hw < outline.minY + effectiveEdgeMarginMil - 0.5 ||
+      Math.max(y1, y2) + hw > outline.maxY - effectiveEdgeMarginMil + 0.5
     ) {
       return false;
     }
     for (const fp of allPads) {
       if (fp.net === net) continue;
       if (!layersInteract(layerId, fp.pad.layerId)) continue;
-      if (segmentToAabbDist(x1, y1, x2, y2, fp.box) - hw < CLEARANCE_MIL) {
+      if (segmentToAabbDist(x1, y1, x2, y2, fp.box) - hw < effectiveClearanceMil) {
         return false;
       }
     }
@@ -452,14 +509,14 @@ export function autoRoutePcbGeometry(pcb: Eprj3PcbGeometry): AutoRoutePcbResult 
         trk.endX,
         trk.endY
       );
-      if (d - hw - trk.widthMil / 2 < CLEARANCE_MIL) {
+      if (d - hw - trk.widthMil / 2 < effectiveClearanceMil) {
         return false;
       }
     }
     for (const v of allCurrentVias()) {
       if (v.net === net) continue;
       const d = pointToSegmentDist(v.xMil, v.yMil, x1, y1, x2, y2);
-      if (d - hw - v.diameterMil / 2 < CLEARANCE_MIL) {
+      if (d - hw - v.diameterMil / 2 < effectiveClearanceMil) {
         return false;
       }
     }
@@ -626,7 +683,8 @@ export function autoRoutePcbGeometry(pcb: Eprj3PcbGeometry): AutoRoutePcbResult 
       y2: number,
       padInflate: number,
       arr: Uint8Array,
-      isSingleLayer: boolean
+      isSingleLayer: boolean,
+      val = 1
     ): void => {
       const ix0 = Math.max(0, Math.floor((x1 - padInflate - minGx) / step));
       const ix1 = Math.min(nx - 1, Math.ceil((x2 + padInflate - minGx) / step));
@@ -635,16 +693,41 @@ export function autoRoutePcbGeometry(pcb: Eprj3PcbGeometry): AutoRoutePcbResult 
       for (let iy = iy0; iy <= iy1; iy += 1) {
         const rowOff = isSingleLayer ? iy * nx : layer * layerSize + iy * nx;
         for (let ix = ix0; ix <= ix1; ix += 1) {
-          arr[rowOff + ix] = 1;
+          if (val > arr[rowOff + ix]!) {
+            arr[rowOff + ix] = val;
+          }
         }
       }
     };
 
-    // 1. 异网焊盘阻塞（+0.5 mil 裕量确保离散网格线严格通过连续几何 isOrthoSegClear）
+    // 1. 焊盘阻塞（异网阻走线与过孔；同网通孔阻过孔钻孔净距；同网普通 SMD 阻盘中孔）
     for (const fp of allPads) {
-      if (fp.net === net) continue;
-      const infl = hw + CLEARANCE_MIL + 0.5;
-      const viaInfl = VIA_RADIUS_MIL + CLEARANCE_MIL + 0.5;
+      if (fp.net === net) {
+        if (fp.pad.holeDiameter !== undefined && fp.pad.holeDiameter > 0) {
+          const holeKeepout = fp.pad.holeDiameter / 2 + VIA_HOLE_MIL / 2 + HOLE_CLEARANCE_MIL + 1;
+          markRect(
+            0,
+            fp.pad.pcbAt.x,
+            fp.pad.pcbAt.y,
+            fp.pad.pcbAt.x,
+            fp.pad.pcbAt.y,
+            holeKeepout,
+            viaBlocked,
+            true
+          );
+        } else if (fp.pad.width * fp.pad.height < 2500) {
+          markRect(0, fp.box.minX, fp.box.minY, fp.box.maxX, fp.box.maxY, 2, viaBlocked, true);
+        }
+        continue;
+      }
+      const infl = hw + effectiveClearanceMil + 0.5;
+      const viaInfl =
+        fp.pad.holeDiameter !== undefined && fp.pad.holeDiameter > 0
+          ? Math.max(
+              VIA_RADIUS_MIL + effectiveClearanceMil + 0.5,
+              fp.pad.holeDiameter / 2 + VIA_HOLE_MIL / 2 + HOLE_CLEARANCE_MIL + 1
+            )
+          : VIA_RADIUS_MIL + effectiveClearanceMil + 0.5;
       if (layersInteract(1, fp.pad.layerId)) {
         markRect(0, fp.box.minX, fp.box.minY, fp.box.maxX, fp.box.maxY, infl, blocked, false);
         // 顶层异网焊盘外扩 35 mil 软避让区，防止先布线贴死相邻未布线 SMD 焊盘的出线通道
@@ -667,19 +750,34 @@ export function autoRoutePcbGeometry(pcb: Eprj3PcbGeometry): AutoRoutePcbResult 
       if (trk.net === net) {
         markRect(l, x1, y1, x2, y2, step * 0.6, sameNet, false);
       } else {
-        const infl = hw + trk.widthMil / 2 + CLEARANCE_MIL + 0.5;
-        const viaInfl = VIA_RADIUS_MIL + trk.widthMil / 2 + CLEARANCE_MIL + 0.5;
+        const infl = hw + trk.widthMil / 2 + effectiveClearanceMil + 0.5;
+        const viaInfl = VIA_RADIUS_MIL + trk.widthMil / 2 + effectiveClearanceMil + 0.5;
         markRect(l, x1, y1, x2, y2, infl, blocked, false);
         markRect(0, x1, y1, x2, y2, viaInfl, viaBlocked, true);
       }
     }
 
-    // 3. 已有过孔阻塞
+    // 3. 已有过孔阻塞（异网阻走线与过孔；同网禁止在钻孔净距内另打紧贴过孔，仅允许精确复用同一点）
     for (const v of allCurrentVias()) {
-      if (v.net === net) continue;
+      const holeKeepout = v.holeMil / 2 + VIA_HOLE_MIL / 2 + HOLE_CLEARANCE_MIL + 1;
+      if (v.net === net) {
+        markRect(0, v.xMil, v.yMil, v.xMil, v.yMil, holeKeepout, viaBlocked, true);
+        const exactIx = Math.round((v.xMil - minGx) / step);
+        const exactIy = Math.round((v.yMil - minGy) / step);
+        if (
+          exactIx >= 0 &&
+          exactIx < nx &&
+          exactIy >= 0 &&
+          exactIy < ny &&
+          Math.hypot(coordX(exactIx) - v.xMil, coordY(exactIy) - v.yMil) <= 0.5
+        ) {
+          viaBlocked[exactIy * nx + exactIx] = 0;
+        }
+        continue;
+      }
       const r = v.diameterMil / 2;
-      const infl = hw + r + CLEARANCE_MIL + 0.5;
-      const viaInfl = VIA_RADIUS_MIL + r + CLEARANCE_MIL + 0.5;
+      const infl = hw + r + effectiveClearanceMil + 0.5;
+      const viaInfl = Math.max(VIA_RADIUS_MIL + r + effectiveClearanceMil + 0.5, holeKeepout);
       markRect(0, v.xMil, v.yMil, v.xMil, v.yMil, infl, blocked, false);
       markRect(1, v.xMil, v.yMil, v.xMil, v.yMil, infl, blocked, false);
       markRect(0, v.xMil, v.yMil, v.xMil, v.yMil, viaInfl, viaBlocked, true);
@@ -689,27 +787,47 @@ export function autoRoutePcbGeometry(pcb: Eprj3PcbGeometry): AutoRoutePcbResult 
     for (let iy = 0; iy < ny; iy += 1) {
       const y = coordY(iy);
       const yTrackBad =
-        y - hw < outline.minY + EDGE_MARGIN_MIL || y + hw > outline.maxY - EDGE_MARGIN_MIL;
+        y - hw < outline.minY + effectiveEdgeMarginMil || y + hw > outline.maxY - effectiveEdgeMarginMil;
       const yViaBad =
-        y - VIA_RADIUS_MIL < outline.minY + EDGE_MARGIN_MIL ||
-        y + VIA_RADIUS_MIL > outline.maxY - EDGE_MARGIN_MIL;
+        y - VIA_RADIUS_MIL < outline.minY + effectiveEdgeMarginMil ||
+        y + VIA_RADIUS_MIL > outline.maxY - effectiveEdgeMarginMil;
       for (let ix = 0; ix < nx; ix += 1) {
         const x = coordX(ix);
         if (
           yTrackBad ||
-          x - hw < outline.minX + EDGE_MARGIN_MIL ||
-          x + hw > outline.maxX - EDGE_MARGIN_MIL
+          x - hw < outline.minX + effectiveEdgeMarginMil ||
+          x + hw > outline.maxX - effectiveEdgeMarginMil
         ) {
           blocked[iy * nx + ix] = 1;
           blocked[layerSize + iy * nx + ix] = 1;
         }
         if (
           yViaBad ||
-          x - VIA_RADIUS_MIL < outline.minX + EDGE_MARGIN_MIL ||
-          x + VIA_RADIUS_MIL > outline.maxX - EDGE_MARGIN_MIL
+          x - VIA_RADIUS_MIL < outline.minX + effectiveEdgeMarginMil ||
+          x + VIA_RADIUS_MIL > outline.maxX - effectiveEdgeMarginMil
         ) {
           viaBlocked[iy * nx + ix] = 1;
         }
+      }
+    }
+
+    // 敏感反馈/模拟网络（如 FB/COMP/VREF）远离高速开关节点（SW/LX/PH），降低 EMI 纹波耦合
+    if (SENSITIVE_ANALOG_NET_RE.test(net)) {
+      const swAvoidPad = 42;
+      for (const fp of allPads) {
+        if (!SW_NOISY_NET_RE.test(fp.net)) continue;
+        markRect(0, fp.box.minX, fp.box.minY, fp.box.maxX, fp.box.maxY, swAvoidPad, haloCost, false, 2);
+        markRect(1, fp.box.minX, fp.box.minY, fp.box.maxX, fp.box.maxY, swAvoidPad, haloCost, false, 2);
+      }
+      for (const seg of [...existingTracks, ...newTracks]) {
+        if (!SW_NOISY_NET_RE.test(seg.net)) continue;
+        const padR = seg.widthMil / 2 + swAvoidPad;
+        const minX = Math.min(seg.startX, seg.endX);
+        const maxX = Math.max(seg.startX, seg.endX);
+        const minY = Math.min(seg.startY, seg.endY);
+        const maxY = Math.max(seg.startY, seg.endY);
+        markRect(0, minX, minY, maxX, maxY, padR, haloCost, false, 2);
+        markRect(1, minX, minY, maxX, maxY, padR, haloCost, false, 2);
       }
     }
 
@@ -798,7 +916,7 @@ export function autoRoutePcbGeometry(pcb: Eprj3PcbGeometry): AutoRoutePcbResult 
         const preferred = (layer === 0 && dir === 1) || (layer === 1 && dir === 2);
         let moveCost = sameNet[nIdx] !== 0 ? 0.25 : preferred ? 1.0 : 1.35;
         if (haloCost[nIdx] !== 0 && sameNet[nIdx] === 0) {
-          moveCost += 3.5;
+          moveCost += haloCost[nIdx] === 2 ? 7.5 : 3.5;
         }
         if (prevDir !== 0 && prevDir !== 3 && prevDir !== dir) {
           moveCost += 0.6;
@@ -924,24 +1042,34 @@ export function autoRoutePcbGeometry(pcb: Eprj3PcbGeometry): AutoRoutePcbResult 
         return null;
       }
     }
-    for (const v of vias) {
+    for (let vi = 0; vi < vias.length; vi += 1) {
+      const v = vias[vi]!;
       if (!isViaClear(net, v.xMil, v.yMil)) {
         return null;
+      }
+      for (let vj = vi + 1; vj < vias.length; vj += 1) {
+        const v2 = vias[vj]!;
+        const d = Math.hypot(v.xMil - v2.xMil, v.yMil - v2.yMil);
+        if (d > 0.5 && d - v.holeMil / 2 - v2.holeMil / 2 < HOLE_CLEARANCE_MIL) {
+          return null;
+        }
       }
     }
 
     return { tracks: cleanedSegs, vias };
   };
 
-  // 3. 按优先级逐网布线（SW 开关节点最先，其次小信号网、功率轨、最后 GND；若有未布通网则将阻塞网前置自动重布一次）
+  // 3. 按工程优先级逐网布线（SW 开关热回路 -> BOOT 自举 -> VIN/VOUT 功率轨 -> FB/EN 敏感控制 -> 普通信号 -> GND）
   const baseNetEntries = [...padsByNet.entries()]
     .filter(([, pads]) => pads.length >= 2)
     .sort(([nA, pA], [nB, pB]) => {
       const rank = (name: string): number => {
-        if (/^(sw|lx|ph)\d*$/i.test(name)) return 0;
-        if (GND_NET_RE.test(name)) return 3;
+        if (SW_NOISY_NET_RE.test(name)) return 0;
+        if (BOOT_NET_RE.test(name)) return 1;
+        if (GND_NET_RE.test(name)) return 5;
         if (POWER_OR_SW_NET_RE.test(name)) return 2;
-        return 1;
+        if (SENSITIVE_ANALOG_NET_RE.test(name)) return 3;
+        return 4;
       };
       const rDiff = rank(nA) - rank(nB);
       if (rDiff !== 0) return rDiff;
@@ -963,8 +1091,24 @@ export function autoRoutePcbGeometry(pcb: Eprj3PcbGeometry): AutoRoutePcbResult 
     const unroutedNets: string[] = [];
 
     for (const [netName, pads] of ordered) {
-      const isPower = POWER_OR_SW_NET_RE.test(netName);
-      const widthCandidates = isPower ? [30, 24, 20, 14, 10, 8, 6.5] : [10, 8, 6.5];
+      const isPower = POWER_OR_SW_NET_RE.test(netName) && !GND_NET_RE.test(netName);
+      const isGnd = GND_NET_RE.test(netName);
+      const customRule = netRuleMap.get(netName.toUpperCase());
+      let widthCandidates: readonly number[];
+      if (customRule) {
+        const hi = Math.max(6.5, roundCoord(customRule.defaultMil, 1));
+        const lo = Math.max(6.5, Math.min(hi, roundCoord(customRule.minMil, 1)));
+        const ladder = [hi, roundCoord((hi + lo) / 2, 1), lo, 14, 10, 8, 6.5].filter(
+          (w, idx, arr) => w >= 6.5 && w <= hi + 0.01 && arr.indexOf(w) === idx
+        );
+        widthCandidates = ladder.length > 0 ? ladder : [hi, 10, 6.5];
+      } else {
+        widthCandidates = isPower
+          ? [36, 30, 24, 20, 14, 10, 8, 6.5]
+          : isGnd
+            ? [24, 20, 14, 10, 8, 6.5]
+            : [10, 8, 6.5];
+      }
       const edges = buildPadMstEdges(pads);
       let allEdgesRouted = true;
 
@@ -1127,11 +1271,11 @@ export function autoRoutePcbGeometry(pcb: Eprj3PcbGeometry): AutoRoutePcbResult 
     return merged;
   };
 
-  // 同网重复/贴脸过孔去重（避免跨 MST 边在相邻网格点各打一颗紧贴过孔）
+  // 同网完全重合过孔去重（保留精确复用，避免重复创建同点过孔）
   const dedupVias: RoutedVia[] = [];
   for (const v of newVias) {
     const dup = dedupVias.some(
-      (ev) => ev.net === v.net && Math.hypot(ev.xMil - v.xMil, ev.yMil - v.yMil) < VIA_DIAMETER_MIL * 0.85
+      (ev) => ev.net === v.net && Math.hypot(ev.xMil - v.xMil, ev.yMil - v.yMil) <= 0.5
     );
     if (!dup) dedupVias.push(v);
   }

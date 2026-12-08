@@ -24,6 +24,7 @@ plugins:
   - id: eda-library
   - id: eda-manufacture
   - id: eda-workflow
+  - id: eda-jlc-skill
   - id: sandbox-local
   - id: tool-shell
   - id: storage-jsonl

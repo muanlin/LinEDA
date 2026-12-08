@@ -25,7 +25,8 @@
 | [src/eda/eprj3](src/eda/eprj3) / [src/eda/design](src/eda/design) / [src/plugins/eda-eprj3.ts](src/plugins/eda-eprj3.ts) | `.eprj3` V3 日志无损引擎、双尺度坐标、写盘前连通性门禁、增量 Patch 与 5 个 EDA 工具 | 已完成（Phase 2） |
 | [src/eda/cli](src/eda/cli) / [src/plugins/eda-cli.ts](src/plugins/eda-cli.ts) / [src/plugins/eda-library.ts](src/plugins/eda-library.ts) | 嘉立创 CLI 探测与无头托管会话、官方器件库搜索与真实引脚/封装几何缓存 | 已完成（Phase 3） |
 | [src/eda/verify](src/eda/verify) / [src/plugins/eda-verify.ts](src/plugins/eda-verify.ts) | 五级离线规则引擎（Format/ERC/Lint/Intent/Netlist/AABB DRC）与双栏透明边界报告 | 已完成（Phase 4） |
-| [src/eda/manufacture](src/eda/manufacture) / [src/eda/workflow](src/eda/workflow) / [src/plugins/eda-manufacture.ts](src/plugins/eda-manufacture.ts) / [src/plugins/eda-workflow.ts](src/plugins/eda-workflow.ts) | 客户端网表/DRC、铺铜重建、多模态 PNG 截图产物、制造导出、三角色子代理与防震荡工作流 | 已完成（Phase 5） |
+| [src/eda/manufacture](src/eda/manufacture) / [src/eda/workflow](src/eda/workflow) / [src/plugins/eda-manufacture.ts](src/plugins/eda-manufacture.ts) / [src/plugins/eda-workflow.ts](src/plugins/eda-workflow.ts) | 客户端网表/双端 DRC（含 PCB `checkDetailed`）、设计规则管理器（`eda_pcb_rules`）、增强铺铜（直连/发散）、规则驱动双层布线、多模态 PNG 截图、制造导出与权威硬件设计规范（`eda_design_rules`） | 已完成（Phase 5） |
+| [src/eda/skill](src/eda/skill) / [src/plugins/eda-jlc-skill.ts](src/plugins/eda-jlc-skill.ts) / [vendor/easyeda-eprj3-skill](vendor/easyeda-eprj3-skill) | 嘉立创官方 `easyeda-eprj3-skill` 原版同步与插件化适配（`eda_skill_guide` / `eda_skill_check` / `eda_skill_run` / `/eda-skill`） | 已完成 |
 | [src/plugins/eda-web-panel.ts](src/plugins/eda-web-panel.ts) / [examples/08-typec-ldo-benchmark/design.spec.json](examples/08-typec-ldo-benchmark/design.spec.json) | Web UI EDA 控制面板（工程/BOM/校验/截图）与 Type-C 5V→3.3V LDO 样板基准 | 已完成（Phase 6） |
 
 ## 环境要求与验证命令

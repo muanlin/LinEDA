@@ -475,7 +475,27 @@ function checkPcbDrc(
     }
 
     const viaR = via.viaDiameter / 2;
+    const minHoleClearMil = 11.811; // 嘉立创EDA原生 otherClearance 默认钻孔间距 0.3 mm = 11.811 mil
     for (const fp of flatPads) {
+      if (fp.pad.holeDiameter !== undefined && fp.pad.holeDiameter > 0) {
+        const holeGap =
+          Math.hypot(via.center.x - fp.pad.pcbAt.x, via.center.y - fp.pad.pcbAt.y) -
+          via.holeDiameter / 2 -
+          fp.pad.holeDiameter / 2;
+        if (holeGap < minHoleClearMil) {
+          findings.push({
+            gate: "drc",
+            code: "D010",
+            severity: "error",
+            message: `过孔 '${via.recordId}'(${via.netName}) 与通孔焊盘 '${fp.key}' 钻孔边到边净距 ${roundCoord(holeGap, 2)} mil < ${roundCoord(minHoleClearMil, 2)} mil (0.3mm)`,
+            location: { file: pcb.relPath, x: via.center.x, y: via.center.y, unit: "pcb_mil" },
+            objects: [via.recordId, fp.key],
+            measured: roundCoord(holeGap, 2),
+            threshold: minHoleClearMil,
+            fixHint: `请移动过孔 '${via.recordId}' 远离通孔焊盘 '${fp.key}' 至少 ${roundCoord(minHoleClearMil - holeGap + 2, 1)} mil`
+          });
+        }
+      }
       if (via.netName && fp.pad.netName && via.netName === fp.pad.netName) continue;
       const clear = pointToAabbDist(via.center.x, via.center.y, fp.box) - viaR;
       if (clear < rules.minClearanceMil) {
@@ -489,6 +509,26 @@ function checkPcbDrc(
           measured: roundCoord(clear, 2),
           threshold: rules.minClearanceMil,
           fixHint: `请移动过孔 '${via.recordId}' 远离焊盘 '${fp.key}' 至少 ${roundCoord(rules.minClearanceMil - clear + 2, 1)} mil`
+        });
+      }
+    }
+    for (let j = i + 1; j < pcb.vias.length; j += 1) {
+      const other = pcb.vias[j]!;
+      const holeGap =
+        Math.hypot(via.center.x - other.center.x, via.center.y - other.center.y) -
+        via.holeDiameter / 2 -
+        other.holeDiameter / 2;
+      if (holeGap < minHoleClearMil) {
+        findings.push({
+          gate: "drc",
+          code: "D010",
+          severity: "error",
+          message: `过孔 '${via.recordId}'(${via.netName}) 与过孔 '${other.recordId}'(${other.netName}) 钻孔净距 ${roundCoord(holeGap, 2)} mil < ${roundCoord(minHoleClearMil, 2)} mil (0.3mm)`,
+          location: { file: pcb.relPath, x: via.center.x, y: via.center.y, unit: "pcb_mil" },
+          objects: [via.recordId, other.recordId],
+          measured: roundCoord(holeGap, 2),
+          threshold: minHoleClearMil,
+          fixHint: `请拉开过孔 '${via.recordId}' 与 '${other.recordId}' 中心距至 >= ${roundCoord(via.holeDiameter / 2 + other.holeDiameter / 2 + minHoleClearMil + 2, 1)} mil`
         });
       }
     }

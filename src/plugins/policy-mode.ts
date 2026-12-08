@@ -73,7 +73,10 @@ const DEFAULT_READ_ONLY_TOOLS = [
   "eda_client_netlist",
   "eda_client_drc",
   "eda_render_screenshot",
-  "eda_delivery_report"
+  "eda_delivery_report",
+  "eda_design_rules",
+  "eda_skill_guide",
+  "eda_skill_check"
 ];
 
 const DEFAULT_BUILD_TOOLS = [
@@ -89,9 +92,11 @@ const DEFAULT_BUILD_TOOLS = [
   "eda_project_patch",
   "eda_cli_open_preview",
   "eda_cli_invoke",
+  "eda_pcb_rules",
   "eda_pcb_pour",
   "eda_pcb_autoroute",
-  "eda_export_mfg"
+  "eda_export_mfg",
+  "eda_skill_run"
 ];
 
 const DANGEROUS_COMMAND_PATTERNS: readonly RegExp[] = [

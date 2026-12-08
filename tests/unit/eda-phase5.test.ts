@@ -259,7 +259,7 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
         rawArguments: JSON.stringify({ projectDir: "demo", net: "GND", layers: [1, 2] })
       });
       assert.equal(pourRes.ok, true);
-      assert.match(pourRes.output, /"rebuilt": true/);
+      assert.match(pourRes.output, /"rebuilt":\s*true/);
 
       const routeRes = await executor.execute({
         id: "p5-route",

@@ -16,6 +16,10 @@ import {
   JlcCliServiceKey,
   PLUGIN_API_VERSION,
   ToolRegistryKey,
+  type EdaCopperConnectMode,
+  type EdaPcbCopperZoneRuleSpec,
+  type EdaPcbTrackRuleSpec,
+  type EdaPcbViaRuleSpec,
   type PluginDefinition,
   type ToolArtifact
 } from "../sdk.ts";
@@ -89,13 +93,14 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
           },
           execute: async (args) => {
             const res = await mfg.exportClientNetlist(reqStr(args, "projectDir"));
-            return JSON.stringify(res, null, 2);
+            return JSON.stringify(res);
           }
         }),
 
         tools.register({
           name: "eda_client_drc",
-          description: "通过嘉立创EDA专业版无头会话运行客户端原生原理图 DRC（sch_Drc.check，只读）。",
+          description:
+            "通过嘉立创EDA专业版无头会话同时运行客户端原生原理图 DRC（sch_Drc.check）与 PCB DRC 详细检查（pcb_Drc.checkDetailed，含精准坐标与间距明细，只读）。",
           parameters: {
             type: "object",
             properties: {
@@ -106,14 +111,163 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
           },
           execute: async (args) => {
             const res = await mfg.runClientSchDrc(reqStr(args, "projectDir"));
-            return JSON.stringify(res, null, 2);
+            return JSON.stringify(res);
+          }
+        }),
+
+        tools.register({
+          name: "eda_pcb_rules",
+          description:
+            "读写嘉立创EDA专业版 PCB 设计规则管理器（网络类线宽 Track、安全间距 Safe Spacing、过孔 Via Size、铺铜连接方式 Copper Zone 直连 direct vs 发散花焊盘 spoke）；配置后会自动同步到 eda_pcb_autoroute 规则布线器（需 Build 模式）。",
+          parameters: {
+            type: "object",
+            properties: {
+              projectDir: { type: "string", description: "工作区内的 .eprj3 工程目录相对路径" },
+              action: {
+                type: "string",
+                enum: ["get", "configure"],
+                description: "get=读取当前规则与网络类摘要，configure=创建/更新线宽、间距、过孔与铺铜连接规则"
+              },
+              clearanceMil: { type: "number", description: "通用异网走线/焊盘安全间距（mil，常规 6.5–8）" },
+              copperClearanceMil: { type: "number", description: "铺铜对异网铜皮安全间距（mil，常规 10–12，大功率 12–20）" },
+              boardEdgeClearanceMil: { type: "number", description: "铜元素距板边安全距离（mil，常规 12–15）" },
+              trackRules: {
+                type: "array",
+                description:
+                  "按网络类配置走线宽度规则（例如 Power: minMil=8–10 允许细间距 IC 引脚缩颈、defaultMil=24–36 主干加粗；Signal: minMil=6、defaultMil=10）",
+                items: {
+                  type: "object",
+                  properties: {
+                    name: { type: "string" },
+                    nets: { type: "array", items: { type: "string" } },
+                    minMil: { type: "number" },
+                    defaultMil: { type: "number" },
+                    maxMil: { type: "number" }
+                  },
+                  required: ["name", "nets", "minMil", "defaultMil"],
+                  additionalProperties: false
+                }
+              },
+              copperZoneRules: {
+                type: "array",
+                description: "配置铺铜与焊盘的连接方式：spoke=发散花焊盘（常规SMD防立碑虚焊），direct=全连接直连（大电流/散热低阻抗），none=无连接",
+                items: {
+                  type: "object",
+                  properties: {
+                    name: { type: "string" },
+                    nets: { type: "array", items: { type: "string" } },
+                    padConnection: { type: "string", enum: ["spoke", "direct", "none"] },
+                    multiLayerPadConnection: { type: "string", enum: ["spoke", "direct", "none"] },
+                    spokeWidthMil: { type: "number" },
+                    clearanceMil: { type: "number" },
+                    spokeAngleDeg: { type: "number", enum: [90, 45] },
+                    trackConnection: { type: "string", enum: ["direct", "spoke"] }
+                  },
+                  required: ["padConnection"],
+                  additionalProperties: false
+                }
+              },
+              viaRule: {
+                type: "object",
+                properties: {
+                  holeMinMil: { type: "number" },
+                  holeDefaultMil: { type: "number" },
+                  outerMinMil: { type: "number" },
+                  outerDefaultMil: { type: "number" }
+                },
+                additionalProperties: false
+              }
+            },
+            required: ["projectDir", "action"],
+            additionalProperties: false
+          },
+          execute: async (args) => {
+            const projectDir = reqStr(args, "projectDir");
+            const action = args["action"] === "get" ? "get" : "configure";
+            const parseConnect = (v: unknown): EdaCopperConnectMode | undefined =>
+              v === "spoke" || v === "direct" || v === "none" ? v : undefined;
+
+            const trackRules: EdaPcbTrackRuleSpec[] = [];
+            if (Array.isArray(args["trackRules"])) {
+              for (const item of args["trackRules"]) {
+                if (!isRecord(item)) continue;
+                const name = typeof item["name"] === "string" ? item["name"].trim() : "";
+                const nets = Array.isArray(item["nets"])
+                  ? item["nets"].filter((x): x is string => typeof x === "string" && x.trim() !== "")
+                  : [];
+                const minMil = typeof item["minMil"] === "number" ? item["minMil"] : 6;
+                const defaultMil = typeof item["defaultMil"] === "number" ? item["defaultMil"] : 10;
+                const maxMil = typeof item["maxMil"] === "number" ? item["maxMil"] : undefined;
+                if (name && nets.length > 0) {
+                  trackRules.push({
+                    name,
+                    nets,
+                    minMil,
+                    defaultMil,
+                    ...(maxMil !== undefined ? { maxMil } : {})
+                  });
+                }
+              }
+            }
+
+            const copperZoneRules: EdaPcbCopperZoneRuleSpec[] = [];
+            if (Array.isArray(args["copperZoneRules"])) {
+              for (const item of args["copperZoneRules"]) {
+                if (!isRecord(item)) continue;
+                const padConnection = parseConnect(item["padConnection"]);
+                if (!padConnection) continue;
+                const multi = parseConnect(item["multiLayerPadConnection"]);
+                const nets = Array.isArray(item["nets"])
+                  ? item["nets"].filter((x): x is string => typeof x === "string" && x.trim() !== "")
+                  : undefined;
+                const angle = item["spokeAngleDeg"] === 45 ? 45 : item["spokeAngleDeg"] === 90 ? 90 : undefined;
+                const trkConn =
+                  item["trackConnection"] === "spoke"
+                    ? "spoke"
+                    : item["trackConnection"] === "direct"
+                      ? "direct"
+                      : undefined;
+                copperZoneRules.push({
+                  ...(typeof item["name"] === "string" && item["name"].trim() !== "" ? { name: item["name"].trim() } : {}),
+                  ...(nets && nets.length > 0 ? { nets } : {}),
+                  padConnection,
+                  ...(multi ? { multiLayerPadConnection: multi } : {}),
+                  ...(typeof item["spokeWidthMil"] === "number" ? { spokeWidthMil: item["spokeWidthMil"] } : {}),
+                  ...(typeof item["clearanceMil"] === "number" ? { clearanceMil: item["clearanceMil"] } : {}),
+                  ...(angle ? { spokeAngleDeg: angle } : {}),
+                  ...(trkConn ? { trackConnection: trkConn } : {})
+                });
+              }
+            }
+
+            let viaRule: EdaPcbViaRuleSpec | undefined;
+            if (isRecord(args["viaRule"])) {
+              const v = args["viaRule"];
+              viaRule = {
+                ...(typeof v["holeMinMil"] === "number" ? { holeMinMil: v["holeMinMil"] } : {}),
+                ...(typeof v["holeDefaultMil"] === "number" ? { holeDefaultMil: v["holeDefaultMil"] } : {}),
+                ...(typeof v["outerMinMil"] === "number" ? { outerMinMil: v["outerMinMil"] } : {}),
+                ...(typeof v["outerDefaultMil"] === "number" ? { outerDefaultMil: v["outerDefaultMil"] } : {})
+              };
+            }
+
+            const res = await mfg.managePcbRules(projectDir, {
+              action,
+              ...(trackRules.length > 0 ? { trackRules } : {}),
+              ...(copperZoneRules.length > 0 ? { copperZoneRules } : {}),
+              ...(typeof args["clearanceMil"] === "number" ? { clearanceMil: args["clearanceMil"] } : {}),
+              ...(typeof args["copperClearanceMil"] === "number" ? { copperClearanceMil: args["copperClearanceMil"] } : {}),
+              ...(typeof args["boardEdgeClearanceMil"] === "number" ? { boardEdgeClearanceMil: args["boardEdgeClearanceMil"] } : {}),
+              ...(viaRule ? { viaRule } : {})
+            });
+            return JSON.stringify(res);
           }
         }),
 
         tools.register({
           name: "eda_pcb_pour",
           description:
-            "在嘉立创EDA专业版中创建指定网络的铺铜边界并重建铜皮填充（需 Build 模式；孤岛与散热焊盘仍需客户端复核）。",
+            "在嘉立创EDA专业版铺铜管理器中创建指定网络铺铜并重建铜皮填充，支持选择填充方式（solid/45grid/90grid）、焊盘连接方式（发散花焊盘 spoke vs 全连接直连 direct）、通孔/过孔连接方式、花焊盘桥宽、铺铜间距与移除孤岛（需 Build 模式）。",
           parameters: {
             type: "object",
             properties: {
@@ -128,7 +282,28 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
                 type: "array",
                 items: { type: "number" },
                 description: "可选：[minX, minY, maxX, maxY]（PCB mil 单位），省略时默认按板框内缩 15 mil"
-              }
+              },
+              fillMethod: {
+                type: "string",
+                enum: ["solid", "45grid", "90grid"],
+                description: "覆铜填充方式：solid（实心，默认）、45grid（45°网格）、90grid（90°网格）"
+              },
+              padConnection: {
+                type: "string",
+                enum: ["spoke", "direct", "none"],
+                description: "SMD 焊盘连接方式：spoke（发散/花焊盘，防立碑虚焊，推荐常规器件）| direct（全连接/直连，大电流散热）| none"
+              },
+              multiLayerPadConnection: {
+                type: "string",
+                enum: ["spoke", "direct", "none"],
+                description: "通孔焊盘/过孔连接方式（默认同 padConnection；大电流电源板推荐 SMD=spoke + multiLayer=direct）"
+              },
+              spokeWidthMil: { type: "number", description: "花焊盘发散桥宽（mil，默认 10，大电流建议 12–16）" },
+              spokeAngleDeg: { type: "number", enum: [90, 45], description: "花焊盘发散角度（90 或 45，默认 90）" },
+              clearanceMil: { type: "number", description: "铺铜对异网安全间距（mil，默认 10，大功率建议 12–15）" },
+              preserveSilos: { type: "boolean", description: "是否保留孤岛/死铜（默认 false，建议清除孤岛）" },
+              priority: { type: "number", description: "同层铺铜优先级（0 最先，默认 5）" },
+              lineWidthMil: { type: "number", description: "覆铜边框/网格线宽（mil，默认 10）" }
             },
             required: ["projectDir", "net", "layers"],
             additionalProperties: false
@@ -152,23 +327,54 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               }
               outlineMil = [outlineRaw[0]!, outlineRaw[1]!, outlineRaw[2]!, outlineRaw[3]!];
             }
+            const fillMethod =
+              args["fillMethod"] === "45grid" || args["fillMethod"] === "90grid" || args["fillMethod"] === "solid"
+                ? args["fillMethod"]
+                : undefined;
+            const padConnection: EdaCopperConnectMode | undefined =
+              args["padConnection"] === "spoke" || args["padConnection"] === "direct" || args["padConnection"] === "none"
+                ? args["padConnection"]
+                : undefined;
+            const multiLayerPadConnection: EdaCopperConnectMode | undefined =
+              args["multiLayerPadConnection"] === "spoke" ||
+              args["multiLayerPadConnection"] === "direct" ||
+              args["multiLayerPadConnection"] === "none"
+                ? args["multiLayerPadConnection"]
+                : undefined;
+            const spokeAngleDeg = args["spokeAngleDeg"] === 45 ? 45 : args["spokeAngleDeg"] === 90 ? 90 : undefined;
+
             const res = await mfg.createAndRebuildPour(projectDir, {
               net,
               layers: layersRaw as number[],
-              ...(outlineMil ? { outlineMil } : {})
+              ...(outlineMil ? { outlineMil } : {}),
+              ...(fillMethod ? { fillMethod } : {}),
+              ...(padConnection ? { padConnection } : {}),
+              ...(multiLayerPadConnection ? { multiLayerPadConnection } : {}),
+              ...(typeof args["spokeWidthMil"] === "number" ? { spokeWidthMil: args["spokeWidthMil"] } : {}),
+              ...(spokeAngleDeg ? { spokeAngleDeg } : {}),
+              ...(typeof args["clearanceMil"] === "number" ? { clearanceMil: args["clearanceMil"] } : {}),
+              ...(typeof args["preserveSilos"] === "boolean" ? { preserveSilos: args["preserveSilos"] } : {}),
+              ...(typeof args["priority"] === "number" ? { priority: args["priority"] } : {}),
+              ...(typeof args["lineWidthMil"] === "number" ? { lineWidthMil: args["lineWidthMil"] } : {})
             });
-            return JSON.stringify(res, null, 2);
+            return JSON.stringify(res);
           }
         }),
 
         tools.register({
           name: "eda_pcb_autoroute",
           description:
-            "调用嘉立创EDA专业版客户端原生自动布线并保存（需 Build 模式；完成后务必运行 eda_verify_drc 复核）。",
+            "执行 PCB 规则驱动双层布线并原生写入嘉立创客户端保存（默认 strategy='netclass_astar'：按网络类别自动功率加粗 36→20mil、敏感反馈远离 SW、自动 EP 散热过孔、全 90° 零锐角，不再盲目首选客户端细线自动布线；亦支持 strategy='auto'|'client'；完成后务必跑 eda_verify_drc checkRouted=true 复核）。",
           parameters: {
             type: "object",
             properties: {
               projectDir: { type: "string", description: "工作区内的 .eprj3 工程目录相对路径" },
+              strategy: {
+                type: "string",
+                enum: ["netclass_astar", "auto", "client"],
+                description:
+                  "布线策略：netclass_astar（默认，规则驱动双层正交布线并原生写入）、auto（本地优先并在未产出时回退客户端）、client（显式调用客户端自带自动布线）"
+              },
               save: { type: "boolean", description: "布线后是否自动保存（默认 true）" }
             },
             required: ["projectDir"],
@@ -176,8 +382,16 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
           },
           execute: async (args) => {
             const save = typeof args["save"] === "boolean" ? args["save"] : true;
-            const res = await mfg.runClientAutoRoute(reqStr(args, "projectDir"), { save });
-            return JSON.stringify(res, null, 2);
+            const stratRaw = args["strategy"];
+            const strategy =
+              stratRaw === "netclass_astar" || stratRaw === "auto" || stratRaw === "client"
+                ? stratRaw
+                : undefined;
+            const res = await mfg.runClientAutoRoute(reqStr(args, "projectDir"), {
+              save,
+              ...(strategy ? { strategy } : {})
+            });
+            return JSON.stringify(res);
           }
         }),
 
@@ -219,7 +433,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
                 title: `${img.kind.toUpperCase()} - ${basename(img.filePath)}`
               }));
               return {
-                output: JSON.stringify(res, null, 2),
+                output: JSON.stringify(res),
                 artifacts
               };
             }
@@ -249,7 +463,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               ...(typeof args["includeBom"] === "boolean" ? { includeBom: args["includeBom"] } : {}),
               ...(typeof args["includeCpl"] === "boolean" ? { includeCpl: args["includeCpl"] } : {})
             });
-            return JSON.stringify(res, null, 2);
+            return JSON.stringify(res);
           }
         })
       ];

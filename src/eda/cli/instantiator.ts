@@ -235,6 +235,26 @@ try {
 } catch (e) {
   out.importError = String((e && e.message) || e);
 }
+if (!out.imported) {
+  try {
+    if (pages.length) {
+      await eda.dmt_EditorControl.openDocument(pages[0].uuid);
+      await new Promise((r) => setTimeout(r, 600));
+    }
+    const drcRes = await eda.sch_Drc.check(true, false, true).catch(() => null);
+    if (Array.isArray(drcRes)) {
+      const fatals = drcRes.filter((v) => v && (v.type === "fatalError" || v.type === "error"));
+      if (fatals.length > 0) {
+        out.importError =
+          "原理图存在阻断 importChanges 的客户端 DRC 致命错误: " +
+          fatals
+            .slice(0, 5)
+            .map((v) => v.rule + "(" + (v.primitives || []).map((p) => p.designator || p.name || "").join(",") + ")")
+            .join("; ");
+      }
+    }
+  } catch (e) {}
+}
 await new Promise((r) => setTimeout(r, 1200));
 
 const pollMissing = async (ms) => {
@@ -946,13 +966,66 @@ export async function instantiateDesignInClient(params: {
   for (const f of spec.sch.flags ?? []) {
     const pageName = f.sheet ?? defaultSheet;
     const obsList = obstaclesByPage.get(pageName) ?? [];
-    obsList.push({ minX: f.x - 10, minY: f.y - 10, maxX: f.x + 10, maxY: f.y + 10 });
+    obsList.push({ minX: f.x - 14, minY: f.y - 14, maxX: f.x + 14, maxY: f.y + 14 });
+    obstaclesByPage.set(pageName, obsList);
+  }
+  // 将全部原理图导线线段（含安全边距）与引脚外引区纳入障碍集合，杜绝 Designator/Name 标注压线
+  for (const w of spec.sch.wires) {
+    if (w.points.length < 2) continue;
+    const pageName = w.sheet ?? defaultSheet;
+    const obsList = obstaclesByPage.get(pageName) ?? [];
+    for (let i = 0; i + 1 < w.points.length; i += 1) {
+      const [x1, y1] = w.points[i]!;
+      const [x2, y2] = w.points[i + 1]!;
+      obsList.push({
+        minX: Math.min(x1, x2) - 5,
+        minY: Math.min(y1, y2) - 5,
+        maxX: Math.max(x1, x2) + 5,
+        maxY: Math.max(y1, y2) + 5
+      });
+    }
     obstaclesByPage.set(pageName, obsList);
   }
   const resolvedAttrs = resolveNonOverlappingSchAttrs(rawAttrPlan, obstaclesByPage);
 
+  // 为每条需要保留可见 NET 标签的导线计算远离两端引脚与元件本体的干净中点坐标
+  const pickCleanWireLabelPos = (
+    pageName: string,
+    pts: readonly (readonly [number, number])[]
+  ): { readonly x: number; readonly y: number } | undefined => {
+    if (pts.length < 2) return undefined;
+    const pagePins = pinPtsByPage.get(pageName) ?? [];
+    let bestPt: { readonly x: number; readonly y: number } | undefined;
+    let bestScore = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i + 1 < pts.length; i += 1) {
+      const [x1, y1] = pts[i]!;
+      const [x2, y2] = pts[i + 1]!;
+      const segLen = Math.hypot(x2 - x1, y2 - y1);
+      if (segLen < 8) continue;
+      const isHoriz = Math.abs(y1 - y2) <= 0.5;
+      for (const frac of [0.5, 0.38, 0.62]) {
+        const mx = roundCoord(x1 + (x2 - x1) * frac, 2);
+        const my = roundCoord(y1 + (y2 - y1) * frac + (isHoriz ? 6 : 0), 2);
+        const lx = roundCoord(isHoriz ? mx : mx + 6, 2);
+        let minPinDist = Number.POSITIVE_INFINITY;
+        for (const [px, py] of pagePins) {
+          const d = Math.hypot(lx - px, my - py);
+          if (d < minPinDist) minPinDist = d;
+        }
+        // 偏好水平中段、线段较长、且远离任何引脚的空旷位置
+        const score = Math.min(minPinDist, 45) * 2 + Math.min(segLen, 120) * 0.4 + (isHoriz ? 12 : 0);
+        if (score > bestScore) {
+          bestScore = score;
+          bestPt = { x: lx, y: my };
+        }
+      }
+    }
+    return bestPt;
+  };
+
   // 3. Session 1：在官方客户端内放置真符号、电源/地旗标与导线，并保存
   const hiddenWireIdsByPage = new Map<string, Set<string>>();
+  const visibleWireLabelPosByPage = new Map<string, Map<string, { readonly x: number; readonly y: number }>>();
   await runIsolatedHeadless(cli, skeleton.projectDir, async (session) => {
     for (const chunk of chunkByJsonSize(schItems, 9000)) {
       const res = await cli.invokeSession(session.sessionId, PLACE_SYMBOLS_SCRIPT, {
@@ -1000,10 +1073,20 @@ export async function instantiateDesignInClient(params: {
       for (let wi = 0; wi < wireRes.length; wi += 1) {
         const wr = wireRes[wi];
         const src = chunk[wi];
-        if (isPlainRecord(wr) && wr["hideLabel"] === true && typeof wr["id"] === "string" && src) {
+        if (!isPlainRecord(wr) || typeof wr["id"] !== "string" || !src) continue;
+        if (wr["hideLabel"] === true) {
           const set = hiddenWireIdsByPage.get(src.pageName) ?? new Set<string>();
           set.add(wr["id"]);
           hiddenWireIdsByPage.set(src.pageName, set);
+        } else {
+          const cleanPos = pickCleanWireLabelPos(src.pageName, src.points);
+          if (cleanPos) {
+            const posMap =
+              visibleWireLabelPosByPage.get(src.pageName) ??
+              new Map<string, { readonly x: number; readonly y: number }>();
+            posMap.set(wr["id"], cleanPos);
+            visibleWireLabelPosByPage.set(src.pageName, posMap);
+          }
         }
       }
     }
@@ -1030,12 +1113,14 @@ export async function instantiateDesignInClient(params: {
       const hiddenWires = hiddenWireIdsByPage.get(sheet.sheetName) ?? new Set<string>();
       const pending: { readonly type: string; readonly id: string; readonly body: Readonly<Record<string, unknown>> }[] = [];
 
-      // (a) 隐藏非主干/已接旗标导线的重复可见 NET 标签
+      // (a) 隐藏非主干/已接旗标导线的重复可见 NET 标签；对保留显示的导线标签移至远离引脚的干净中段
+      const visibleLabelPosMap = visibleWireLabelPosByPage.get(sheet.sheetName);
       for (const rec of sheet.mainDoc.activeList) {
         if (rec.type !== "ATTR") continue;
         const pid = typeof rec.body["parentId"] === "string" ? rec.body["parentId"] : "";
         const key = typeof rec.body["key"] === "string" ? rec.body["key"] : "";
-        if (hiddenWires.has(pid) && (key === "NET" || key === "Net" || key === "Name")) {
+        if (key !== "NET" && key !== "Net" && key !== "Name") continue;
+        if (hiddenWires.has(pid)) {
           if (rec.body["valueVisible"] !== false) {
             pending.push({
               type: "ATTR",
@@ -1043,6 +1128,15 @@ export async function instantiateDesignInClient(params: {
               body: { ...rec.body, valueVisible: false }
             });
             hiddenWireLabels += 1;
+          }
+        } else {
+          const cleanPos = visibleLabelPosMap?.get(pid);
+          if (cleanPos && rec.body["valueVisible"] !== false) {
+            pending.push({
+              type: "ATTR",
+              id: rec.id,
+              body: { ...rec.body, x: cleanPos.x, y: cleanPos.y, rotation: 0 }
+            });
           }
         }
       }

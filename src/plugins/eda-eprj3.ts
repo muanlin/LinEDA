@@ -159,16 +159,17 @@ function parsePatchOperations(raw: unknown): readonly Eprj3PatchOperation[] {
 function hydrateDesignFromLibraryCache(
   rawDesign: unknown,
   library: EdaLibraryService | undefined
-): unknown {
+): { readonly design: unknown; readonly footprintNotes: readonly string[] } {
   if (!library?.getCachedGeometry || !isPlainObj(rawDesign) || !Array.isArray(rawDesign["components"])) {
-    return rawDesign;
+    return { design: rawDesign, footprintNotes: [] };
   }
   let changed = false;
+  const footprintNotes: string[] = [];
   const hydratedComponents = rawDesign["components"].map((entry) => {
     if (!isPlainObj(entry)) return entry;
     const hasCustomPins = Array.isArray(entry["customPins"]) && entry["customPins"].length > 0;
     const hasCustomPads = Array.isArray(entry["customPads"]) && entry["customPads"].length > 0;
-    if (hasCustomPins && hasCustomPads) return entry;
+    const hasFpBBox = isPlainObj(entry["footprintBBox"]);
 
     const lcsc = typeof entry["lcsc"] === "string" ? entry["lcsc"].trim() : undefined;
     const device = typeof entry["device"] === "string" ? entry["device"].trim() : undefined;
@@ -190,15 +191,31 @@ function hydrateDesignFromLibraryCache(
       next["customPads"] = cached.pads;
       changed = true;
     }
+    if (!hasFpBBox && cached.footprintBBox) {
+      next["footprintBBox"] = cached.footprintBBox;
+      changed = true;
+    }
+    const declaredFp = typeof entry["footprint"] === "string" ? entry["footprint"].trim() : "";
+    if (cached.device.footprintName && declaredFp && declaredFp !== cached.device.footprintName) {
+      const ref = typeof entry["ref"] === "string" ? entry["ref"] : "?";
+      footprintNotes.push(
+        `${ref}: 声明封装 '${declaredFp}' 已自动对齐为立创官方库真实封装 '${cached.device.footprintName}'`
+      );
+      next["footprint"] = cached.device.footprintName;
+      changed = true;
+    }
     return next;
   });
 
   if (!changed) {
-    return rawDesign;
+    return { design: rawDesign, footprintNotes };
   }
   return {
-    ...rawDesign,
-    components: hydratedComponents
+    design: {
+      ...rawDesign,
+      components: hydratedComponents
+    },
+    footprintNotes
   };
 }
 
@@ -256,41 +273,88 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
             sheetCount: summary.sheets.length,
             pcbCount: summary.pcbs.length
           });
-          return JSON.stringify(summary, null, 2);
+          return JSON.stringify(summary);
         }
       };
 
       const geometryTool: ToolDefinition = {
         name: "eda_geometry_query",
         description:
-          "只读提取 `.eprj3` 工程中所有原理图引脚绝对坐标（10 mil, Y-up）与 PCB 焊盘绝对坐标（mil, CCW）、板框与走线几何。",
+          "只读提取 `.eprj3` 工程几何信息。默认 detail='summary' 返回紧凑摘要（器件坐标/封装/板框/统计，节省 85%+ Token）；需要逐脚/逐焊盘坐标时传 detail='pins'，全量原始走线传 detail='full'。",
         parameters: {
           type: "object",
           properties: {
-            projectDir: { type: "string", description: "工作区内的 .eprj3 工程目录路径" }
+            projectDir: { type: "string", description: "工作区内的 .eprj3 工程目录路径" },
+            detail: {
+              type: "string",
+              enum: ["summary", "pins", "full"],
+              description: "输出粒度：summary（默认，紧凑摘要）、pins（含引脚/焊盘坐标）、full（全量原始几何）"
+            }
           },
           required: ["projectDir"],
           additionalProperties: false
         },
         async execute(args) {
           const projectDir = String(args["projectDir"] ?? "");
+          const detail = args["detail"] === "full" || args["detail"] === "pins" ? args["detail"] : "summary";
           const report = await engine.queryGeometry(projectDir);
-          return JSON.stringify(report, null, 2);
+          if (detail === "full") {
+            return JSON.stringify(report);
+          }
+          const compact = {
+            projectName: report.projectName,
+            projectDir: report.projectDir,
+            detail,
+            sheets: report.sheets.map((s) => ({
+              sheetName: s.sheetName,
+              wireCount: s.wires.length,
+              components: s.components
+                .filter((c) => c.kind === "component")
+                .map((c) => ({
+                  ref: c.designator,
+                  value: c.value,
+                  origin: c.origin,
+                  rot: c.rotation,
+                  bbox: c.bbox,
+                  ...(detail === "pins"
+                    ? { pins: c.pins.map((p) => ({ n: p.number, name: p.name, at: p.sheetAt, net: p.netName })) }
+                    : { pinCount: c.pins.length })
+                }))
+            })),
+            pcbs: report.pcbs.map((p) => ({
+              pcbName: p.pcbName,
+              outline: p.outline ? { bbox: p.outline.bbox, wMil: p.outline.widthMil, hMil: p.outline.heightMil } : null,
+              trackCount: p.tracks.length,
+              viaCount: p.vias.length,
+              components: p.components.map((c) => ({
+                ref: c.designator,
+                fp: c.footprintName,
+                origin: c.origin,
+                angle: c.angle,
+                layer: c.isBottomLayer ? "bottom" : "top",
+                bbox: c.bbox,
+                ...(detail === "pins"
+                  ? { pads: c.pads.map((pd) => ({ n: pd.number, at: pd.pcbAt, net: pd.netName })) }
+                  : { padCount: c.pads.length })
+              }))
+            }))
+          };
+          return JSON.stringify(compact);
         }
       };
 
       const DESIGN_SPEC_SCHEMA_HINT =
-        "结构化 DesignSpec 对象，顶层字段：{ projectName: string, schematicTitle?: string, pcbTitle?: string, sheets?: string[], " +
-        "board: { widthMm: number, heightMm: number, layers?: 2|4, originXMil?: number, originYMil?: number }, " +
-        "components: [{ ref, value, symbol, footprint, device?, lcsc?, customPins?: [{number,name,x,y,rotation?,length?}], customPads?: [{number,x,y,width,height,layerId?,holeDiameter?,shape?}], ncPins?: string[] }], " +
+        "结构化 DesignSpec 对象：{ projectName, schematicTitle?, pcbTitle?, sheets?, " +
+        "board: { widthMm, heightMm, layers?: 2|4 }, " +
+        "components: [{ ref, value, symbol, footprint, device?, lcsc, ncPins? }], " +
         "nets: { [netName]: ['U1.1','R1.2'] }, " +
-        "sch: { autoWire?: boolean, place: [{ ref, sheet?, x, y, rotation?, isMirror? }], flags?: [{ kind:'power'|'ground'|'port', net, sheet?, x, y, rotation? }], wires?: [{ sheet?, net?, points: [[x1,y1],[x2,y2],...] }] }, " +
-        "pcb?: { autoPlace?: boolean | { marginMil?: number, clearanceMil?: number }, place?: [{ ref, xMil, yMil, angle?, layer?:'top'|'bottom', locked? }], tracks?: [{ net, layer:'top'|'bottom', widthMil, points:[[x1,y1],[x2,y2]] }], vias?: [{ net, xMil, yMil, holeMil, diameterMil }] }, " +
+        "sch: { autoWire: true, place: [{ ref, sheet?, x, y, rotation? }], flags?, wires? }, " +
+        "pcb?: { autoPlace?: boolean | { marginMil?, clearanceMil? }, place?: [{ ref, xMil, yMil, angle?, layer?, locked? }], tracks?, vias? }, " +
         "intent?: [{ kind:'usb_c_cc'|'ldo_decoupling'|'voltage_divider'|'led_current_limit'|'diff_pair'|'buck_converter', description, refs, params? }] }。" +
-        "最佳实践：① 强烈推荐设置 sch.autoWire: true（可省略 wires，引擎自动生成零断路/零短路连线与电源/地/端口符号）；" +
-        "② 已通过 eda_lib_resolve 解析的器件只需填写 lcsc 字段，引擎自动从缓存注入真实 customPins/customPads，无需重复粘贴大段焊盘 JSON；" +
-        "③ 如需紧凑无重叠初始 PCB 布局可设置 pcb.autoPlace: true；" +
-        "④ 原理图采用原生 A4 图框（宽 1170 × 高 825，单位 10mil，Y 向上），器件务必落在安全区 x∈[100, 1060], y∈[230, 740]（严格避开右下角标题栏 x>=460, y<=200）；并联去耦电容水平间距 >= 65（650 mil），主控 IC 与周围元件间距 >= 140，以免标注压字；PCB 单位 mil；客户端在线时始终使用 mode='auto'（禁止降级 mode='offline' 或用 shell 手改 .epcb2/.esch2）。";
+        "铁律：① 所有器件必须先经 eda_lib_search + eda_lib_resolve 核验真实立创 C 编号与封装，填 lcsc 即可自动注入真实引脚/焊盘/封装外框；" +
+        "② 设 sch.autoWire: true，元件置于 A4 安全区 x∈[100,1060], y∈[230,740]（避开右下角标题栏 y<=200），并联电容间距>=75，IC 周边留白>=150；" +
+        "③ pcb.autoPlace: true 已升级为连通性驱动短走线分区布局（左输入→中主控→右输出、热回路紧贴、SW/FB 隔离），也可显式提供 pcb.place 锁定关键器件；" +
+        "④ 禁止在客户端在线时降级 mode='offline'。";
 
       const normalizeProjectDirArg = (rawDir: string): string => {
         const trimmed = rawDir.trim().replace(/[\\/]+$/, "");
@@ -301,33 +365,56 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
       const planTool: ToolDefinition = {
         name: "eda_design_plan",
         description:
-          "只读预检 DesignSpec：自动注入已缓存库器件几何、执行 sch.autoWire/pcb.autoPlace、解析全部引脚与焊盘坐标，并执行写盘前连通性/短路/PCB物理布局门禁（PRE001–PRE007），不写入磁盘。",
+          "只读预检 DesignSpec：自动注入已缓存库器件几何与真实封装外框、执行 sch.autoWire/pcb.autoPlace 连通性短走线布局，并运行写盘前门禁（PRE001–PRE007），不写入磁盘。",
         parameters: {
           type: "object",
           properties: {
-            design: { type: "object", description: DESIGN_SPEC_SCHEMA_HINT }
+            design: { type: "object", description: DESIGN_SPEC_SCHEMA_HINT },
+            includeGeometry: {
+              type: "boolean",
+              description: "是否返回全量 resolvedPins/resolvedPads 坐标明细（默认 false，零错误时仅返回计数摘要以大幅节省 Token）"
+            }
           },
           required: ["design"],
           additionalProperties: false
         },
         async execute(args) {
           const library = ctx.getOptional(EdaLibraryServiceKey);
-          const hydrated = hydrateDesignFromLibraryCache(args["design"], library);
+          const { design: hydrated, footprintNotes } = hydrateDesignFromLibraryCache(args["design"], library);
           const report = engine.planDesign(hydrated);
-          return JSON.stringify(report, null, 2);
+          const includeGeometry = args["includeGeometry"] === true || !report.ok;
+          const payload = includeGeometry
+            ? { ...report, ...(footprintNotes.length ? { footprintNotes } : {}) }
+            : {
+                ok: report.ok,
+                projectName: report.projectName,
+                errors: report.errors,
+                warnings: report.warnings,
+                resolvedComponentCount: Object.keys(report.resolvedPins).length,
+                resolvedPinCount: Object.values(report.resolvedPins).reduce(
+                  (acc, m) => acc + Object.keys(m).length,
+                  0
+                ),
+                resolvedPadCount: Object.values(report.resolvedPads).reduce(
+                  (acc, m) => acc + Object.keys(m).length,
+                  0
+                ),
+                ...(footprintNotes.length ? { footprintNotes } : {})
+              };
+          return JSON.stringify(payload);
         }
       };
 
       const buildTool: ToolDefinition = {
         name: "eda_project_build",
         description:
-          "基于 DesignSpec 构建 `.eprj3` 文件夹工程（默认 mode='auto'：当嘉立创客户端在线且器件均绑定官方库/LCSC 时，自动执行官方两阶段客户端实例化——获得真实符号、丝印、位号、3D 模型与原生网表；离线环境自动回退带 A4 图框与矢量图形的离线构建；写盘前强制执行连通性与短路预检）。",
+          "基于 DesignSpec 构建 `.eprj3` 工程（默认 mode='auto'：客户端在线时强制要求全部器件已绑定立创商城 lcsc/官方库并走两阶段官方实例化，杜绝静默生成假封装；成功后自动缓存 DesignSpec 供下游 eda_verify_all 免重复传参）。",
         parameters: {
           type: "object",
           properties: {
             projectDir: {
               type: "string",
-              description: "目标工程文件夹路径（相对于工程根目录，例如 '12V_to_3V3_Buck'，勿加 .eprj3 后缀）"
+              description: "目标工程文件夹路径（相对于工程根目录，例如 '12V_to_5V_Buck'，勿加 .eprj3 后缀）"
             },
             design: { type: "object", description: DESIGN_SPEC_SCHEMA_HINT },
             planOnly: { type: "boolean", description: "true 时仅预检不落盘" },
@@ -335,7 +422,11 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
             mode: {
               type: "string",
               enum: ["auto", "client", "offline"],
-              description: "构建模式：auto（默认，客户端在线优先官方实例化）、client（强制客户端官方实例化）、offline（纯离线矢量构建）"
+              description: "构建模式：auto（默认，客户端在线强制官方实例化）、client（强制客户端官方实例化）、offline（仅离线草稿）"
+            },
+            includeGeometry: {
+              type: "boolean",
+              description: "是否在返回值中包含 plan.resolvedPins/resolvedPads 全量坐标（默认 false，大幅节省 Token）"
             }
           },
           required: ["projectDir", "design"],
@@ -343,7 +434,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
         },
         async execute(args) {
           const library = ctx.getOptional(EdaLibraryServiceKey);
-          const hydrated = hydrateDesignFromLibraryCache(args["design"], library);
+          const { design: hydrated, footprintNotes } = hydrateDesignFromLibraryCache(args["design"], library);
           const modeRaw = args["mode"];
           const mode =
             modeRaw === "auto" || modeRaw === "client" || modeRaw === "offline"
@@ -368,12 +459,33 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
             });
           }
           const cliSvc = ctx.getOptional(JlcCliServiceKey);
-          const payload: Record<string, unknown> = { ...result };
+          const includeGeometry = args["includeGeometry"] === true || !result.plan.ok;
+          const compactPlan = includeGeometry
+            ? result.plan
+            : {
+                ok: result.plan.ok,
+                projectName: result.plan.projectName,
+                errors: result.plan.errors,
+                warnings: result.plan.warnings,
+                resolvedPinCount: Object.values(result.plan.resolvedPins).reduce(
+                  (acc, m) => acc + Object.keys(m).length,
+                  0
+                ),
+                resolvedPadCount: Object.values(result.plan.resolvedPads).reduce(
+                  (acc, m) => acc + Object.keys(m).length,
+                  0
+                )
+              };
+          const payload: Record<string, unknown> = {
+            ...result,
+            plan: compactPlan,
+            ...(footprintNotes.length ? { footprintNotes } : {})
+          };
           if (mode === "offline" && cliSvc) {
             payload["offlineWarning"] =
-              "警告：当前以 offline 模式生成的是离线简化符号与合成封装（无真实 3D 模型、丝印与官方焊盘，且客户端 PCB DRC 可能不通过），切勿作为最终生产交付，请使用 mode='auto' 或 'client' 执行嘉立创官方实例化。";
+              "警告：当前以 offline 模式生成的是离线简化符号与合成封装（无真实 3D 模型、丝印与官方焊盘），切勿作为最终生产交付，请使用 mode='auto' 或 'client' 执行嘉立创官方实例化。";
           }
-          return JSON.stringify(payload, null, 2);
+          return JSON.stringify(payload);
         }
       };
 
@@ -409,7 +521,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
             action: "patch",
             modifiedFiles: res.modifiedFiles
           });
-          return JSON.stringify(res, null, 2);
+          return JSON.stringify(res);
         }
       };
 

@@ -226,7 +226,12 @@ function isSymmetricPassiveTwoPin(
   const symUpper = comp.symbol.trim().toUpperCase();
   const refUpper = comp.ref.trim().toUpperCase();
   if (/DIODE|LED|POL|ELEC|ZENER|SCHOTTKY|TVS/.test(symUpper)) return false;
-  if (!/^[RCL]\d/i.test(refUpper) && symUpper !== "RES" && symUpper !== "CAP" && symUpper !== "IND") {
+  if (
+    !/^(?:R|C|L)(?:\d|[A-Z_]*\d|BOOT|IN|OUT|FF|COMP|DEC|FB)/i.test(refUpper) &&
+    symUpper !== "RES" &&
+    symUpper !== "CAP" &&
+    symUpper !== "IND"
+  ) {
     return false;
   }
   const p0 = pins[0]!;
@@ -251,7 +256,74 @@ function autoOrientPassivePlaces(
     return spec.sch.place;
   }
 
-  const placeByRef = new Map(spec.sch.place.map((p) => [p.ref, p]));
+  // 规则 0a：同一图页内竖直叠放的分压电阻对（上拉 POWER<->CTRL 与下拉 CTRL<->GND），
+  // 若下拉电阻被错放在上拉电阻上方（如 R2 在 R1 上方），自动互换坐标并保证 >= 80 单位间距，避免中间 GND/POWER 旗标对撞！
+  const preAdjustedPlaces: DesignSchPlaceSpec[] = spec.sch.place.map((p) => ({ ...p }));
+  const preIdxByRef = new Map(preAdjustedPlaces.map((p, idx) => [p.ref, idx]));
+  const resTopByCtrl = new Map<string, string[]>();
+  const resBotByCtrl = new Map<string, string[]>();
+  for (const p of preAdjustedPlaces) {
+    const comp = compByRef.get(p.ref);
+    if (!comp) continue;
+    const isRes = /^R(?:\d|[A-Z_]*\d)/i.test(comp.ref) || comp.symbol.trim().toUpperCase() === "RES";
+    if (!isRes) continue;
+    const pins = resolveSymbolPins(comp.symbol, comp.customPins);
+    if (pins.length !== 2) continue;
+    const n0 = declaredNetByRefPin.get(`${comp.ref}.${pins[0]!.number}`);
+    const n1 = declaredNetByRefPin.get(`${comp.ref}.${pins[1]!.number}`);
+    if (!n0 || !n1) continue;
+    const pwr0 = POWER_NET_RE.test(n0);
+    const pwr1 = POWER_NET_RE.test(n1);
+    const gnd0 = GROUND_NET_RE.test(n0);
+    const gnd1 = GROUND_NET_RE.test(n1);
+    const ctrl0 = CONTROL_PULL_NET_RE.test(n0);
+    const ctrl1 = CONTROL_PULL_NET_RE.test(n1);
+    const sheet = p.sheet ?? (spec.sheets?.[0] ?? "P1");
+    if ((pwr0 && ctrl1) || (pwr1 && ctrl0)) {
+      const ctrlNet = ctrl0 ? n0 : n1;
+      const key = `${sheet}|${ctrlNet}`;
+      const list = resTopByCtrl.get(key) ?? [];
+      list.push(comp.ref);
+      resTopByCtrl.set(key, list);
+    } else if ((gnd0 && ctrl1) || (gnd1 && ctrl0)) {
+      const ctrlNet = ctrl0 ? n0 : n1;
+      const key = `${sheet}|${ctrlNet}`;
+      const list = resBotByCtrl.get(key) ?? [];
+      list.push(comp.ref);
+      resBotByCtrl.set(key, list);
+    }
+  }
+  for (const [key, topRefs] of resTopByCtrl.entries()) {
+    const botRefs = resBotByCtrl.get(key);
+    if (!botRefs || topRefs.length !== 1 || botRefs.length !== 1) continue;
+    const topIdx = preIdxByRef.get(topRefs[0]!);
+    const botIdx = preIdxByRef.get(botRefs[0]!);
+    if (topIdx === undefined || botIdx === undefined) continue;
+    const pTop = preAdjustedPlaces[topIdx]!;
+    const pBot = preAdjustedPlaces[botIdx]!;
+    if (Math.abs(pTop.x - pBot.x) <= 60) {
+      let topX = pTop.x;
+      let topY = pTop.y;
+      let botX = pBot.x;
+      let botY = pBot.y;
+      if (botY > topY) {
+        // 下拉电阻被错摆在上拉电阻上方 -> 互换位置，保证上拉在上、下拉在下
+        topX = pBot.x;
+        topY = pBot.y;
+        botX = pTop.x;
+        botY = pTop.y;
+      }
+      if (topY - botY < 80) {
+        const midY = (topY + botY) / 2;
+        topY = roundCoord(midY + 42, 0);
+        botY = roundCoord(midY - 42, 0);
+      }
+      preAdjustedPlaces[topIdx] = { ...pTop, x: topX, y: topY };
+      preAdjustedPlaces[botIdx] = { ...pBot, x: botX, y: botY };
+    }
+  }
+
+  const placeByRef = new Map(preAdjustedPlaces.map((p) => [p.ref, p]));
   // 统计每个网络除某个器件外的平均 X 坐标（用于决定水平件左进右出）
   const avgNetX = (netName: string | undefined, excludeRef: string): number | undefined => {
     if (!netName) return undefined;
@@ -270,10 +342,42 @@ function autoOrientPassivePlaces(
     return count > 0 ? sum / count : undefined;
   };
 
-  return spec.sch.place.map((place) => {
+  return preAdjustedPlaces.map((place) => {
     const comp = compByRef.get(place.ref);
     if (!comp) return place;
     const pins = resolveSymbolPins(comp.symbol, comp.customPins);
+
+    // 规则 0：2 脚电源接口连接器（J*/P*/CN*）若当前旋转导致 GND 在上、电源在下，则翻转 180° 保证「电源朝上、地朝下」
+    if (pins.length === 2 && /^(?:J|P|CN)\d/i.test(comp.ref)) {
+      const p0 = pins[0]!;
+      const p1 = pins[1]!;
+      const net0 = declaredNetByRefPin.get(`${comp.ref}.${p0.number}`);
+      const net1 = declaredNetByRefPin.get(`${comp.ref}.${p1.number}`);
+      const isGnd0 = Boolean(net0 && GROUND_NET_RE.test(net0));
+      const isGnd1 = Boolean(net1 && GROUND_NET_RE.test(net1));
+      const isPwr0 = Boolean(net0 && POWER_NET_RE.test(net0));
+      const isPwr1 = Boolean(net1 && POWER_NET_RE.test(net1));
+      if ((isGnd0 && isPwr1) || (isGnd1 && isPwr0)) {
+        const origin = sheetPoint(place.x, place.y);
+        const rot = place.rotation ?? 0;
+        const mirror = place.isMirror === true;
+        const a0 = symbolPinToSheet(origin, sheetPoint(p0.x, p0.y), rot, mirror);
+        const a1 = symbolPinToSheet(origin, sheetPoint(p1.x, p1.y), rot, mirror);
+        const gndY = isGnd0 ? a0.y : a1.y;
+        const pwrY = isPwr0 ? a0.y : a1.y;
+        if (gndY > pwrY + 1) {
+          const flippedRot = (rot + 180) % 360;
+          const f0 = symbolPinToSheet(origin, sheetPoint(p0.x, p0.y), flippedRot, mirror);
+          const f1 = symbolPinToSheet(origin, sheetPoint(p1.x, p1.y), flippedRot, mirror);
+          const fGndY = isGnd0 ? f0.y : f1.y;
+          const fPwrY = isPwr0 ? f0.y : f1.y;
+          if (fPwrY > fGndY + 1) {
+            return { ...place, rotation: flippedRot };
+          }
+        }
+      }
+    }
+
     if (!isSymmetricPassiveTwoPin(comp, pins)) return place;
 
     const p0 = pins[0]!;
@@ -565,8 +669,40 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
     const midX = (bbox.minX + bbox.maxX) / 2;
     const midY = (bbox.minY + bbox.maxY) / 2;
 
+    const pinXs = absPins.map((a) => a.abs.x);
+    const pinYs = absPins.map((a) => a.abs.y);
+    const allPinsSameX =
+      absPins.length >= 2 && Math.max(...pinXs) - Math.min(...pinXs) <= 1 && Math.abs(pinXs[0]! - origin.x) > 1;
+    const allPinsSameY =
+      absPins.length >= 2 && Math.max(...pinYs) - Math.min(...pinYs) <= 1 && Math.abs(pinYs[0]! - origin.y) > 1;
+
     const sheetBodies = bodiesBySheet.get(sheet) ?? [];
-    if (bbox.maxX - bbox.minX > 10 && bbox.maxY - bbox.minY > 10) {
+    if (allPinsSameX) {
+      // 单侧排针/接线端子（如 J1/J2）：将引脚背侧的矩形外壳区域纳入障碍盒，避免旗标与导线压住端子本体
+      const pinX = pinXs[0]!;
+      const bodyDirX = pinX >= origin.x ? -1 : 1;
+      const bodyEndX = origin.x + bodyDirX * 16;
+      sheetBodies.push({
+        sheet,
+        ref: comp.ref,
+        minX: roundCoord(Math.min(origin.x, bodyEndX)),
+        minY: roundCoord(Math.min(...pinYs) - 5),
+        maxX: roundCoord(Math.max(origin.x, bodyEndX)),
+        maxY: roundCoord(Math.max(...pinYs) + 5)
+      });
+    } else if (allPinsSameY) {
+      const pinY = pinYs[0]!;
+      const bodyDirY = pinY >= origin.y ? -1 : 1;
+      const bodyEndY = origin.y + bodyDirY * 16;
+      sheetBodies.push({
+        sheet,
+        ref: comp.ref,
+        minX: roundCoord(Math.min(...pinXs) - 5),
+        minY: roundCoord(Math.min(origin.y, bodyEndY)),
+        maxX: roundCoord(Math.max(...pinXs) + 5),
+        maxY: roundCoord(Math.max(origin.y, bodyEndY))
+      });
+    } else if (bbox.maxX - bbox.minX > 10 && bbox.maxY - bbox.minY > 10) {
       sheetBodies.push({
         sheet,
         ref: comp.ref,
@@ -584,7 +720,11 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
       const dy = abs.y - midY;
       let outwardX = 0;
       let outwardY = 0;
-      if (Math.abs(dx) >= Math.abs(dy)) {
+      if (allPinsSameX) {
+        outwardX = abs.x >= origin.x ? 1 : -1;
+      } else if (allPinsSameY) {
+        outwardY = abs.y >= origin.y ? 1 : -1;
+      } else if (Math.abs(dx) >= Math.abs(dy)) {
         outwardX = dx >= 0 ? 1 : -1;
       } else {
         outwardY = dy >= 0 ? 1 : -1;
@@ -656,7 +796,7 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
       if (pointOnSegment(p.x, p.y, x1, y1, x2, y2)) {
         return false;
       }
-      // 保护多脚 IC 水平引脚前端 12 单位（120 mil）出线走廊，防止相邻电源/地竖线贴着异网引脚端头穿过
+      // 保护多脚 IC 水平引脚前端 24 单位（240 mil）出线走廊，防止相邻信号竖线（如 SW 下引线）贴死 U1.1 GND / U1.3 VIN 的外引空间
       if (
         Math.abs(x1 - x2) <= SNAP_EPS &&
         p.outwardX !== 0 &&
@@ -665,7 +805,7 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
         p.y <= Math.max(y1, y2) + 2
       ) {
         const ahead = (x1 - p.x) * p.outwardX;
-        if (ahead >= -1 && ahead <= 12) {
+        if (ahead >= -1 && ahead <= 24) {
           return false;
         }
       }
@@ -679,6 +819,12 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
     for (const f of occupiedFlags) {
       if (f.sheet !== sheet || f.net === netName) continue;
       if (pointOnSegment(f.x, f.y, x1, y1, x2, y2)) {
+        return false;
+      }
+    }
+    for (const ob of occupiedFlagBoxes) {
+      if (ob.sheet !== sheet || ob.box.ref === netName) continue;
+      if (segmentCrossesBody(x1, y1, x2, y2, ob.box)) {
         return false;
       }
     }
@@ -707,24 +853,24 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
     rot: number,
     netName: string
   ): SheetBodyBox => {
-    const textW = Math.max(24, Math.min(80, netName.length * 6));
+    const textW = Math.max(30, Math.min(92, netName.length * 6.5 + 10));
     if (kind === "power") {
-      return { sheet: "", ref: netName, minX: fx - textW / 2, minY: fy + 2, maxX: fx + textW / 2, maxY: fy + 24 };
+      return { sheet: "", ref: netName, minX: fx - textW / 2, minY: fy + 2, maxX: fx + textW / 2, maxY: fy + 28 };
     }
     if (kind === "ground") {
-      return { sheet: "", ref: netName, minX: fx - 12, minY: fy - 24, maxX: fx + 12, maxY: fy - 2 };
+      return { sheet: "", ref: netName, minX: fx - 16, minY: fy - 28, maxX: fx + 16, maxY: fy - 2 };
     }
     const r = ((rot % 360) + 360) % 360;
     if (r === 180) {
-      return { sheet: "", ref: netName, minX: fx - 30 - textW, minY: fy - 7, maxX: fx - 2, maxY: fy + 7 };
+      return { sheet: "", ref: netName, minX: fx - 34 - textW, minY: fy - 9, maxX: fx - 2, maxY: fy + 9 };
     }
     if (r === 90) {
-      return { sheet: "", ref: netName, minX: fx - 7, minY: fy + 2, maxX: fx + 16 + textW, maxY: fy + 28 };
+      return { sheet: "", ref: netName, minX: fx - 9, minY: fy + 2, maxX: fx + 18 + textW, maxY: fy + 32 };
     }
     if (r === 270) {
-      return { sheet: "", ref: netName, minX: fx - 7, minY: fy - 28, maxX: fx + 16 + textW, maxY: fy - 2 };
+      return { sheet: "", ref: netName, minX: fx - 9, minY: fy - 32, maxX: fx + 18 + textW, maxY: fy - 2 };
     }
-    return { sheet: "", ref: netName, minX: fx + 2, minY: fy - 7, maxX: fx + 30 + textW, maxY: fy + 7 };
+    return { sheet: "", ref: netName, minX: fx + 2, minY: fy - 9, maxX: fx + 34 + textW, maxY: fy + 9 };
   };
 
   const occupiedFlagBoxes: { readonly sheet: string; readonly box: SheetBodyBox }[] = [];
@@ -768,22 +914,29 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
         return false;
       }
     }
-    if (kind && minSpacingFromAnyFlag >= 5) {
+    if (kind) {
       const fBox = flagTextBox(kind, fx, fy, rot, netName);
-      for (const ob of occupiedFlagBoxes) {
-        if (ob.sheet === sheet && boxesOverlapStrict(fBox, ob.box)) {
-          return false;
-        }
-      }
       for (const body of bodiesBySheet.get(sheet) ?? []) {
         if (boxesOverlapStrict(fBox, body)) {
           return false;
         }
       }
-      for (const s of occupiedSegs) {
-        if (s.sheet !== sheet || s.net === netName) continue;
-        if (segmentCrossesBody(s.x1, s.y1, s.x2, s.y2, fBox)) {
-          return false;
+      if (minSpacingFromAnyFlag >= 5) {
+        for (const ob of occupiedFlagBoxes) {
+          if (ob.sheet === sheet && boxesOverlapStrict(fBox, ob.box)) {
+            return false;
+          }
+        }
+        for (const s of occupiedSegs) {
+          if (s.sheet !== sheet) continue;
+          // 异网导线绝不可穿过旗标区；同网导线也不允许穿过旗标文字区（除非恰好在锚点 (fx,fy) 接入）
+          const touchesAnchor =
+            s.net === netName &&
+            (Math.hypot(s.x1 - fx, s.y1 - fy) <= SNAP_EPS || Math.hypot(s.x2 - fx, s.y2 - fy) <= SNAP_EPS);
+          if (touchesAnchor) continue;
+          if (segmentCrossesBody(s.x1, s.y1, s.x2, s.y2, fBox)) {
+            return false;
+          }
         }
       }
     }
@@ -875,9 +1028,9 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
             }
           }
         }
-        // 策略 B：水平引出引脚先沿水平外引 20/30/40/50/15，再垂直向上(Power)/向下(Ground) 15/25/35/10，形成专业阶梯 L 形电源/地引线
+        // 策略 B：水平引出引脚先沿水平外引 15/20/30/40/50/10，再垂直向上(Power)/向下(Ground) 15/25/35/10，形成专业阶梯 L 形电源/地引线
         if (p.outwardX !== 0) {
-          for (const hLen of [20, 30, 40, 50, 15, 10]) {
+          for (const hLen of [15, 20, 30, 40, 50, 10]) {
             for (const vLen of [15, 25, 35, 10]) {
               const mx = roundCoord(p.x + p.outwardX * hLen, 2);
               const fy = roundCoord(p.y + prefY * vLen, 2);
@@ -897,20 +1050,72 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
             }
           }
         }
+        // 策略 C：当直接上/下引线被相邻信号线（如 SW 紧邻 U1.1 GND / U1.3 VIN）阻挡时，
+        // 先短距水平外引（10/15/25/35），再向空旷侧错层后折回正方向短引线，始终保持 Power 朝上、Ground 朝下且不压引脚与本体！
+        const outDirX = p.outwardX !== 0 ? p.outwardX : 1;
+        for (const h1 of [10, 15, 25, 35]) {
+          const mx1 = roundCoord(p.x + outDirX * h1, 2);
+          for (const vShift of [-prefY * 25, -prefY * 40, -prefY * 55, prefY * 30, prefY * 45]) {
+            const my = roundCoord(p.y + vShift, 2);
+            for (const stepDirX of [outDirX, -outDirX]) {
+              for (const h2 of [15, 25, 10]) {
+                const fx = roundCoord(mx1 + stepDirX * h2, 2);
+                const fy = roundCoord(my + prefY * 10, 2);
+                const path: readonly (readonly [number, number])[] = [
+                  [p.x, p.y],
+                  [mx1, p.y],
+                  [mx1, my],
+                  [fx, my],
+                  [fx, fy]
+                ];
+                if (
+                  canPlacePath(p.sheet, netName, path) &&
+                  canPlaceFlag(p.sheet, netName, fx, fy, spacing, kind, 0)
+                ) {
+                  addWire(p.sheet, netName, path);
+                  addFlag(p.sheet, kind, netName, fx, fy, 0);
+                  return;
+                }
+              }
+            }
+          }
+        }
       }
     }
 
-    // 通用多方向无冲突外引回退（保持 port 尖头朝内、文字体朝外，支持阶梯错开相邻引脚防堆叠）
-    const perp1: readonly [number, number] = p.outwardX !== 0 ? [0, 1] : [1, 0];
-    const perp2: readonly [number, number] = p.outwardX !== 0 ? [0, -1] : [-1, 0];
-    const dirs: readonly (readonly [number, number, readonly number[]])[] = [
-      [p.outwardX, p.outwardY, [25, 35, 45, 20, 55, 15]],
-      [perp1[0], perp1[1], [25, 35, 20, 15]],
-      [perp2[0], perp2[1], [25, 35, 20, 15]],
-      [-p.outwardX, -p.outwardY, [25, 20, 15]]
+    // 通用多方向无冲突外引回退：
+    // - port 类型强制优先水平左右引出 + 水平阶梯 L 形逃逸，仅当水平方向全部受阻时才回退竖直端口；
+    // - power(rot=0 朝上) 严禁从上方竖直向下 [0,-1] 接入，ground(rot=0 朝下) 严禁从下方竖直向上 [0,+1] 接入（杜绝旗标倒插回引脚/本体）。
+    const horizPortDirs: readonly (readonly [number, number, readonly number[]])[] =
+      p.outwardX !== 0
+        ? [
+            [p.outwardX, 0, [25, 35, 45, 55, 20, 15]],
+            [-p.outwardX, 0, [25, 35, 45]]
+          ]
+        : [
+            [1, 0, [25, 35, 45, 55, 20, 15]],
+            [-1, 0, [25, 35, 45, 55, 20, 15]]
+          ];
+    const vertPortDirs: readonly (readonly [number, number, readonly number[]])[] = [
+      [0, 1, [30, 40, 25]],
+      [0, -1, [30, 40, 25]]
     ];
+    const safePowerGroundDirs: readonly (readonly [number, number, readonly number[]])[] =
+      kind === "power"
+        ? [
+            [p.outwardX !== 0 ? p.outwardX : 1, 0, [25, 35, 45, 20, 15]],
+            [p.outwardX !== 0 ? -p.outwardX : -1, 0, [25, 35, 20]],
+            [0, 1, [25, 35, 20, 15]]
+          ]
+        : [
+            [p.outwardX !== 0 ? p.outwardX : 1, 0, [25, 35, 45, 20, 15]],
+            [p.outwardX !== 0 ? -p.outwardX : -1, 0, [25, 35, 20]],
+            [0, -1, [25, 35, 20, 15]]
+          ];
+
     for (const spacing of [16, 10, 5, 1]) {
-      for (const [dx, dy, lengths] of dirs) {
+      const primaryDirs = kind === "port" ? horizPortDirs : safePowerGroundDirs;
+      for (const [dx, dy, lengths] of primaryDirs) {
         const rot = kind === "port" ? portRotationForDirection(dx, dy) : 0;
         for (const len of lengths) {
           const sx = roundCoord(p.x + dx * len, 2);
@@ -928,10 +1133,69 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
           }
         }
       }
+
+      // Port 阶梯 L 形水平外引逃逸（优先于竖直端口！）：绕开相邻密集引脚或垂线（如 BOOT 线前方的 FB/EN），保持端口水平可读
+      if (kind === "port") {
+        const primaryOutX = p.outwardX !== 0 ? p.outwardX : 1;
+        for (const portDirX of [primaryOutX, -primaryOutX]) {
+          const portRot = portRotationForDirection(portDirX, 0);
+          for (const h1 of [10, 15, 25, 35]) {
+            const mx = roundCoord(p.x + primaryOutX * h1, 2);
+            for (const vShift of [-25, 25, -40, 40, -55, 55, -15, 15]) {
+              const my = roundCoord(p.y + vShift, 2);
+              const fx = roundCoord(mx + portDirX * 15, 2);
+              const path: readonly (readonly [number, number])[] = [
+                [p.x, p.y],
+                [mx, p.y],
+                [mx, my],
+                [fx, my]
+              ];
+              if (
+                canPlacePath(p.sheet, netName, path) &&
+                canPlaceFlag(p.sheet, netName, fx, my, spacing, kind, portRot)
+              ) {
+                addWire(p.sheet, netName, path);
+                addFlag(p.sheet, kind, netName, fx, my, portRot);
+                return;
+              }
+            }
+          }
+        }
+
+        // 仅当全部水平外引与水平阶梯方案均被阻挡时，才回退竖直端口
+        for (const [dx, dy, lengths] of vertPortDirs) {
+          const rot = portRotationForDirection(dx, dy);
+          for (const len of lengths) {
+            const sx = roundCoord(p.x + dx * len, 2);
+            const sy = roundCoord(p.y + dy * len, 2);
+            if (
+              canPlaceSegment(p.sheet, netName, p.x, p.y, sx, sy) &&
+              canPlaceFlag(p.sheet, netName, sx, sy, spacing, kind, rot)
+            ) {
+              addWire(p.sheet, netName, [
+                [p.x, p.y],
+                [sx, sy]
+              ]);
+              addFlag(p.sheet, kind, netName, sx, sy, rot);
+              return;
+            }
+          }
+        }
+      }
     }
 
-    // 极限兜底：直接贴附于引脚（零断路、零跨线）
-    addFlag(p.sheet, kind, netName, p.x, p.y, 0);
+    // 极限兜底：严禁在 (p.x, p.y) 零长度贴脚放置（嘉立创客户端会触发 fatalError OVERLAPPIN 并阻断 importChanges），
+    // 强制沿外引方向拉出至少 10 单位短线后再放旗标/端口！
+    const fbDx = p.outwardX !== 0 ? p.outwardX : p.outwardY === 0 ? 1 : 0;
+    const fbDy = p.outwardX !== 0 ? 0 : p.outwardY;
+    const fbX = roundCoord(p.x + fbDx * 10, 2);
+    const fbY = roundCoord(p.y + fbDy * 10, 2);
+    const fbRot = kind === "port" ? portRotationForDirection(fbDx, fbDy) : 0;
+    addWire(p.sheet, netName, [
+      [p.x, p.y],
+      [fbX, fbY]
+    ]);
+    addFlag(p.sheet, kind, netName, fbX, fbY, fbRot);
   };
 
   // 按网络规模排序：先布小规模信号网（2–6 引脚），优先占用干净直连通道；再布电源/地轨

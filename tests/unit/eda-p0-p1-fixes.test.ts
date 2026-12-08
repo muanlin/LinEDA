@@ -449,12 +449,13 @@ test("P0-3 & P0-4 & P1-1: 器件库缓存自动注入、客户端 DRC 先打开�
     });
     assert.equal(libRes.ok, true, libRes.output);
 
-    // 2. DesignSpec 中仅填 lcsc: "C999999" 且不传 customPins/customPads，使用未知符号/封装名也应自动注入成功
+    // 2. DesignSpec 中仅填 lcsc: "C999999" 且不传 customPins/customPads，离线混合模式下也应自动注入成功
     const buildRes = await executor.execute({
       id: "build-1",
       name: "eda_project_build",
       rawArguments: JSON.stringify({
         projectDir: "cached-ic-proj",
+        mode: "offline",
         design: {
           projectName: "Cached_IC_Proj",
           board: { widthMm: 25, heightMm: 20, layers: 2 },

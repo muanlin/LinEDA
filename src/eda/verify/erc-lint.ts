@@ -664,6 +664,42 @@ export function runErcAndLint(
         }
       }
 
+      // L007c: 可见元件标注（Designator/Name）压在原理图导线上检测
+      for (const lbl of visibleLabels) {
+        if (lbl.owner.startsWith("WIRE:")) continue;
+        let hitWire = false;
+        for (const wire of sheetGeom?.wires ?? []) {
+          for (const seg of wire.segments) {
+            const segLen = Math.hypot(seg.end.x - seg.start.x, seg.end.y - seg.start.y);
+            if (segLen < 12) continue;
+            const sMinX = Math.min(seg.start.x, seg.end.x);
+            const sMaxX = Math.max(seg.start.x, seg.end.x);
+            const sMinY = Math.min(seg.start.y, seg.end.y);
+            const sMaxY = Math.max(seg.start.y, seg.end.y);
+            // 仅在文字核心盒真正被导线横穿（内部缩进 2 单位后仍相交）时报 warning，避免边缘擦碰误报
+            const coreMinX = lbl.minX + 2;
+            const coreMaxX = lbl.maxX - 2;
+            const coreMinY = lbl.minY + 1.5;
+            const coreMaxY = lbl.maxY - 1.5;
+            if (coreMinX >= coreMaxX || coreMinY >= coreMaxY) continue;
+            if (sMaxX > coreMinX && sMinX < coreMaxX && sMaxY > coreMinY && sMinY < coreMaxY) {
+              lintFindings.push({
+                gate: "lint",
+                code: "L007",
+                severity: "warning",
+                message: `原理图 '${sheet.relPath}' 元件文字 '${lbl.text}' (${lbl.owner}) 压在导线 '${wire.netName ?? wire.recordId}' 上`,
+                location: { file: sheet.relPath, x: lbl.x, y: lbl.y, unit: "sheet_10mil" },
+                objects: [lbl.owner, wire.netName ?? wire.recordId],
+                fixHint: "请平移该属性文字或调整周边元件间距，避免标注压线"
+              });
+              hitWire = true;
+              break;
+            }
+          }
+          if (hitWire) break;
+        }
+      }
+
       // L009: A4 图框越界与右下角标题栏禁区检测（A4: 1170×825，标题栏: x>=460, y<=195）
       if (hasA4Frame) {
         for (const comp of regularComps) {
@@ -827,7 +863,7 @@ export function runErcAndLint(
       const n0 = pinToNet.get(`${comp.designator}.${p0.number}`);
       const n1 = pinToNet.get(`${comp.designator}.${p1.number}`);
 
-      if (/^L\d/i.test(comp.designator) && isVertical) {
+      if (/^L(?:\d|[A-Z_]*\d)/i.test(comp.designator) && isVertical) {
         lintFindings.push({
           gate: "lint",
           code: "L010",
@@ -837,7 +873,7 @@ export function runErcAndLint(
           objects: [comp.designator],
           fixHint: `请将 '${comp.designator}' 旋转为水平方向（如 rotation=0°），左接输入/SW、右接输出`
         });
-      } else if (/^C\d/i.test(comp.designator) && isHorizontal && n0 && n1) {
+      } else if (/^C(?:\d|[A-Z_]*\d|BOOT|IN|OUT|FF|COMP|DEC)/i.test(comp.designator) && isHorizontal && n0 && n1) {
         const isPowerToGnd =
           (POWER_NET_RE.test(n0) && GROUND_NET_RE.test(n1)) ||
           (POWER_NET_RE.test(n1) && GROUND_NET_RE.test(n0));

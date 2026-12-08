@@ -18,6 +18,7 @@ import {
   type PluginDefinition
 } from "../sdk.ts";
 import { createEdaWorkflowService } from "../eda/workflow/orchestrator.ts";
+import { formatDesignRules, type EdaDesignRuleDomain } from "../eda/workflow/design-rules.ts";
 
 export function createEdaWorkflowPlugin(): PluginDefinition {
   return definePlugin({
@@ -43,12 +44,12 @@ export function createEdaWorkflowPlugin(): PluginDefinition {
           tools.register({
             name: "eda_delivery_report",
             description:
-              "汇总离线五级校验结果、可选客户端 DRC 与画布截图，生成包含「本地已证明 / 客户端已复核 / 必须客户端人工复核 / 已知限制」的透明硬件交付报告（只读）。",
+              "汇总离线六级校验结果、可选客户端 DRC 与画布截图，生成包含「本地已证明 / 客户端已复核 / 必须客户端人工复核 / 已知限制」的透明硬件交付报告（只读）。若本会话刚通过 eda_project_build 构建过该工程，请省略 designSpec 自动复用缓存。",
             parameters: {
               type: "object",
               properties: {
                 projectDir: { type: "string", description: "工作区内的 .eprj3 工程目录相对路径" },
-                designSpec: { type: "object", description: "可选：DesignSpec 用于逐脚网表与设计意图核对" },
+                designSpec: { type: "object", description: "可选：仅在未通过本会话 eda_project_build 构建时提供，否则请省略以自动复用缓存" },
                 runClientChecks: { type: "boolean", description: "是否同时运行客户端原理图 DRC（需客户端就绪）" },
                 screenshotOutDir: { type: "string", description: "可选：同时导出原理图/PCB PNG 截图的目录" }
               },
@@ -60,14 +61,44 @@ export function createEdaWorkflowPlugin(): PluginDefinition {
               if (typeof projectDir !== "string" || projectDir.trim() === "") {
                 throw new Error("projectDir 必须是非空字符串");
               }
-              const report = await workflow.generateDeliveryReport(projectDir.trim(), {
-                ...(args["designSpec"] !== undefined ? { designSpec: args["designSpec"] } : {}),
+              const trimmedDir = projectDir.trim();
+              const effectiveSpec =
+                args["designSpec"] !== undefined
+                  ? args["designSpec"]
+                  : eprj3.getCachedDesignSpec?.(trimmedDir);
+              const report = await workflow.generateDeliveryReport(trimmedDir, {
+                ...(effectiveSpec !== undefined ? { designSpec: effectiveSpec } : {}),
                 ...(args["runClientChecks"] === true ? { runClientChecks: true } : {}),
                 ...(typeof args["screenshotOutDir"] === "string" && args["screenshotOutDir"].trim() !== ""
                   ? { screenshotOutDir: args["screenshotOutDir"].trim() }
                   : {})
               });
               return report.markdown;
+            }
+          }),
+
+          tools.register({
+            name: "eda_design_rules",
+            description:
+              "按需查询 LinEDA 内置硬件工程规范清单（原理图可读性、Buck/Boost/LDO 电源类、MCU/USB/I2C/SPI/晶振信号类、以及布线与铺铜规则管理器直连/发散选型准则，只读）。",
+            parameters: {
+              type: "object",
+              properties: {
+                domain: {
+                  type: "string",
+                  enum: ["all", "schematic", "power", "signal", "pour_and_rules"],
+                  description: "查询领域（默认 all）"
+                }
+              },
+              additionalProperties: false
+            },
+            execute: async (args) => {
+              const raw = args["domain"];
+              const domain: EdaDesignRuleDomain =
+                raw === "schematic" || raw === "power" || raw === "signal" || raw === "pour_and_rules"
+                  ? raw
+                  : "all";
+              return formatDesignRules(domain);
             }
           })
         );

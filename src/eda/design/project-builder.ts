@@ -423,7 +423,15 @@ export function resolveNonOverlappingSchAttrs(
     [18, -12],
     [-18, -12],
     [0, 24],
-    [0, -24]
+    [0, -24],
+    [30, 0],
+    [-30, 0],
+    [30, 14],
+    [-30, 14],
+    [30, -14],
+    [-30, -14],
+    [0, 36],
+    [0, -36]
   ];
 
   for (const item of items) {
@@ -540,6 +548,81 @@ function buildSheetContent(
   // 1. 常规器件（skeletonOnly 模式下由嘉立创客户端 Session 1 通过官方系统库 API 实例化）
   if (!skeletonOnly) {
     const sheetPlaces = spec.sch.place.filter((p) => (p.sheet ?? defaultSheet) === sheetName);
+    const rawAttrItems: SchAttrItemForAvoidance[] = [];
+    const sheetObstacles: BoundingBox2D[] = [];
+    for (const place of sheetPlaces) {
+      const comp = compByRef.get(place.ref);
+      if (!comp) continue;
+      const pins = resolveSymbolPins(comp.symbol, comp.customPins);
+      const rad = ((place.rotation ?? 0) * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      let minX = place.x - 10;
+      let maxX = place.x + 10;
+      let minY = place.y - 10;
+      let maxY = place.y + 10;
+      for (const pin of pins) {
+        const px = place.x + pin.x * cos - pin.y * sin;
+        const py = place.y + pin.x * sin + pin.y * cos;
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+      }
+      sheetObstacles.push({ minX, minY, maxX, maxY });
+      const attrPos = computeSchAttrPositions(place.x, place.y, pins, place.rotation ?? 0);
+      const cleanName = formatCleanDisplayName(comp.value, comp.device, comp.ref);
+      rawAttrItems.push({
+        pageName: sheetName,
+        designator: comp.ref,
+        key: "Designator",
+        value: comp.ref,
+        x: attrPos.designator.x,
+        y: attrPos.designator.y,
+        align: attrPos.designator.align
+      });
+      rawAttrItems.push({
+        pageName: sheetName,
+        designator: comp.ref,
+        key: "Name",
+        value: cleanName,
+        x: attrPos.name.x,
+        y: attrPos.name.y,
+        align: attrPos.name.align
+      });
+    }
+    for (const f of spec.sch.flags ?? []) {
+      if ((f.sheet ?? defaultSheet) !== sheetName) continue;
+      sheetObstacles.push({ minX: f.x - 12, minY: f.y - 12, maxX: f.x + 12, maxY: f.y + 12 });
+    }
+    for (const w of spec.sch.wires) {
+      if ((w.sheet ?? defaultSheet) !== sheetName || w.points.length < 2) continue;
+      for (let wi = 0; wi + 1 < w.points.length; wi += 1) {
+        const [wx1, wy1] = w.points[wi]!;
+        const [wx2, wy2] = w.points[wi + 1]!;
+        sheetObstacles.push({
+          minX: Math.min(wx1, wx2) - 4,
+          minY: Math.min(wy1, wy2) - 4,
+          maxX: Math.max(wx1, wx2) + 4,
+          maxY: Math.max(wy1, wy2) + 4
+        });
+      }
+    }
+    const resolvedOfflineAttrs = resolveNonOverlappingSchAttrs(
+      rawAttrItems,
+      new Map([[sheetName, sheetObstacles]])
+    );
+    const resolvedAttrByRef = new Map<
+      string,
+      { des?: SchAttrItemForAvoidance; name?: SchAttrItemForAvoidance }
+    >();
+    for (const item of resolvedOfflineAttrs) {
+      const entry = resolvedAttrByRef.get(item.designator) ?? {};
+      if (item.key === "Designator") entry.des = item;
+      else entry.name = item;
+      resolvedAttrByRef.set(item.designator, entry);
+    }
+
     for (const place of sheetPlaces) {
       const comp = compByRef.get(place.ref);
       if (!comp) continue;
@@ -552,7 +635,18 @@ function buildSheetContent(
       }
 
       const compId = deterministicUuid(`sch_comp:${sheetName}:${comp.ref}`);
-      const attrPos = computeSchAttrPositions(place.x, place.y, pins, place.rotation ?? 0);
+      const fallbackPos = computeSchAttrPositions(place.x, place.y, pins, place.rotation ?? 0);
+      const resolvedPair = resolvedAttrByRef.get(comp.ref);
+      const desPos = resolvedPair?.des ?? {
+        x: fallbackPos.designator.x,
+        y: fallbackPos.designator.y,
+        align: fallbackPos.designator.align
+      };
+      const namePos = resolvedPair?.name ?? {
+        x: fallbackPos.name.x,
+        y: fallbackPos.name.y,
+        align: fallbackPos.name.align
+      };
       const cleanName = formatCleanDisplayName(comp.value, comp.device, comp.ref);
       mainLines.push(
         serializeV3LogRecord(
@@ -600,10 +694,10 @@ function buildSheetContent(
             parentId: compId,
             key: "Designator",
             value: comp.ref,
-            x: attrPos.designator.x,
-            y: attrPos.designator.y,
+            x: desPos.x,
+            y: desPos.y,
             rotation: 0,
-            align: attrPos.designator.align,
+            align: desPos.align,
             valueVisible: true,
             yAxisDirection: "up"
           }
@@ -616,10 +710,10 @@ function buildSheetContent(
             parentId: compId,
             key: "Name",
             value: cleanName,
-            x: attrPos.name.x,
-            y: attrPos.name.y,
+            x: namePos.x,
+            y: namePos.y,
             rotation: 0,
-            align: attrPos.name.align,
+            align: namePos.align,
             valueVisible: true,
             yAxisDirection: "up"
           }

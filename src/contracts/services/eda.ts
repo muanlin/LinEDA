@@ -214,6 +214,8 @@ export interface DesignComponentSpec {
   readonly ncPins?: readonly string[] | undefined;
   readonly customPins?: readonly DesignPinSpec[] | undefined;
   readonly customPads?: readonly DesignPadSpec[] | undefined;
+  /** 可选：来自官方封装几何的真实外框包围盒（mil），用于连通性布局防大端子/电感压丝印 */
+  readonly footprintBBox?: BoundingBox2D | undefined;
 }
 
 export interface DesignSchPlaceSpec {
@@ -320,7 +322,7 @@ export interface DesignSpec {
 // ── 写盘前连通性预检、构建与记录级增量 Patch ────────────────────────────
 
 export interface ConnectivityIssue {
-  readonly code: "PRE001" | "PRE002" | "PRE003" | "PRE004" | "PRE005" | "PRE006" | "PRE007";
+  readonly code: "PRE001" | "PRE002" | "PRE003" | "PRE004" | "PRE005" | "PRE006" | "PRE007" | "PRE008";
   readonly severity: "error" | "warning";
   readonly sheet?: string | undefined;
   readonly net?: string | undefined;
@@ -434,6 +436,8 @@ export interface Eprj3EngineService {
     projectDir: string,
     operations: readonly Eprj3PatchOperation[]
   ): Promise<Eprj3PatchResult>;
+  /** 获取该工程最近一次成功构建缓存的 DesignSpec，避免下游校验工具重复传递大段 JSON */
+  getCachedDesignSpec?(projectDir: string): DesignSpec | undefined;
 }
 
 export const Eprj3EngineServiceKey = defineServiceKey<Eprj3EngineService>("eda.eprj3");
@@ -516,6 +520,8 @@ export const JlcCliServiceKey = defineServiceKey<JlcCliService>("eda.cli");
 export interface EdaLibrarySearchOptions {
   readonly query?: string | undefined;
   readonly lcsc?: string | undefined;
+  readonly preferredFootprint?: string | undefined;
+  readonly requireLcsc?: boolean | undefined;
   readonly limit?: number | undefined;
   readonly page?: number | undefined;
 }
@@ -687,11 +693,31 @@ export interface EdaClientDrcResult {
   readonly violations: readonly EdaClientDrcViolation[];
 }
 
+export type EdaCopperConnectMode = "spoke" | "direct" | "none";
+
 export interface EdaCopperPourRequest {
   readonly net: string;
   readonly layers: readonly number[];
   /** [minX, minY, maxX, maxY]（PCB mil 单位）；省略时按板框内缩 15 mil */
   readonly outlineMil?: readonly [number, number, number, number] | undefined;
+  /** 覆铜填充方式：solid（实心，默认）、45grid（45°网格）、90grid（90°网格） */
+  readonly fillMethod?: "solid" | "45grid" | "90grid" | undefined;
+  /** 是否保留孤岛/死铜（默认 false，清除孤岛避免 EMI 天线） */
+  readonly preserveSilos?: boolean | undefined;
+  /** 同层铺铜优先级（0 最先，默认 5） */
+  readonly priority?: number | undefined;
+  /** 覆铜边框/网格线宽（mil，默认 10） */
+  readonly lineWidthMil?: number | undefined;
+  /** 铺铜与单层 SMD 焊盘的连接方式：spoke（发散/花焊盘，防立碑虚焊）| direct（全连接/直连，低阻散热）| none（无连接） */
+  readonly padConnection?: EdaCopperConnectMode | undefined;
+  /** 铺铜与多层通孔焊盘/过孔的连接方式（默认同 padConnection；大电流电源板推荐 SMD spoke + 通孔/过孔 direct） */
+  readonly multiLayerPadConnection?: EdaCopperConnectMode | undefined;
+  /** 花焊盘（spoke）连接桥宽度（mil，默认 10） */
+  readonly spokeWidthMil?: number | undefined;
+  /** 花焊盘（spoke）发散角度（90 或 45 度，默认 90） */
+  readonly spokeAngleDeg?: 90 | 45 | undefined;
+  /** 铺铜对异网铜皮/焊盘的安全间距（mil，默认 10） */
+  readonly clearanceMil?: number | undefined;
 }
 
 export interface EdaCopperPourResult {
@@ -699,12 +725,67 @@ export interface EdaCopperPourResult {
   readonly net: string;
   readonly layers: readonly number[];
   readonly rebuilt: boolean;
+  readonly fillMethod?: "solid" | "45grid" | "90grid" | undefined;
+  readonly padConnection?: EdaCopperConnectMode | undefined;
+  readonly multiLayerPadConnection?: EdaCopperConnectMode | undefined;
+  readonly message: string;
+}
+
+export interface EdaPcbTrackRuleSpec {
+  readonly name: string;
+  readonly nets: readonly string[];
+  readonly minMil: number;
+  readonly defaultMil: number;
+  readonly maxMil?: number | undefined;
+}
+
+export interface EdaPcbCopperZoneRuleSpec {
+  readonly name?: string | undefined;
+  /** 目标网络列表；省略或为空时修改默认全局铜区连接规则 */
+  readonly nets?: readonly string[] | undefined;
+  readonly padConnection: EdaCopperConnectMode;
+  readonly multiLayerPadConnection?: EdaCopperConnectMode | undefined;
+  readonly spokeWidthMil?: number | undefined;
+  readonly clearanceMil?: number | undefined;
+  readonly spokeAngleDeg?: 90 | 45 | undefined;
+  readonly trackConnection?: "direct" | "spoke" | undefined;
+}
+
+export interface EdaPcbViaRuleSpec {
+  readonly holeMinMil?: number | undefined;
+  readonly holeDefaultMil?: number | undefined;
+  readonly outerMinMil?: number | undefined;
+  readonly outerDefaultMil?: number | undefined;
+}
+
+export interface EdaPcbRulesConfigRequest {
+  readonly action: "get" | "configure";
+  readonly trackRules?: readonly EdaPcbTrackRuleSpec[] | undefined;
+  readonly copperZoneRules?: readonly EdaPcbCopperZoneRuleSpec[] | undefined;
+  readonly clearanceMil?: number | undefined;
+  readonly copperClearanceMil?: number | undefined;
+  readonly boardEdgeClearanceMil?: number | undefined;
+  readonly viaRule?: EdaPcbViaRuleSpec | undefined;
+}
+
+export interface EdaPcbRulesResult {
+  readonly ok: boolean;
+  readonly action: "get" | "configure";
+  readonly ruleConfigName?: string | undefined;
+  readonly appliedTrackRules?: readonly string[] | undefined;
+  readonly appliedCopperRules?: readonly string[] | undefined;
+  readonly summary: Readonly<Record<string, unknown>>;
   readonly message: string;
 }
 
 export interface EdaAutoRouteResult {
   readonly ok: boolean;
   readonly saved: boolean;
+  readonly strategy?: "netclass_astar" | "client" | "auto" | undefined;
+  readonly tracksAdded?: number | undefined;
+  readonly viasAdded?: number | undefined;
+  readonly routedNets?: readonly string[] | undefined;
+  readonly unroutedNets?: readonly string[] | undefined;
   readonly warnings: readonly string[];
   readonly message: string;
 }
@@ -744,8 +825,15 @@ export interface EdaManufactureExportResult {
 export interface EdaManufactureService {
   exportClientNetlist(projectDir: string): Promise<EdaClientNetlistResult>;
   runClientSchDrc(projectDir: string): Promise<EdaClientDrcResult>;
+  managePcbRules(projectDir: string, req: EdaPcbRulesConfigRequest): Promise<EdaPcbRulesResult>;
   createAndRebuildPour(projectDir: string, req: EdaCopperPourRequest): Promise<EdaCopperPourResult>;
-  runClientAutoRoute(projectDir: string, options?: { readonly save?: boolean | undefined }): Promise<EdaAutoRouteResult>;
+  runClientAutoRoute(
+    projectDir: string,
+    options?: {
+      readonly save?: boolean | undefined;
+      readonly strategy?: "netclass_astar" | "client" | "auto" | undefined;
+    }
+  ): Promise<EdaAutoRouteResult>;
   captureScreenshots(projectDir: string, options: EdaScreenshotOptions): Promise<EdaScreenshotResult>;
   exportManufacturingPackage(
     projectDir: string,
@@ -797,3 +885,52 @@ export interface EdaWorkflowService {
 }
 
 export const EdaWorkflowServiceKey = defineServiceKey<EdaWorkflowService>("eda.workflow");
+
+// ── 嘉立创官方 easyeda-eprj3-skill 适配插件契约 (eda.jlc.skill) ────────────────
+
+export interface EdaJlcSkillInfo {
+  readonly name: string;
+  readonly version: string;
+  readonly upstreamRepo: string;
+  readonly upstreamCommit?: string | undefined;
+  readonly skillDir: string;
+  readonly availableScripts: readonly string[];
+  readonly availableRecipes: readonly string[];
+  readonly availableDocs: readonly string[];
+}
+
+export interface EdaJlcSkillRecipeSummary {
+  readonly name: string;
+  readonly filePath: string;
+  readonly description?: string | undefined;
+}
+
+export interface EdaJlcSkillRunRequest {
+  readonly script: string;
+  readonly args?: readonly string[] | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly maxOutputBytes?: number | undefined;
+  readonly readOnlyOnly?: boolean | undefined;
+}
+
+export interface EdaJlcSkillRunResult {
+  readonly ok: boolean;
+  readonly script: string;
+  readonly exitCode: number | null;
+  readonly durationMs: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly truncated: boolean;
+  readonly parsedJson?: unknown;
+}
+
+export interface EdaJlcSkillService {
+  getInfo(): Promise<EdaJlcSkillInfo>;
+  readGuide(docName?: string): Promise<{ readonly title: string; readonly content: string }>;
+  listRecipes(): Promise<readonly EdaJlcSkillRecipeSummary[]>;
+  getRecipe(name: string): Promise<Readonly<Record<string, unknown>>>;
+  runScript(request: EdaJlcSkillRunRequest, signal?: AbortSignal): Promise<EdaJlcSkillRunResult>;
+  dispose(): void;
+}
+
+export const EdaJlcSkillServiceKey = defineServiceKey<EdaJlcSkillService>("eda.jlc.skill");

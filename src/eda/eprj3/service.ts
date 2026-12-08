@@ -5,6 +5,7 @@
  * 对外实现 `Eprj3EngineService` 契约，严格遵循 `src/eda/**` 分层边界。
  */
 
+import { resolve } from "node:path";
 import type {
   DesignSpec,
   EdaLibraryDeviceGeometry,
@@ -54,8 +55,12 @@ function injectResolvedGeometry(
       return {
         ...comp,
         ...(!comp.device ? { device: geom.device.name } : {}),
+        ...(geom.device.footprintName && comp.footprint !== geom.device.footprintName
+          ? { footprint: geom.device.footprintName }
+          : {}),
         ...(!hasPins && geom.pins.length > 0 ? { customPins: geom.pins } : {}),
-        ...(!hasPads && geom.pads.length > 0 ? { customPads: geom.pads } : {})
+        ...(!hasPads && geom.pads.length > 0 ? { customPads: geom.pads } : {}),
+        ...(!comp.footprintBBox && geom.footprintBBox ? { footprintBBox: geom.footprintBBox } : {})
       };
     })
   };
@@ -65,7 +70,15 @@ export function createEprj3EngineService(
   workspaceRoot: string,
   deps?: Eprj3EngineServiceDeps
 ): Eprj3EngineService {
+  const designSpecCache = new Map<string, DesignSpec>();
+  const cacheKeyFor = (projectDir: string): string =>
+    resolve(workspaceRoot, projectDir).replace(/[\\/]+$/, "").toLowerCase();
+
   return {
+    getCachedDesignSpec(projectDir: string): DesignSpec | undefined {
+      return designSpecCache.get(cacheKeyFor(projectDir));
+    },
+
     async inspectProject(projectDir: string): Promise<Eprj3ProjectSummary> {
       const loaded = await loadEprj3Project(workspaceRoot, projectDir);
       return summarizeLoadedProject(loaded);
@@ -86,90 +99,107 @@ export function createEprj3EngineService(
     ): Promise<Eprj3BuildResult> {
       const mode = options.mode ?? "auto";
       if (options.planOnly === true || mode === "offline") {
-        return buildEprj3Project(workspaceRoot, rawSpec, options);
+        const res = await buildEprj3Project(workspaceRoot, rawSpec, options);
+        if (res.written) {
+          designSpecCache.set(cacheKeyFor(res.projectDir), validateDesignSpec(rawSpec));
+        }
+        return res;
       }
 
       const cli = deps?.getCli?.();
       const library = deps?.getLibrary?.();
       const validated = validateDesignSpec(rawSpec);
-      const allHaveOfficialBinding =
-        validated.components.length > 0 &&
-        validated.components.every((c) => Boolean(c.lcsc?.trim() || c.device?.trim()));
+      const missingBindingRefs = validated.components
+        .filter((c) => !c.lcsc?.trim() && !c.device?.trim())
+        .map((c) => c.ref);
 
-      if (cli && library && (mode === "client" || allHaveOfficialBinding)) {
+      if (cli && library) {
         const doctor = await cli.doctor({ bootIfDisconnected: true });
         if (doctor.ok && doctor.connected) {
+          if (missingBindingRefs.length > 0) {
+            throw new Error(
+              `嘉立创客户端在线（mode='${mode}'），严禁静默生成未入库假封装！以下位号缺少立创商城 lcsc 或官方 device 绑定：${missingBindingRefs.join(", ")}。请先使用 eda_lib_search 与 eda_lib_resolve 核验真实器件与封装后再构建（仅离线草稿可显式传 mode='offline'）。`
+            );
+          }
+
           const { resolvedByRef, unresolvedRefs } = await resolveSpecDevicesFromLibrary(
             validated,
             library
           );
-          if (unresolvedRefs.length === 0) {
-            const enriched = injectResolvedGeometry(validated, resolvedByRef);
-            const materialized = materializeDesignSpec(enriched);
-            const plan = runPrewriteConnectivityGate(materialized);
-            const projectDir = await resolveSafeWritePath(workspaceRoot, options.projectDir);
-            if (!plan.ok) {
-              return {
-                ok: false,
-                written: false,
-                projectDir,
-                plan
-              };
-            }
-            try {
-              const inst = await instantiateDesignInClient({
-                cli,
-                library,
-                workspaceRoot,
-                spec: materialized,
-                options,
-                resolvedByRef
-              });
-              if (inst.ok) {
-                const loaded = await loadEprj3Project(workspaceRoot, options.projectDir);
-                const summary = summarizeLoadedProject(loaded);
-                return {
-                  ok: true,
-                  written: true,
-                  projectDir: loaded.projectDir,
-                  manifestPath: loaded.manifestPath,
-                  plan,
-                  summary,
-                  instantiationMode: "client",
-                  clientNotes: inst.notes
-                };
-              }
-              if (mode === "client") {
-                throw new Error(inst.fallbackReason ?? "嘉立创EDA客户端实例化未成功");
-              }
-              const offline = await buildEprj3Project(workspaceRoot, enriched, {
-                ...options,
-                overwrite: true
-              });
-              return {
-                ...offline,
-                clientNotes: [
-                  `已自动回退离线矢量构建: ${inst.fallbackReason ?? "客户端实例化未完成"}`
-                ]
-              };
-            } catch (err: unknown) {
-              if (mode === "client") {
-                throw err;
-              }
-              const msg = err instanceof Error ? err.message : String(err);
-              const offline = await buildEprj3Project(workspaceRoot, enriched, {
-                ...options,
-                overwrite: true
-              });
-              return {
-                ...offline,
-                clientNotes: [`客户端两阶段实例化异常，已自动回退离线矢量构建: ${msg}`]
-              };
-            }
-          } else if (mode === "client") {
+          if (unresolvedRefs.length > 0) {
             throw new Error(
-              `mode='client' 要求全部器件绑定嘉立创官方库器件，以下位号未能解析: ${unresolvedRefs.join(", ")}`
+              `以下位号未在嘉立创官方系统库/立创商城中匹配到真实器件，已阻止回退假封装：${unresolvedRefs.join(", ")}。请使用 eda_lib_search 重新检索有效立创 C 编号并用 eda_lib_resolve 确认封装。`
             );
+          }
+
+          const enriched = injectResolvedGeometry(validated, resolvedByRef);
+          const materialized = materializeDesignSpec(enriched);
+          const plan = runPrewriteConnectivityGate(materialized);
+          const projectDir = await resolveSafeWritePath(workspaceRoot, options.projectDir);
+          if (!plan.ok) {
+            return {
+              ok: false,
+              written: false,
+              projectDir,
+              plan
+            };
+          }
+          try {
+            const inst = await instantiateDesignInClient({
+              cli,
+              library,
+              workspaceRoot,
+              spec: materialized,
+              options,
+              resolvedByRef
+            });
+            if (inst.ok) {
+              const loaded = await loadEprj3Project(workspaceRoot, options.projectDir);
+              const summary = summarizeLoadedProject(loaded);
+              designSpecCache.set(cacheKeyFor(loaded.projectDir), materialized);
+              return {
+                ok: true,
+                written: true,
+                projectDir: loaded.projectDir,
+                manifestPath: loaded.manifestPath,
+                plan,
+                summary,
+                instantiationMode: "client",
+                clientNotes: inst.notes
+              };
+            }
+            if (mode === "client") {
+              throw new Error(inst.fallbackReason ?? "嘉立创EDA客户端实例化未成功");
+            }
+            const offline = await buildEprj3Project(workspaceRoot, enriched, {
+              ...options,
+              overwrite: true
+            });
+            if (offline.written) {
+              designSpecCache.set(cacheKeyFor(offline.projectDir), materialized);
+            }
+            return {
+              ...offline,
+              clientNotes: [
+                `已自动回退离线矢量构建: ${inst.fallbackReason ?? "客户端实例化未完成"}`
+              ]
+            };
+          } catch (err: unknown) {
+            if (mode === "client") {
+              throw err;
+            }
+            const msg = err instanceof Error ? err.message : String(err);
+            const offline = await buildEprj3Project(workspaceRoot, enriched, {
+              ...options,
+              overwrite: true
+            });
+            if (offline.written) {
+              designSpecCache.set(cacheKeyFor(offline.projectDir), materialized);
+            }
+            return {
+              ...offline,
+              clientNotes: [`客户端两阶段实例化异常，已自动回退离线矢量构建: ${msg}`]
+            };
           }
         } else if (mode === "client") {
           throw new Error(
@@ -180,7 +210,11 @@ export function createEprj3EngineService(
         throw new Error("mode='client' 需要同时启用 eda-cli 与 eda-library 插件");
       }
 
-      return buildEprj3Project(workspaceRoot, rawSpec, options);
+      const offlineRes = await buildEprj3Project(workspaceRoot, rawSpec, options);
+      if (offlineRes.written) {
+        designSpecCache.set(cacheKeyFor(offlineRes.projectDir), validated);
+      }
+      return offlineRes;
     },
 
     async patchProject(

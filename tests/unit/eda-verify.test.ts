@@ -320,7 +320,7 @@ test("Phase 4: 五级离线校验引擎正反例与 eda-verify 插件集成", as
         rawArguments: JSON.stringify({ projectDir: "clean-ldo", designSpec: spec })
       });
       assert.equal(res.ok, true);
-      assert.match(res.output, /"errorCount": 0/);
+      assert.match(res.output, /"errorCount":\s*0/);
       assert.ok(verifyEvents.includes("Clean_TypeC_LDO:true:0"));
     } finally {
       await runtime.shutdown();

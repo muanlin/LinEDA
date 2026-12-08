@@ -384,6 +384,38 @@ function extractFootprintPads(
     });
   }
 
+  // 合并封装 Courtyard（layerId === 48）外框点，使大螺钉端子/功率电感的真实塑料壳体被 D013/D014 准确感知
+  for (const rec of footprintDoc.activeList) {
+    if (rec.type !== "POLY") continue;
+    if (rec.body["layerId"] !== 48) continue;
+    const path = rec.body["path"];
+    if (!Array.isArray(path)) continue;
+    if (path[0] === "R" && path.length >= 5) {
+      const rx = asFiniteNumber(path[1]);
+      const ryTop = asFiniteNumber(path[2]);
+      const rw = Math.abs(asFiniteNumber(path[3]));
+      const rh = Math.abs(asFiniteNumber(path[4]));
+      for (const [lx, ly] of [
+        [rx, ryTop - rh],
+        [rx + rw, ryTop - rh],
+        [rx + rw, ryTop],
+        [rx, ryTop]
+      ] as const) {
+        cornerPoints.push(footprintPadToPcb(origin, pcbPoint(lx, ly), angle, layerId));
+      }
+      continue;
+    }
+    for (let i = 0; i < path.length; i += 1) {
+      const cur = path[i];
+      if (typeof cur === "string") continue;
+      const next = path[i + 1];
+      if (typeof cur === "number" && typeof next === "number") {
+        cornerPoints.push(footprintPadToPcb(origin, pcbPoint(cur, next), angle, layerId));
+        i += 1;
+      }
+    }
+  }
+
   return { pads, bbox: computeBBox(cornerPoints, origin) };
 }
 

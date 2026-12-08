@@ -34,6 +34,7 @@ plugins:
   - id: eda-library
   - id: eda-manufacture
   - id: eda-workflow
+  - id: eda-jlc-skill
   - id: context-basic
     config:
       maxMessages: 1000

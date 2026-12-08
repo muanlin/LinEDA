@@ -83,6 +83,7 @@ export function createEdaVerifyPlugin(): PluginDefinition<EdaVerifyPluginConfig>
 
     activate(ctx, config) {
       const verifyService = createEdaVerifyService(config.rootDir);
+      const eprj3 = ctx.get(Eprj3EngineServiceKey);
       ctx.provide(EdaVerifyServiceKey, verifyService);
 
       const tools = ctx.getOptional(ToolRegistryKey);
@@ -96,9 +97,12 @@ export function createEdaVerifyPlugin(): PluginDefinition<EdaVerifyPluginConfig>
         designSpec?: unknown,
         drcRules?: EdaDrcRules
       ): Promise<string> => {
+        // 若调用方未重复传 designSpec，自动复用本次会话 eda_project_build 缓存的 DesignSpec（省去数千 Token 且避免重复粘贴出错）
+        const effectiveSpec =
+          designSpec !== undefined ? designSpec : eprj3.getCachedDesignSpec?.(projectDir);
         const report = await verifyService.verifyProject(projectDir, {
           ...(gates ? { gates } : {}),
-          ...(designSpec !== undefined ? { designSpec } : {}),
+          ...(effectiveSpec !== undefined ? { designSpec: effectiveSpec } : {}),
           ...(drcRules ? { drcRules } : {})
         });
         await ctx.emit("eda:verify:completed", {
@@ -109,20 +113,35 @@ export function createEdaVerifyPlugin(): PluginDefinition<EdaVerifyPluginConfig>
           warningCount: report.warningCount,
           gatesExecuted: report.gatesExecuted
         });
-        return JSON.stringify(report, null, 2);
+        // 紧凑输出：保留全部 findings 与核心计数，避免反复在每轮对话中重复拼接冗长样板说明
+        const compactReport = {
+          ok: report.ok,
+          projectName: report.projectName,
+          projectDir: report.projectDir,
+          gatesExecuted: report.gatesExecuted,
+          errorCount: report.errorCount,
+          warningCount: report.warningCount,
+          countsByGate: report.countsByGate,
+          usedCachedDesignSpec: designSpec === undefined && effectiveSpec !== undefined,
+          findings: report.findings,
+          ...(report.errorCount === 0
+            ? { mustVerifyInClient: report.mustVerifyInClient }
+            : {})
+        };
+        return JSON.stringify(compactReport);
       };
 
       const disposers = [
         tools.register({
           name: "eda_verify_all",
           description:
-            "对指定 .eprj3 工程执行全量五级离线校验（Format / ERC / Layout Lint / Design Intent / Netlist Audit / Local AABB DRC），返回带精确坐标、实测值与修复提示的结构化报告及客户端复核边界（只读）。",
+            "对指定 .eprj3 工程执行全量六级离线校验（Format / ERC / Layout Lint / Design Intent / Netlist Audit / Local AABB DRC）。若本会话刚用 eda_project_build 构建过该工程，可省略 designSpec 参数自动复用缓存，大幅节省 Token（只读）。",
           parameters: {
             type: "object",
             properties: {
               projectDir: { type: "string", description: "工作区内的 .eprj3 工程目录相对路径" },
-              designSpec: { type: "object", description: "可选：用于网表比对与设计意图核查的 DesignSpec" },
-              drcRules: { type: "object", description: "可选：DRC 线宽/间距/过孔/routed 检查参数" }
+              designSpec: { type: "object", description: "可选：仅在未通过本会话 eda_project_build 构建时提供" },
+              drcRules: { type: "object", description: "可选：DRC 线宽/间距/过孔/checkRouted 检查参数" }
             },
             required: ["projectDir"],
             additionalProperties: false

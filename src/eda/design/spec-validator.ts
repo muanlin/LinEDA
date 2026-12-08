@@ -6,6 +6,7 @@
  */
 
 import type {
+  BoundingBox2D,
   DesignBoardSpec,
   DesignComponentSpec,
   DesignIntentRule,
@@ -254,6 +255,19 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
     }
     const customPins = parseCustomPins(item["customPins"], ctx);
     const customPads = parseCustomPads(item["customPads"], ctx);
+    let footprintBBox: BoundingBox2D | undefined;
+    if (item["footprintBBox"] !== undefined) {
+      if (!isRecord(item["footprintBBox"])) {
+        throw new Error(`${ctx}.footprintBBox 必须是包围盒对象`);
+      }
+      const fb = item["footprintBBox"];
+      footprintBBox = {
+        minX: reqNumber(fb, "minX", `${ctx}.footprintBBox`),
+        minY: reqNumber(fb, "minY", `${ctx}.footprintBBox`),
+        maxX: reqNumber(fb, "maxX", `${ctx}.footprintBBox`),
+        maxY: reqNumber(fb, "maxY", `${ctx}.footprintBBox`)
+      };
+    }
     return {
       ref,
       value: reqString(item, "value", ctx),
@@ -263,7 +277,8 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
       ...(device !== undefined ? { device } : {}),
       ...(ncPins !== undefined ? { ncPins } : {}),
       ...(customPins !== undefined ? { customPins } : {}),
-      ...(customPads !== undefined ? { customPads } : {})
+      ...(customPads !== undefined ? { customPads } : {}),
+      ...(footprintBBox !== undefined ? { footprintBBox } : {})
     };
   });
 
@@ -457,7 +472,7 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
     intent = raw["intent"].map((item, idx) => {
       const ctx = `design.intent[${idx}]`;
       if (!isRecord(item)) throw new Error(`${ctx} 必须是对象`);
-      const kind = reqString(item, "kind", ctx);
+      const kind = reqString(item, "kind", ctx).toLowerCase().replace(/-/g, "_");
       if (
         kind !== "usb_c_cc" &&
         kind !== "ldo_decoupling" &&
@@ -466,7 +481,9 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
         kind !== "diff_pair" &&
         kind !== "buck_converter"
       ) {
-        throw new Error(`${ctx}.kind 不受支持: '${kind}'`);
+        throw new Error(
+          `${ctx}.kind 不受支持: '${kind}'（仅支持 usb_c_cc | ldo_decoupling | voltage_divider | led_current_limit | diff_pair | buck_converter）`
+        );
       }
       if (!Array.isArray(item["refs"])) throw new Error(`${ctx}.refs 必须是字符串数组`);
       const refs = item["refs"].map((r, ri) => {

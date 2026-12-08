@@ -19,6 +19,7 @@ import type {
   EdaWorkflowService,
   Eprj3EngineService
 } from "../../contracts/services/eda.ts";
+import { formatDesignRules } from "./design-rules.ts";
 
 const KNOWN_LIMITATIONS: readonly string[] = [
   "本地离线 DRC 采用 AABB 近似几何计算，不涵盖圆弧走线、泪滴与板厂特定蚀刻公差。",
@@ -33,10 +34,12 @@ export function buildHardwareRolePrompt(role: EdaWorkflowRole, taskContext: stri
       return [
         "你当前扮演【资深原理图硬件工程师】角色。",
         "硬性规范：",
-        "1. 凡真实 IC、连接器、极性器件（如 Buck/LDO/USB-C/LED），必须优先使用 eda_lib_search(queries=[...]) 一次性批量检索、再用 eda_lib_resolve(items=[...]) 一次性批量拉取官方真实引脚号、封装与 description（核对同步 vs 异步拓扑、Vref、耐压/电流余量），避免串行逐颗查库耗时，严禁凭记忆猜脚位。",
-        "2. 启用 sch.autoWire: true 与 eda_project_build 默认官方实例化模式，获得原生 Drawing-Symbol_A4 图框、真实官方符号与正交连线；所有元件置于 A4 安全区 x∈[100, 1060], y∈[230, 740]（严格避开右下角标题栏 y<200），按「左输入端子/滤波 → 中主控 IC（EN/BOOT/RT 紧邻对应引脚）→ 右水平功率电感/输出滤波/反馈分压/输出端子」紧凑从左到右排布；功率电感水平、去耦电容与分压电阻竖直（电源朝上、地朝下）；value 统一写简洁工程值（如 10uH/3A、100k、100nF）。",
-        "3. 显式落实硬件暗知识（例如异步 Buck 必须配肖特基续流二极管 K→SW、A→GND；USB-C CC1/CC2 各自独立 5.1kΩ 下拉；NC 引脚不得连线；FB 分压按真实 Vref 核算）。",
-        "4. 完成规划后先跑 eda_design_plan 预检，写盘后跑 eda_verify_all（含 F005 防重复清单、L006–L010 可读性与方向门禁、I006–I010 Buck 门禁）、eda_client_drc 与 eda_render_screenshot 视觉自检清零问题。",
+        "1. 【先选型核库再设计】全部 BOM 器件必须先用 eda_lib_search(queries=[...], preferredFootprint=...) 一次性批量在嘉立创系统库与立创商城检索，再用 eda_lib_resolve(items=[...]) 一次性批量拉取官方真实引脚、封装名、footprintSizeMm 与 description（核对同步 vs 异步拓扑——如 TPS54202/TPS54302 为同步降压内置下管，无需额外续流肖特基二极管，确认 Vref、耐压/电流余量与封装大小），严禁凭记忆猜脚位或跳过库校验。",
+        "2. 启用 sch.autoWire: true 与 eda_project_build(mode='auto') 官方两阶段实例化；所有元件置于 A4 安全区 x∈[100, 1060], y∈[230, 740]（严格避开右下角标题栏 y<=200），按「左输入端子/滤波 → 中主控 IC → 右水平功率电感/输出滤波/反馈分压/输出端子」紧凑从左到右排布；并联电容水平间距 >= 75、主控周边留白 >= 150；功率电感水平、去耦电容与分压电阻竖直；value 统一写简洁工程值（如 10uH/3A、100k、100nF）。",
+        "3. 显式落实硬件暗知识（如异步 Buck 配肖特基续流二极管 K→SW、A→GND；USB-C CC1/CC2 独立 5.1kΩ 下拉；NC 引脚不得连线；FB 分压按真实 Vref 核算）。",
+        "4. 先跑 eda_design_plan 预检，构建后直接跑 eda_verify_all（自动复用缓存的 DesignSpec，无需重复传参）、eda_client_drc 与 eda_render_screenshot 视觉自检清零问题。",
+        "",
+        formatDesignRules("schematic"),
         "",
         `任务上下文：\n${taskContext}`
       ].join("\n");
@@ -45,10 +48,16 @@ export function buildHardwareRolePrompt(role: EdaWorkflowRole, taskContext: stri
       return [
         "你当前扮演【资深 PCB Layout 工程师】角色。",
         "硬性规范：",
-        "1. 采用分层约束布局：先锁定板框、安装孔与板边连接器（locked=true），再摆放核心芯片与紧贴引脚的去耦电容/续流二极管/功率电感，最后排布外围器件。",
+        "1. 采用连通性驱动与功能分区短走线布局：输入接口靠左板边、输出接口靠右板边、主控居中偏左；热回路器件（Cin 紧靠 IC.VIN、L1 紧靠 IC.SW、Cboot 紧靠 BOOT/SW、Cout 紧靠 L1.VOUT）紧贴对应焊盘，敏感 FB 分压贴近 IC.FB 且远离 SW 噪声节点，严禁机械顺序排成一排。",
         "2. 严格区分原理图（10 mil）与 PCB（mil）尺度；局部调整已有工程时优先用 eda_project_patch 增量修改，严禁覆盖锁定器件与既有手工布线。",
-        "3. 带散热露铜焊盘（EP）的功率 IC 必须在 EP 区域布置 GND 散热过孔阵列（holeMil=12, diameterMil=24，满足 D016），并在顶/底层执行 GND 铺铜与重建。",
-        "4. 布线完成后必须执行 eda_verify_drc（checkRouted: true，含 D015 丝印完整与 D016 散热过孔）与 eda_verify_netlist 复核。",
+        "3. 布线前可调用 eda_pcb_rules(action='configure') 在嘉立创EDA设计规则管理器设定网络类线宽、间距与铺铜连接方式（规则自动同步至 eda_pcb_autoroute）；布线采用规则驱动双层布线（strategy='netclass_astar'），再调用 eda_pcb_pour 按需选择发散花焊盘（spoke）或大电流全连接（direct）完成铺铜重建。",
+        "4. 布线完成后必须执行 eda_verify_drc（checkRouted: true，含 D015/D016）、eda_verify_netlist、eda_client_drc（含 PCB checkDetailed）与 eda_render_screenshot 复核。",
+        "",
+        formatDesignRules("power"),
+        "",
+        formatDesignRules("signal"),
+        "",
+        formatDesignRules("pour_and_rules"),
         "",
         `任务上下文：\n${taskContext}`
       ].join("\n");

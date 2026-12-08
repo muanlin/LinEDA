@@ -258,9 +258,11 @@ export function runDesignIntentGate(
 
   // I006–I009 自动兜底：检测所有带 SW/BOOT/RT 引脚的 DC-DC/Buck 开关电源 IC 拓扑暗知识
   const isCapRef = (ref: string): boolean =>
-    specCompMap.get(ref)?.symbol.toUpperCase() === "CAP" || /^C\d+/i.test(ref);
+    specCompMap.get(ref)?.symbol.toUpperCase() === "CAP" ||
+    /^C(?:\d|[A-Z_]*\d|BOOT|IN|OUT|FF|COMP|DEC)/i.test(ref);
   const isResRef = (ref: string): boolean =>
-    specCompMap.get(ref)?.symbol.toUpperCase() === "RES" || /^R\d+/i.test(ref);
+    specCompMap.get(ref)?.symbol.toUpperCase() === "RES" ||
+    /^R(?:\d|[A-Z_]*\d|FB|EN|RT|PU|PD|LED)/i.test(ref);
   const isCatchDiodeRef = (ref: string): boolean => {
     const sc = specCompMap.get(ref);
     const info = schCompMap.get(ref);

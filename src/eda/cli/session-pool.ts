@@ -212,7 +212,7 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
     if (!existing?.attachedVisible) {
       const bin = await resolveBin();
       if (bin) {
-        await execCli(bin, ["session", "close", "--session", sessionId, "--destroy"], {
+        await execCli(bin, ["session", "close", "--session", sessionId, "--destroy", "true"], {
           timeoutMs: 20_000
         }).catch(() => {});
       }
@@ -303,7 +303,7 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
 
     async openHeadlessSession(projectDir?: string): Promise<JlcCliSessionInfo> {
       const { bin } = await ensureReadyCli();
-      const args: string[] = ["open", "--headless"];
+      const args: string[] = ["open", "--headless", "true"];
       let resolvedProjectDir: string | undefined;
       if (projectDir !== undefined && projectDir.trim() !== "") {
         const eprj3Abs = await resolveEprj3FilePath(options.workspaceRoot, projectDir);
@@ -407,12 +407,21 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
       await writeFile(scriptPath, code, "utf-8");
 
       try {
-        const args = ["invoke", "--session", sessionId, "--code-file", scriptPath];
+        const effectiveTimeoutMs = invokeOpts?.timeoutMs ?? defaultTimeoutMs;
+        const args = [
+          "invoke",
+          "--session",
+          sessionId,
+          "--code-file",
+          scriptPath,
+          "--timeout",
+          String(effectiveTimeoutMs)
+        ];
         if (invokeOpts?.args !== undefined) {
           args.push("--args", JSON.stringify(invokeOpts.args));
         }
         const out = await execCli(bin, args, {
-          timeoutMs: invokeOpts?.timeoutMs ?? defaultTimeoutMs,
+          timeoutMs: effectiveTimeoutMs + 15_000,
           signal: invokeOpts?.signal
         });
         const env = parseCliJsonEnvelope(out.stdout);

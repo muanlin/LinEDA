@@ -59,6 +59,7 @@ temp/
 *.bak
 !examples/**
 !tests/**
+!vendor/easyeda-eprj3-skill/**
 
 # Editors / operating systems
 .idea/

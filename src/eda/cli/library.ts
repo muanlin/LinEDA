@@ -207,10 +207,14 @@ const sys = await waitSystemLib();
 const { lcsc, query, limit, page } = __CLI__.args;
 let items = [];
 if (lcsc) {
-  items = await tryWait(() => eda.lib_Device.searchByProperties({ supplierId: lcsc }, sys, undefined, undefined, limit, page), 5, 600);
+  items = await tryWait(() => eda.lib_Device.searchByProperties({ supplierId: lcsc }, sys, undefined, undefined, limit, page), 5, 600).catch(() => []);
+  if ((!items || !items.length) && typeof eda.lib_Device.getByLcscIds === 'function') {
+    const byId = await tryWait(() => eda.lib_Device.getByLcscIds(lcsc, sys, true), 4, 500).catch(() => []);
+    items = Array.isArray(byId) ? byId : (byId ? [byId] : []);
+  }
 }
 if ((!items || !items.length) && query) {
-  items = await fuzzySearch(query, sys, limit, page);
+  items = await fuzzySearch(query, sys, Math.min(24, Math.max(limit * 3, 12)), page);
 }
 return (items || []).map((d) => ({
   uuid: d.uuid,
@@ -245,13 +249,18 @@ const mapItem = (d) => ({
 const out = [];
 for (const q of queries) {
   const { lcsc, query, limit, page } = q || {};
+  const fetchLimit = Math.min(24, Math.max((limit || 4) * 3, 12));
   try {
     let items = [];
     if (lcsc) {
-      items = await tryWait(() => eda.lib_Device.searchByProperties({ supplierId: lcsc }, sys, undefined, undefined, limit || 6, page || 1), 5, 600);
+      items = await tryWait(() => eda.lib_Device.searchByProperties({ supplierId: lcsc }, sys, undefined, undefined, limit || 4, page || 1), 5, 600).catch(() => []);
+      if ((!items || !items.length) && typeof eda.lib_Device.getByLcscIds === 'function') {
+        const byId = await tryWait(() => eda.lib_Device.getByLcscIds(lcsc, sys, true), 4, 500).catch(() => []);
+        items = Array.isArray(byId) ? byId : (byId ? [byId] : []);
+      }
     }
     if ((!items || !items.length) && query) {
-      items = await fuzzySearch(query, sys, limit || 6, page || 1);
+      items = await fuzzySearch(query, sys, fetchLimit, page || 1);
     }
     out.push((items || []).map(mapItem));
   } catch (e) {
@@ -267,7 +276,11 @@ const sys = await waitSystemLib();
 const { lcsc, name, subPartName } = __CLI__.args;
 let items = [];
 if (lcsc) {
-  items = await tryWait(() => eda.lib_Device.searchByProperties({ supplierId: lcsc }, sys, undefined, undefined, 5, 1), 5, 600);
+  items = await tryWait(() => eda.lib_Device.searchByProperties({ supplierId: lcsc }, sys, undefined, undefined, 5, 1), 5, 600).catch(() => []);
+  if ((!items || !items.length) && typeof eda.lib_Device.getByLcscIds === 'function') {
+    const byId = await tryWait(() => eda.lib_Device.getByLcscIds(lcsc, sys, true), 4, 500).catch(() => []);
+    items = Array.isArray(byId) ? byId : (byId ? [byId] : []);
+  }
 }
 if ((!items || !items.length) && name) {
   items = await fuzzySearch(name, sys, 10, 1);
@@ -310,7 +323,11 @@ for (const q of queries) {
   try {
     let items = [];
     if (lcsc) {
-      items = await try2(() => eda.lib_Device.searchByProperties({ supplierId: lcsc }, sys, undefined, undefined, 5, 1));
+      items = await try2(() => eda.lib_Device.searchByProperties({ supplierId: lcsc }, sys, undefined, undefined, 5, 1)).catch(() => []);
+      if ((!items || !items.length) && typeof eda.lib_Device.getByLcscIds === 'function') {
+        const byId = await try2(() => eda.lib_Device.getByLcscIds(lcsc, sys, true)).catch(() => []);
+        items = Array.isArray(byId) ? byId : (byId ? [byId] : []);
+      }
     }
     if ((!items || !items.length) && name) {
       items = await fuzzySearch(name, sys, 10, 1);
@@ -348,6 +365,117 @@ for (const q of queries) {
 return out;
 `;
 
+const LCSC_ID_RE = /^C\d{3,}$/i;
+
+/**
+ * 对嘉立创系统库原始检索结果做工程质量与相关性排序：
+ * - 优先保留有立创商城 C 编号（supplierId）、同时具备真实 symbol 与 footprint 的器件；
+ * - 型号精确/前缀匹配、封装关键字匹配、带完整电气参数描述者高分前置；
+ * - 有效避免模糊搜索时第 1 条冒出个人残缺器件或非目标衍生型号（如 TPS54202 -> TPS542021）。
+ */
+export function rankAndFilterLibraryItems(
+  items: readonly EdaLibraryDeviceItem[],
+  options: {
+    readonly lcsc?: string | undefined;
+    readonly query?: string | undefined;
+    readonly preferredFootprint?: string | undefined;
+    readonly requireLcsc?: boolean | undefined;
+    readonly limit: number;
+  }
+): readonly EdaLibraryDeviceItem[] {
+  const qLower = (options.query ?? "").trim().toLowerCase();
+  const qTokens = qLower
+    .split(/[\s,，/_]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2);
+  const lcscUpper = options.lcsc?.trim().toUpperCase();
+  const fpPref = options.preferredFootprint?.trim().toLowerCase();
+  const queryFpTokens = qTokens.filter((t) =>
+    /^(0402|0603|0805|1206|1210|sot-?23|sot-?223|sop-?\d+|soic-?\d+|qfn-?\d+|lqfp-?\d+|to-?252|sma|smb|smc|sod-?\d+)$/i.test(
+      t
+    )
+  );
+
+  // 去重（按 uuid 或 supplierId+name）
+  const seen = new Set<string>();
+  const deduped: EdaLibraryDeviceItem[] = [];
+  for (const item of items) {
+    const key = item.uuid || `${item.supplierId ?? ""}|${item.name}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(item);
+  }
+
+  let pool = deduped;
+  if (options.requireLcsc === true) {
+    const withLcsc = deduped.filter((it) => Boolean(it.supplierId && LCSC_ID_RE.test(it.supplierId)));
+    if (withLcsc.length > 0) {
+      pool = withLcsc;
+    }
+  }
+
+  const scoreItem = (it: EdaLibraryDeviceItem): number => {
+    let score = 0;
+    const nameLower = it.name.toLowerCase();
+    const fpLower = (it.footprintName ?? "").toLowerCase();
+    const descLower = (it.description ?? "").toLowerCase();
+    const sid = it.supplierId?.trim().toUpperCase() ?? "";
+
+    // 1. 立创商城 C 编号与完整符号/封装绑定（核心质量分）
+    if (LCSC_ID_RE.test(sid)) {
+      score += 40;
+      if (lcscUpper && sid === lcscUpper) score += 200;
+    } else {
+      score -= 30;
+    }
+    if (it.symbolUuid || it.symbolName) score += 15;
+    else score -= 40;
+    if (it.footprintUuid || it.footprintName) score += 20;
+    else score -= 50;
+    if (it.description && it.description.trim().length > 6) score += 8;
+
+    // 2. 型号名称精确/边界匹配（防止 TPS54202 被 TPS542021 抢占第 1 位）
+    if (qLower) {
+      if (nameLower === qLower) {
+        score += 120;
+      } else if (nameLower.startsWith(qLower)) {
+        const nextChar = nameLower[qLower.length] ?? "";
+        // 后接字母（如 TPS54202DDCR）优于后接数字（如 TPS542021DDCR 属于不同衍生芯片）
+        score += /\d/.test(nextChar) ? 20 : 85;
+      } else if (nameLower.includes(qLower)) {
+        score += 45;
+      }
+      for (const tok of qTokens) {
+        if (nameLower.includes(tok)) score += 14;
+        else if (descLower.includes(tok) || fpLower.includes(tok)) score += 10;
+      }
+    }
+
+    // 3. 封装偏好匹配
+    if (fpPref) {
+      const fpNorm = fpPref.replace(/[^a-z0-9]/g, "");
+      const itFpNorm = fpLower.replace(/[^a-z0-9]/g, "");
+      if (itFpNorm === fpNorm) score += 65;
+      else if (itFpNorm.includes(fpNorm) || fpLower.includes(fpPref)) score += 45;
+      else score -= 15;
+    }
+    for (const qfp of queryFpTokens) {
+      const n = qfp.replace(/[^a-z0-9]/g, "");
+      if (fpLower.replace(/[^a-z0-9]/g, "").includes(n)) score += 35;
+    }
+
+    // 4. 惩罚超长非规范中文拼接名称（多为非标个人库条目）
+    if (it.name.length > 42) score -= 15;
+    return score;
+  };
+
+  return [...pool]
+    .map((item, idx) => ({ item, idx, score: scoreItem(item) }))
+    .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx))
+    .slice(0, Math.max(1, options.limit))
+    .map((x) => x.item);
+}
+
 export function createEdaLibraryService(cli: JlcCliService): EdaLibraryService {
   const geometryCache = new Map<string, EdaLibraryDeviceGeometry>();
   const searchCache = new Map<string, readonly EdaLibraryDeviceItem[]>();
@@ -355,9 +483,12 @@ export function createEdaLibraryService(cli: JlcCliService): EdaLibraryService {
   const makeSearchCacheKey = (
     lcsc: string | undefined,
     query: string | undefined,
+    preferredFootprint: string | undefined,
+    requireLcsc: boolean,
     limit: number,
     page: number
-  ): string => `${lcsc ?? ""}|${(query ?? "").toLowerCase()}|${limit}|${page}`;
+  ): string =>
+    `${lcsc ?? ""}|${(query ?? "").toLowerCase()}|${(preferredFootprint ?? "").toLowerCase()}|${requireLcsc ? "1" : "0"}|${limit}|${page}`;
 
   const parseRawGeometry = (
     raw: unknown,
@@ -378,8 +509,12 @@ export function createEdaLibraryService(cli: JlcCliService): EdaLibraryService {
 
     const pins = normalizeSymbolPins(raw["symbol"]);
     const pads = normalizeFootprintPads(raw["footprint"]);
-    const symbolBBox = isRecord(raw["symbol"]) ? parseBBox(raw["symbol"]["bbox"]) : undefined;
-    const footprintBBox = isRecord(raw["footprint"]) ? parseBBox(raw["footprint"]["bbox"]) : undefined;
+    const symbolBBox = isRecord(raw["symbol"])
+      ? parseBBox(raw["symbol"]["bodyBBox"] ?? raw["symbol"]["fullBBox"] ?? raw["symbol"]["bbox"])
+      : undefined;
+    const footprintBBox = isRecord(raw["footprint"])
+      ? parseBBox(raw["footprint"]["fullBBox"] ?? raw["footprint"]["bodyBBox"] ?? raw["footprint"]["bbox"])
+      : undefined;
 
     const result: EdaLibraryDeviceGeometry = {
       device,
@@ -408,9 +543,11 @@ export function createEdaLibraryService(cli: JlcCliService): EdaLibraryService {
         throw new Error("searchDevices 必须提供 query 或 lcsc 参数");
       }
       const inferredLcsc = !lcsc && query && /^C\d{3,}$/i.test(query) ? query.toUpperCase() : lcsc?.toUpperCase();
-      const limit = options.limit ?? 10;
+      const preferredFootprint = options.preferredFootprint?.trim();
+      const requireLcsc = options.requireLcsc !== false;
+      const limit = options.limit ?? 6;
       const page = options.page ?? 1;
-      const sKey = makeSearchCacheKey(inferredLcsc, query, limit, page);
+      const sKey = makeSearchCacheKey(inferredLcsc, query, preferredFootprint, requireLcsc, limit, page);
       const cached = searchCache.get(sKey);
       if (cached) {
         return cached;
@@ -442,8 +579,15 @@ export function createEdaLibraryService(cli: JlcCliService): EdaLibraryService {
           items.push(normalized);
         }
       }
-      searchCache.set(sKey, items);
-      return items;
+      const ranked = rankAndFilterLibraryItems(items, {
+        lcsc: inferredLcsc,
+        query,
+        preferredFootprint,
+        requireLcsc,
+        limit
+      });
+      searchCache.set(sKey, ranked);
+      return ranked;
     },
 
     async searchDevicesBatch(
@@ -455,6 +599,8 @@ export function createEdaLibraryService(cli: JlcCliService): EdaLibraryService {
         queryOpt: EdaLibrarySearchOptions;
         lcsc?: string | undefined;
         query?: string | undefined;
+        preferredFootprint?: string | undefined;
+        requireLcsc: boolean;
         limit: number;
         page: number;
         cacheKey: string;
@@ -464,7 +610,9 @@ export function createEdaLibraryService(cli: JlcCliService): EdaLibraryService {
         const q = queries[i]!;
         const lcsc = q.lcsc?.trim();
         const query = q.query?.trim();
-        const limit = q.limit ?? 6;
+        const preferredFootprint = q.preferredFootprint?.trim();
+        const requireLcsc = q.requireLcsc !== false;
+        const limit = q.limit ?? 4;
         const page = q.page ?? 1;
         if (!lcsc && !query) {
           results[i] = { query: q, items: [], fromCache: false };
@@ -472,13 +620,23 @@ export function createEdaLibraryService(cli: JlcCliService): EdaLibraryService {
         }
         const inferredLcsc =
           !lcsc && query && /^C\d{3,}$/i.test(query) ? query.toUpperCase() : lcsc?.toUpperCase();
-        const cacheKey = makeSearchCacheKey(inferredLcsc, query, limit, page);
+        const cacheKey = makeSearchCacheKey(inferredLcsc, query, preferredFootprint, requireLcsc, limit, page);
         const cached = searchCache.get(cacheKey);
         if (cached) {
           results[i] = { query: q, items: cached, fromCache: true };
           continue;
         }
-        pending.push({ index: i, queryOpt: q, lcsc: inferredLcsc, query, limit, page, cacheKey });
+        pending.push({
+          index: i,
+          queryOpt: q,
+          lcsc: inferredLcsc,
+          query,
+          preferredFootprint,
+          requireLcsc,
+          limit,
+          page,
+          cacheKey
+        });
       }
 
       if (pending.length > 0) {
@@ -509,10 +667,17 @@ export function createEdaLibraryService(cli: JlcCliService): EdaLibraryService {
             const norm = normalizeDeviceItem(entry);
             if (norm) normalizedItems.push(norm);
           }
-          searchCache.set(p.cacheKey, normalizedItems);
+          const ranked = rankAndFilterLibraryItems(normalizedItems, {
+            lcsc: p.lcsc,
+            query: p.query,
+            preferredFootprint: p.preferredFootprint,
+            requireLcsc: p.requireLcsc,
+            limit: p.limit
+          });
+          searchCache.set(p.cacheKey, ranked);
           results[p.index] = {
             query: p.queryOpt,
-            items: normalizedItems,
+            items: ranked,
             fromCache: false
           };
         }

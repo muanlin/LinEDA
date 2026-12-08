@@ -14,6 +14,7 @@ import {
   JlcCliServiceKey,
   PLUGIN_API_VERSION,
   ToolRegistryKey,
+  type BoundingBox2D,
   type EdaLibraryDeviceItem,
   type PluginDefinition
 } from "../sdk.ts";
@@ -21,16 +22,23 @@ import { createEdaLibraryService } from "../eda/cli/library.ts";
 
 function summarizeDevice(device: EdaLibraryDeviceItem): Record<string, unknown> {
   const desc = device.description?.trim();
-  const clippedDesc = desc && desc.length > 240 ? `${desc.slice(0, 237)}...` : desc;
+  const clippedDesc = desc && desc.length > 160 ? `${desc.slice(0, 157)}...` : desc;
   return {
     name: device.name,
     ...(device.supplierId ? { supplierId: device.supplierId } : {}),
     ...(device.designatorPrefix ? { designatorPrefix: device.designatorPrefix } : {}),
     ...(device.symbolName ? { symbolName: device.symbolName } : {}),
     ...(device.footprintName ? { footprintName: device.footprintName } : {}),
-    ...(clippedDesc ? { description: clippedDesc } : {}),
-    uuid: device.uuid
+    ...(clippedDesc ? { description: clippedDesc } : {})
   };
+}
+
+function bboxSizeMm(bbox?: BoundingBox2D): readonly [number, number] | undefined {
+  if (!bbox) return undefined;
+  const wMm = Math.round((bbox.maxX - bbox.minX) * 0.0254 * 100) / 100;
+  const hMm = Math.round((bbox.maxY - bbox.minY) * 0.0254 * 100) / 100;
+  if (!Number.isFinite(wMm) || !Number.isFinite(hMm) || wMm <= 0 || hMm <= 0) return undefined;
+  return [wMm, hMm];
 }
 
 export function createEdaLibraryPlugin(): PluginDefinition {
@@ -60,18 +68,26 @@ export function createEdaLibraryPlugin(): PluginDefinition {
         tools.register({
           name: "eda_lib_search",
           description:
-            "在嘉立创EDA官方系统库中按型号关键字或立创商城 LCSC 编号（如 C6186 / C165948）检索真实器件（只读，带缓存）。强烈推荐通过 queries 一次性批量检索全套 BOM 器件（最多 12 项），共用单次无头会话大幅提速。",
+            "在嘉立创EDA官方系统库与立创商城中按型号/关键字或 LCSC 编号（如 C191884）检索真实器件（只读，带缓存与相关性质量排序，默认优先有立创 C 编号与完整封装的器件）。强烈推荐通过 queries 一次性批量检索全套 BOM（最多 16 项），共用单次无头会话。",
           parameters: {
             type: "object",
             properties: {
-              query: { type: "string", description: "单次检索：器件型号或关键字，例如 AMS1117-3.3 / LM358" },
-              lcsc: { type: "string", description: "单次检索：立创商城 C 编号，例如 C6186" },
+              query: { type: "string", description: "单次检索：器件型号或关键字，例如 TPS54202 / AMS1117-3.3" },
+              lcsc: { type: "string", description: "单次检索：立创商城 C 编号，例如 C191884" },
               queries: {
                 type: "array",
-                description: "【推荐】批量检索关键字或 LCSC C 编号数组（最多 12 项），共用单次无头会话完成检索",
+                description: "【推荐】批量检索关键字或 LCSC C 编号数组（最多 16 项），共用单次无头会话完成检索",
                 items: { type: "string" }
               },
-              limit: { type: "number", description: "每项返回数量（默认 6，建议不超过 10）" },
+              preferredFootprint: {
+                type: "string",
+                description: "可选：优先匹配的封装关键字（如 0603 / 0805 / SOT-23-6），提高目标封装排名"
+              },
+              requireLcsc: {
+                type: "boolean",
+                description: "是否优先过滤掉无立创商城 C 编号的个人库噪声项（默认 true）"
+              },
+              limit: { type: "number", description: "每项返回数量（默认 4，建议 3–6 以节省上下文）" },
               page: { type: "number", description: "页码（默认 1）" }
             },
             additionalProperties: false
@@ -79,20 +95,37 @@ export function createEdaLibraryPlugin(): PluginDefinition {
           execute: async (args) => {
             const limit =
               typeof args["limit"] === "number" && args["limit"] > 0
-                ? Math.min(20, Math.floor(args["limit"]))
-                : 6;
+                ? Math.min(12, Math.floor(args["limit"]))
+                : 4;
             const page = typeof args["page"] === "number" ? args["page"] : undefined;
+            const preferredFootprint =
+              typeof args["preferredFootprint"] === "string" && args["preferredFootprint"].trim() !== ""
+                ? args["preferredFootprint"].trim()
+                : undefined;
+            const requireLcsc = typeof args["requireLcsc"] === "boolean" ? args["requireLcsc"] : true;
 
             const rawQueries = Array.isArray(args["queries"]) ? args["queries"] : undefined;
             if (rawQueries && rawQueries.length > 0) {
               const capped = rawQueries
                 .filter((x): x is string => typeof x === "string" && x.trim() !== "")
-                .slice(0, 12);
+                .slice(0, 16);
               const searchOpts = capped.map((q) => {
                 const trimmed = q.trim();
                 return /^C\d{3,}$/i.test(trimmed)
-                  ? { lcsc: trimmed.toUpperCase(), limit, ...(page !== undefined ? { page } : {}) }
-                  : { query: trimmed, limit, ...(page !== undefined ? { page } : {}) };
+                  ? {
+                      lcsc: trimmed.toUpperCase(),
+                      ...(preferredFootprint ? { preferredFootprint } : {}),
+                      requireLcsc,
+                      limit,
+                      ...(page !== undefined ? { page } : {})
+                    }
+                  : {
+                      query: trimmed,
+                      ...(preferredFootprint ? { preferredFootprint } : {}),
+                      requireLcsc,
+                      limit,
+                      ...(page !== undefined ? { page } : {})
+                    };
               });
               const batchRes = library.searchDevicesBatch
                 ? await library.searchDevicesBatch(searchOpts)
@@ -105,7 +138,7 @@ export function createEdaLibraryPlugin(): PluginDefinition {
                   );
               return JSON.stringify({
                 count: batchRes.length,
-                truncated: rawQueries.length > 12,
+                truncated: rawQueries.length > 16,
                 results: batchRes.map((entry, idx) => ({
                   query: capped[idx],
                   count: entry.items.length,
@@ -120,6 +153,8 @@ export function createEdaLibraryPlugin(): PluginDefinition {
             const items = await library.searchDevices({
               ...(query ? { query } : {}),
               ...(lcsc ? { lcsc } : {}),
+              ...(preferredFootprint ? { preferredFootprint } : {}),
+              requireLcsc,
               limit,
               ...(page !== undefined ? { page } : {})
             });
@@ -133,16 +168,16 @@ export function createEdaLibraryPlugin(): PluginDefinition {
         tools.register({
           name: "eda_lib_resolve",
           description:
-            "【推荐】一次性拉取单颗或批量（items 最多 8 颗）官方器件的真实符号引脚（10mil）与封装焊盘（mil）几何，替代分拆调用 eda_lib_pins + eda_lib_footprint，大幅节省轮次与上下文（只读，带缓存）。",
+            "【推荐】一次性拉取单颗或批量（items 最多 16 颗）立创官方器件的真实符号引脚（10mil）、封装焊盘（mil）及物理尺寸 footprintSizeMm，设计原理图/PCB 前必须先完成全部 BOM 解析，缓存后在 DesignSpec 中仅填 lcsc 即可自动注入真实几何（只读，带缓存）。",
           parameters: {
             type: "object",
             properties: {
-              lcsc: { type: "string", description: "单颗解析：立创商城 C 编号，例如 C206125" },
-              name: { type: "string", description: "单颗解析：器件型号名，例如 LMR14030SDDA" },
+              lcsc: { type: "string", description: "单颗解析：立创商城 C 编号，例如 C191884" },
+              name: { type: "string", description: "单颗解析：器件型号名，例如 TPS54202DDCR" },
               subPartName: { type: "string", description: "多部件符号子部件名（可选）" },
               items: {
                 type: "array",
-                description: "批量解析列表（最多 8 颗），每项包含 lcsc 或 name",
+                description: "批量解析列表（最多 16 颗），每项包含 lcsc 或 name，整板 BOM 建议一次批量解析",
                 items: {
                   type: "object",
                   properties: {
@@ -161,7 +196,7 @@ export function createEdaLibraryPlugin(): PluginDefinition {
             const bypassCache = args["bypassCache"] === true;
             const rawItems = Array.isArray(args["items"]) ? args["items"] : undefined;
             if (rawItems && rawItems.length > 0) {
-              const capped = rawItems.slice(0, 8);
+              const capped = rawItems.slice(0, 16);
               const normalizedQueries = capped
                 .filter((entry): entry is Record<string, unknown> => typeof entry === "object" && entry !== null)
                 .map((rec) => ({
@@ -187,28 +222,40 @@ export function createEdaLibraryPlugin(): PluginDefinition {
                     })
                   );
 
-              const results = batchEntries.map((entry) =>
-                entry.ok && entry.geometry
-                  ? {
-                      ok: true,
-                      device: summarizeDevice(entry.geometry.device),
-                      pins: entry.geometry.pins,
-                      pads: entry.geometry.pads,
-                      ...(entry.geometry.symbolBBox ? { symbolBBox: entry.geometry.symbolBBox } : {}),
-                      ...(entry.geometry.footprintBBox
-                        ? { footprintBBox: entry.geometry.footprintBBox }
-                        : {}),
-                      fromCache: entry.geometry.fromCache
-                    }
-                  : {
-                      ok: false,
-                      query: entry.query,
-                      error: entry.error ?? "解析失败"
-                    }
-              );
+              const results = batchEntries.map((entry) => {
+                if (!entry.ok || !entry.geometry) {
+                  return {
+                    ok: false,
+                    query: entry.query,
+                    error: entry.error ?? "解析失败"
+                  };
+                }
+                const sizeMm = bboxSizeMm(entry.geometry.footprintBBox);
+                return {
+                  ok: true,
+                  device: summarizeDevice(entry.geometry.device),
+                  pins: entry.geometry.pins.map((p) => ({
+                    n: p.number,
+                    name: p.name,
+                    x: p.x,
+                    y: p.y,
+                    ...(p.rotation !== undefined ? { r: p.rotation } : {})
+                  })),
+                  pads: entry.geometry.pads.map((p) => ({
+                    n: p.number,
+                    x: p.x,
+                    y: p.y,
+                    w: p.width,
+                    h: p.height,
+                    ...(p.holeDiameter ? { d: p.holeDiameter } : {})
+                  })),
+                  ...(sizeMm ? { footprintSizeMm: sizeMm } : {}),
+                  fromCache: entry.geometry.fromCache
+                };
+              });
               return JSON.stringify({
                 count: results.length,
-                truncated: rawItems.length > 8,
+                truncated: rawItems.length > 16,
                 results
               });
             }
@@ -222,10 +269,12 @@ export function createEdaLibraryPlugin(): PluginDefinition {
               ...(subPartName ? { subPartName } : {}),
               bypassCache
             });
+            const sizeMm = bboxSizeMm(geom.footprintBBox);
             return JSON.stringify({
               device: summarizeDevice(geom.device),
               pins: geom.pins,
               pads: geom.pads,
+              ...(sizeMm ? { footprintSizeMm: sizeMm } : {}),
               ...(geom.symbolBBox ? { symbolBBox: geom.symbolBBox } : {}),
               ...(geom.footprintBBox ? { footprintBBox: geom.footprintBBox } : {}),
               fromCache: geom.fromCache
@@ -293,10 +342,12 @@ export function createEdaLibraryPlugin(): PluginDefinition {
               ...(name ? { name } : {}),
               bypassCache
             });
+            const sizeMm = bboxSizeMm(geom.footprintBBox);
             return JSON.stringify(
               {
                 device: summarizeDevice(geom.device),
                 pads: geom.pads,
+                ...(sizeMm ? { footprintSizeMm: sizeMm } : {}),
                 ...(geom.footprintBBox ? { footprintBBox: geom.footprintBBox } : {}),
                 fromCache: geom.fromCache
               },

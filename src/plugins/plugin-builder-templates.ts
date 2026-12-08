@@ -42,7 +42,8 @@ export const CONTRACT_SUMMARY = {
     { key: "EdaLibraryServiceKey", id: "eda.library", dshNames: ["edaLibrary", "eda.library"] },
     { key: "EdaVerifyServiceKey", id: "eda.verify", dshNames: ["edaVerify", "eda.verify"] },
     { key: "EdaManufactureServiceKey", id: "eda.manufacture", dshNames: ["edaManufacture", "eda.manufacture"] },
-    { key: "EdaWorkflowServiceKey", id: "eda.workflow", dshNames: ["edaWorkflow", "eda.workflow"] }
+    { key: "EdaWorkflowServiceKey", id: "eda.workflow", dshNames: ["edaWorkflow", "eda.workflow"] },
+    { key: "EdaJlcSkillServiceKey", id: "eda.jlc.skill", dshNames: ["jlcSkill", "edaJlcSkill", "eda.jlc.skill"] }
   ],
   pluginStyles: {
     native: "export default function createPlugin(): PluginDefinition { id, version, apiVersion: PLUGIN_API_VERSION, requires, optionalRequires, provides, validateConfig, activate(ctx, config) }",
