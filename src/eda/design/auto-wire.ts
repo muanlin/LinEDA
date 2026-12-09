@@ -27,9 +27,9 @@ const POWER_NET_RE =
   /^(a|p|d)?v(cc|dd|bus|in|out|bat|sys)([a-z0-9_]*)$|^\+?\d+(v\d*|v)$/i;
 const CONTROL_PULL_NET_RE = /^(fb|en|rt|ss|comp|pg|p_?good|rst|reset|cc1|cc2|sda|scl)$/i;
 const SNAP_EPS = 0.5;
-const MAX_SIGNAL_DIRECT_SPAN = 560;
-const MAX_POWER_LOCAL_BUS_SPAN = 120;
-const MAX_POWER_LOCAL_BUS_Y_DIFF = 15;
+const MAX_SIGNAL_DIRECT_SPAN = 680;
+const MAX_POWER_LOCAL_BUS_SPAN = 220;
+const MAX_POWER_LOCAL_BUS_Y_DIFF = 25;
 
 interface PinRecord {
   readonly key: string;
@@ -421,8 +421,8 @@ function autoOrientPassivePlaces(
       return { ...place, rotation: pickRotation(true, topIdx) };
     }
 
-    // 规则 B：上拉电阻 / 上分压电阻（电源轨 <-> FB/EN/RT/CC 等控制信号）-> 竖直，电源脚朝上
-    if (isRes && ((isPwr0 && isCtrl1) || (isPwr1 && isCtrl0))) {
+    // 规则 B：上拉电阻 / 上分压电阻 / LED 串联限流电阻（单侧接电源轨、另一侧为非电源信号，如 FB/EN/PG/LED_A）-> 竖直，电源脚朝上
+    if (isRes && (isPwr0 !== isPwr1) && (isCtrl0 || isCtrl1 || (!isGnd0 && !isGnd1))) {
       const topIdx: 0 | 1 = isPwr0 ? 0 : 1;
       return { ...place, rotation: pickRotation(true, topIdx) };
     }
@@ -1281,10 +1281,12 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
           if (dist > MAX_POWER_LOCAL_BUS_SPAN) continue;
           const pu = unattached[u]!;
           const pv = unattached[v]!;
+          // 仅允许严格垂直朝上的电源脚（outwardY > 0）或严格垂直朝下的地脚（outwardY < 0）水平共线合并，
+          // 杜绝多脚 IC 顶部左右两侧水平引脚（outwardY === 0，如 PS/SYNC 与 Vsel）横穿 IC 顶边拉直线！
           const sameSideAligned =
             Math.abs(pu.y - pv.y) <= MAX_POWER_LOCAL_BUS_Y_DIFF &&
-            ((kind === "power" && pu.outwardY >= 0 && pv.outwardY >= 0) ||
-              (kind === "ground" && pu.outwardY <= 0 && pv.outwardY <= 0));
+            ((kind === "power" && pu.outwardY > 0 && pv.outwardY > 0) ||
+              (kind === "ground" && pu.outwardY < 0 && pv.outwardY < 0));
           if (!sameSideAligned) continue;
           const path = routeOrthogonalPair(sheet, netName, pu, pv, {
             maxLengthRatio: 1.3,

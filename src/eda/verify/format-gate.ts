@@ -196,7 +196,7 @@ export function runFormatGate(
     }
 
     for (const comp of sheetGeom.components) {
-      if (comp.kind === "frame") continue;
+      if (comp.kind === "frame" || comp.deviceName === "_NETLABEL_") continue;
       if (!comp.symbolUuid || !sheet.embeddedDocsByUuid.has(comp.symbolUuid)) {
         findings.push({
           gate: "format",

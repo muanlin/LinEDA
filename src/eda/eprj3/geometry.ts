@@ -186,14 +186,47 @@ function extractWireSegmentsFromSheet(sheet: LoadedSheetFile): readonly Eprj3Wir
     }
   }
 
+  const netLabels: { readonly id: string; readonly net: string; readonly x: number; readonly y: number }[] = [];
+  for (const rec of sheet.mainDoc.activeList) {
+    if (rec.type !== "ATTR") continue;
+    if (rec.body["key"] !== "_NETLABEL_") continue;
+    const val = typeof rec.body["value"] === "string" ? rec.body["value"].trim() : "";
+    const lx = rec.body["x"];
+    const ly = rec.body["y"];
+    if (val && typeof lx === "number" && typeof ly === "number" && Number.isFinite(lx) && Number.isFinite(ly)) {
+      netLabels.push({ id: rec.id, net: val, x: lx, y: ly });
+    }
+  }
+
+  const pointOnSeg = (
+    px: number,
+    py: number,
+    s: { readonly start: { readonly x: number; readonly y: number }; readonly end: { readonly x: number; readonly y: number } }
+  ): boolean => {
+    const minX = Math.min(s.start.x, s.end.x) - 0.5;
+    const maxX = Math.max(s.start.x, s.end.x) + 0.5;
+    const minY = Math.min(s.start.y, s.end.y) - 0.5;
+    const maxY = Math.max(s.start.y, s.end.y) + 0.5;
+    if (px < minX || px > maxX || py < minY || py > maxY) return false;
+    const dx = s.end.x - s.start.x;
+    const dy = s.end.y - s.start.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-6) return Math.hypot(px - s.start.x, py - s.start.y) <= 0.5;
+    return Math.abs((px - s.start.x) * dy - (py - s.start.y) * dx) / len <= 0.5;
+  };
+
   const wires: Eprj3WireGeometry[] = [];
   const seen = new Set<string>();
   for (const wireId of wireIdsInOrder) {
     if (seen.has(wireId)) continue;
     seen.add(wireId);
     const segments = segmentsByWireId.get(wireId) ?? [];
-    const netName =
+    let netName =
       getAttrString(attrIndex, wireId, "NET") ?? getAttrString(attrIndex, wireId, "Net");
+    if (!netName && netLabels.length > 0) {
+      const hitLabel = netLabels.find((lb) => segments.some((seg) => pointOnSeg(lb.x, lb.y, seg)));
+      if (hitLabel) netName = hitLabel.net;
+    }
     wires.push({
       recordId: wireId,
       ...(netName !== undefined ? { netName } : {}),
@@ -250,6 +283,33 @@ function extractSheetGeometry(sheet: LoadedSheetFile): Eprj3SheetGeometry {
       isMirror,
       pins,
       bbox
+    });
+  }
+
+  // 将客户端原生 addNetLabel 写出的 `_NETLABEL_` 属性原子映射为轻量 `port` 网络锚点，
+  // 使离线 ERC(E004) 与网表连通性核验无缝识别简洁网络标签（零红菱形、零误报）
+  for (const rec of sheet.mainDoc.activeList) {
+    if (rec.type !== "ATTR" || rec.body["key"] !== "_NETLABEL_") continue;
+    const netVal = typeof rec.body["value"] === "string" ? rec.body["value"].trim() : "";
+    const lx = rec.body["x"];
+    const ly = rec.body["y"];
+    if (!netVal || typeof lx !== "number" || typeof ly !== "number" || !Number.isFinite(lx) || !Number.isFinite(ly)) {
+      continue;
+    }
+    const origin = sheetPoint(lx, ly);
+    components.push({
+      recordId: rec.id,
+      designator: "",
+      value: netVal,
+      deviceName: "_NETLABEL_",
+      symbolUuid: "",
+      kind: "port",
+      globalNet: netVal,
+      origin,
+      rotation: asFiniteNumber(rec.body["rotation"]),
+      isMirror: rec.body["isMirror"] === true,
+      pins: [],
+      bbox: { minX: origin.x, minY: origin.y, maxX: origin.x, maxY: origin.y }
     });
   }
 

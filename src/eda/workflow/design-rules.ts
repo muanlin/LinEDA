@@ -9,12 +9,12 @@
 export type EdaDesignRuleDomain = "schematic" | "power" | "signal" | "pour_and_rules" | "all";
 
 export const SCHEMATIC_DESIGN_RULES: readonly string[] = [
-  "信号流向「左输入 → 中核心 → 右输出」，电源流向「高电位朝上、GND 朝下」，分压电阻严格「上拉在上、下拉在下」；",
-  "所有器件先用 eda_lib_search + eda_lib_resolve 核验真实立创 C 编号与引脚表；写 DesignSpec 时只需填 { ref, value, lcsc, device } 即可由持久化缓存自动注入真实引脚/焊盘，切勿手抄 50+ 组 customPins/customPads；",
-  "原理图必须先通过客户端器件标准化核验、一致性保存与 sch_Drc 0 errors 才可进入 PCB；单页网络优先走导线/官方 NetFlag，跨页端口由客户端原生 createNetPort 生成，严禁离线伪造 Device 属性；",
+  "紧凑模块化布局（参考工业级主板原理图标准）：按功能模块紧凑分组、居中偏上排布在 A4 图框核心区（单模块电源水平跨度约 450–700、竖直跨度约 250–380，避开右下标题栏），严禁把元件零散甩到图页四角留大片空白；",
+  "主功率链左→右内联串联 + 底部共线地总线：输入端子/TVS → 输入电容组(顶平齐 VIN、底共线 GND) → 主控 IC(居中) → 功率电感(水平紧贴 SW 脚) → 输出电容组(顶平齐 VOUT、底共线 GND) → FB 分压(R1 在上/R2 在下紧贴输出电容右侧) → 状态 LED(限流电阻竖直在上、LED 在下) → 输出端子，电容/分压/LED 底脚尽量共 Y 坐标共享同一条水平 GND 总线；",
+  "所有器件先用 eda_lib_search + eda_lib_resolve 核验真实立创 C 编号与引脚表（优先现货 + 带 3D 模型的基础库件）；写 DesignSpec 时只需填 { ref, value, lcsc, device } 即可由持久化缓存自动注入真实引脚/焊盘，切勿手抄 customPins/customPads；",
+  "原理图必须先通过客户端器件标准化核验、一致性保存与 sch_Drc 0 errors 才可进入 PCB；同页信号优先直接正交连线或由引擎自动生成简洁蓝色网络标签（NetLabel），严禁在单页原理图滥用跨页红菱形 NetPort；",
   "电容耐压遵循 MLCC 直流偏置降额（陶瓷电容耐压 >= 1.5–2× 工作电压，5V 轨选 >=10V/16V，12V 轨选 >=25V）；",
-  "复位/使能/引导（EN/NRST/BOOT/CC）与芯片未用数字输入不得悬空；USB-C Sink 必配独立 5.1kΩ CC1/CC2 下拉与靠近接口的 ESD；",
-  "同步 vs 异步开关电源须核对 datasheet/description（如 TPS54202/TPS54302 同步降压无需外置续流肖特基），FB 分压按真实 Vref 核算。"
+  "复位/使能/引导（EN/NRST/BOOT/CC）与芯片未用数字输入不得悬空；同步 vs 异步开关电源须核对 datasheet/description，FB 分压按真实 Vref 核算。"
 ];
 
 export const POWER_PCB_DESIGN_RULES: readonly string[] = [
@@ -62,6 +62,7 @@ export function formatDesignRules(domain: EdaDesignRuleDomain): string {
 export const COMPACT_EDA_DESIGN_CONSTRAINTS =
   "【硬件工程硬约束】" +
   "标准化与省Token：DesignSpec 器件仅填真实立创 lcsc 编号即自动按持久化缓存回源注入引脚/焊盘（勿手贴 customPins/customPads），原理图须先过客户端器件标准化/保存/DRC 0 errors 才进 PCB；" +
-  "电源类：左入右出板边端子、热回路(Cin/IC/SW/BOOT/L1)最小化、SW 够载流不过大、FB 凯尔文采样远离 SW>=40mil、1oz 线宽参考(信号8-10/1A>=16/2A>=28mil)、MLCC 耐压>=1.5-2×工作电压、分压上拉在上/下拉在下；" +
+  "紧凑原理图美学：单模块紧凑居中于 A4 核心区（宽 450-700、高 250-380，禁散落四角），主功率链左→右内联串联（输入/TVS→Cin→IC→L1→Cout→FB分压→LED→输出），电容/分压/LED 竖直摆放（上拉/限流电阻在上）且底脚共 Y 共享水平 GND 总线，同页用直连导线或简洁网络标签（无红菱形端口）；" +
+  "电源类PCB：左入右出板边端子、热回路(Cin/IC/SW/BOOT/L1)最小化、SW 够载流不过大、FB 凯尔文采样远离 SW>=40mil、1oz 线宽参考(信号8-10/1A>=16/2A>=28mil)、MLCC 耐压>=1.5-2×工作电压；" +
   "信号类：每电源脚就近 100nF 去耦、USB 90Ω 等长差分不跨地分割、ESD 过焊盘不留 Stub、晶振紧靠 MCU 且下方禁走高速线、高速换层配伴随 GND 过孔；" +
-  "规则与布线铺铜：布线前用 eda_pcb_rules 配网类规则，重布设 clearExisting=true，QFN/细间距可用 fanoutFinePitch=true 或 strategy='client_ultrafast'，局部查线用 eda_geometry_query(detail='routing')，铺铜按需选 padConnection='spoke'/'direct' 与 multiLayerPadConnection='direct'（preserveSilos=false）。";
+  "规则与布线铺铜：布线前用 eda_pcb_rules 配网类规则（规则含过孔尺寸自动同步至布线器），重布设 clearExisting=true，QFN/细间距可用 fanoutFinePitch=true 或 strategy='client_ultrafast'，局部查线用 eda_geometry_query(detail='routing')，铺铜按需选 padConnection='spoke'/'direct' 与 multiLayerPadConnection='direct'（preserveSilos=false）。";

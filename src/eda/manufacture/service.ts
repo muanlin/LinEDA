@@ -49,11 +49,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 const WAIT_LIST_HELPER = `
 async function waitList(fn) {
-  for (let i = 0; i < 15; i++) {
+  for (let i = 0; i < 35; i++) {
     await eda.dmt_Project.waitForReady().catch(() => {});
     const arr = await fn().catch(() => []);
     if (Array.isArray(arr) && arr.length > 0) return arr;
-    await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, 300));
   }
   return [];
 }
@@ -64,7 +64,10 @@ async function openAndActivateDoc(uuid, expectedDocType) {
     if (tabId) {
       lastTabId = tabId;
       if (typeof eda.dmt_EditorControl.waitForDocumentReady === "function") {
-        await eda.dmt_EditorControl.waitForDocumentReady(tabId).catch(() => {});
+        await Promise.race([
+          eda.dmt_EditorControl.waitForDocumentReady(tabId).catch(() => {}),
+          new Promise((r) => setTimeout(r, 15_000))
+        ]);
       }
     }
     await new Promise((r) => setTimeout(r, 400));
@@ -1230,10 +1233,14 @@ export function createEdaManufactureService(
         }
         const nextClearance = req.clearanceMil ?? prev?.clearanceMil;
         const nextEdge = req.boardEdgeClearanceMil ?? prev?.boardEdgeMarginMil;
+        const nextViaHole = req.viaRule?.holeDefaultMil ?? req.viaRule?.holeMinMil ?? prev?.viaHoleMil;
+        const nextViaOuter = req.viaRule?.outerDefaultMil ?? req.viaRule?.outerMinMil ?? prev?.viaDiameterMil;
         routeOptionsByProject.set(resolvedKey, {
           ...(Object.keys(netTrackWidthsMil).length > 0 ? { netTrackWidthsMil } : {}),
           ...(typeof nextClearance === "number" ? { clearanceMil: nextClearance } : {}),
-          ...(typeof nextEdge === "number" ? { boardEdgeMarginMil: nextEdge } : {})
+          ...(typeof nextEdge === "number" ? { boardEdgeMarginMil: nextEdge } : {}),
+          ...(typeof nextViaHole === "number" ? { viaHoleMil: nextViaHole } : {}),
+          ...(typeof nextViaOuter === "number" ? { viaDiameterMil: nextViaOuter } : {})
         });
       }
 

@@ -64,16 +64,16 @@ function findSheetTarget(
   return found;
 }
 
-function findComponentIdByRef(
+function findComponentByRef(
   doc: LoadedSheetFile["mainDoc"] | LoadedPcbFile["mainDoc"],
   ref: string
-): { readonly id: string; readonly locked: boolean } {
+): { readonly id: string; readonly locked: boolean; readonly body: Readonly<Record<string, unknown>> } {
   const attrIndex = buildAttrIndex(doc);
   for (const rec of doc.activeList) {
     if (rec.type !== "COMPONENT") continue;
     const designator = getAttrString(attrIndex, rec.id, "Designator");
     if (designator === ref) {
-      return { id: rec.id, locked: rec.body["locked"] === true };
+      return { id: rec.id, locked: rec.body["locked"] === true, body: rec.body };
     }
   }
   throw new Error(`未找到位号为 '${ref}' 的器件记录`);
@@ -124,38 +124,52 @@ export async function applyEprj3Patch(
   };
 
   const warnings: string[] = [];
+  // 记录同批次内已被更新过的完整 body，确保同一记录被多次增量修改时仍始终写出完整对象（嘉立创客户端压缩回放为全量替换而非浅合并）
+  const latestBodyByKey = new Map<string, Record<string, unknown>>();
+  const getMergedBaseBody = (
+    relPath: string,
+    id: string,
+    originalBody: Readonly<Record<string, unknown>>
+  ): Record<string, unknown> => {
+    const key = `${relPath}::${id}`;
+    const prev = latestBodyByKey.get(key);
+    return prev ? { ...prev } : { ...originalBody };
+  };
+  const rememberBody = (relPath: string, id: string, nextBody: Record<string, unknown>): void => {
+    latestBodyByKey.set(`${relPath}::${id}`, nextBody);
+  };
 
   for (const op of operations) {
     switch (op.op) {
       case "move_pcb_component": {
         const pcb = findPcbTarget(project.pcbs, op.pcbName);
-        const comp = findComponentIdByRef(pcb.mainDoc, op.ref);
+        const comp = findComponentByRef(pcb.mainDoc, op.ref);
         if (comp.locked && !op.allowMoveLocked) {
           throw new Error(
             `器件 '${op.ref}' 已被锁定（locked: true），禁止静默移动；如确需移动请显式设置 allowMoveLocked: true`
           );
         }
-        const patchBody: Record<string, unknown> = {
-          x: roundCoord(op.xMil),
-          y: roundCoord(op.yMil)
-        };
+        const patchBody = getMergedBaseBody(pcb.relPath, comp.id, comp.body);
+        patchBody["x"] = roundCoord(op.xMil);
+        patchBody["y"] = roundCoord(op.yMil);
         if (op.angle !== undefined) {
           patchBody["angle"] = roundCoord(op.angle);
         }
+        rememberBody(pcb.relPath, comp.id, patchBody);
         queueAppend(pcb, { type: "COMPONENT", id: comp.id, body: patchBody });
         break;
       }
 
       case "move_sch_component": {
         const sheet = findSheetTarget(project.sheets, op.sheetPath);
-        const comp = findComponentIdByRef(sheet.mainDoc, op.ref);
-        const patchBody: Record<string, unknown> = {
-          x: roundCoord(op.x),
-          y: roundCoord(op.y)
-        };
+        const comp = findComponentByRef(sheet.mainDoc, op.ref);
+        const patchBody = getMergedBaseBody(sheet.relPath, comp.id, comp.body);
+        patchBody["x"] = roundCoord(op.x);
+        patchBody["y"] = roundCoord(op.y);
         if (op.rotation !== undefined) {
           patchBody["rotation"] = roundCoord(op.rotation);
         }
+        rememberBody(sheet.relPath, comp.id, patchBody);
         queueAppend(sheet, { type: "COMPONENT", id: comp.id, body: patchBody });
         break;
       }
@@ -214,14 +228,17 @@ export async function applyEprj3Patch(
         if (!target) {
           throw new Error(`未找到目标文件 '${op.fileRelPath}'`);
         }
-        const comp = findComponentIdByRef(target.mainDoc, op.ref);
+        const comp = findComponentByRef(target.mainDoc, op.ref);
         const attrIndex = buildAttrIndex(target.mainDoc);
         const existingAttr = attrIndex.get(comp.id)?.get(op.key);
         if (existingAttr) {
+          const mergedAttrBody = getMergedBaseBody(target.relPath, existingAttr.id, existingAttr.body);
+          mergedAttrBody["value"] = op.value;
+          rememberBody(target.relPath, existingAttr.id, mergedAttrBody);
           queueAppend(target, {
             type: "ATTR",
             id: existingAttr.id,
-            body: { value: op.value }
+            body: mergedAttrBody
           });
         } else {
           queueAppend(target, {
@@ -245,12 +262,14 @@ export async function applyEprj3Patch(
         if (!target) {
           throw new Error(`未找到目标文件 '${op.fileRelPath}'`);
         }
-        if (!target.mainDoc.activeRecords.has(op.recordId)) {
+        const existingRecord = target.mainDoc.activeRecords.get(op.recordId);
+        if (!existingRecord) {
           warnings.push(`文件 '${op.fileRelPath}' 中记录 '${op.recordId}' 不存在或已被删除，已跳过`);
           break;
         }
+        // 强制使用原记录真实类型（如 LINE / VIA / COMPONENT），防止 LLM 传入小写别名 track/via 污染 .epcb2 墓碑记录
         queueAppend(target, {
-          type: op.recordType,
+          type: existingRecord.type,
           id: op.recordId,
           body: null
         });

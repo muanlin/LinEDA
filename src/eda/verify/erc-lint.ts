@@ -328,8 +328,38 @@ export function runErcAndLint(
       }
     }
 
-    // E004: 检查悬空导线端点
+    // 嘉立创专业版同页原生 NetLabel 语义：同页两条及以上分立导线携带相同显式网络名（非 $1N* 匿名网）时，
+    // 它们在同页电气连通（跨页仍须显式 NetPort/Power 旗标，E005 边界不变），且已接引脚的标签短线自由端不视为悬空导线。
+    const sheetPinRootsBeforeNameMerge = new Set<string>(sheetPins.map((p) => uf.find(p.nodeKey)));
+    const sheetGeoRootsByExplicitNet = new Map<string, Set<string>>();
+    const firstNodeByExplicitNet = new Map<string, string>();
     for (const seg of flatSegs) {
+      const name = seg.netName?.trim();
+      if (!name || /^\$\d+N\d+$/i.test(name)) continue;
+      const k1 = ptKey(sheet.relPath, seg.x1, seg.y1);
+      const geoRoot = uf.find(k1);
+      const set = sheetGeoRootsByExplicitNet.get(name) ?? new Set<string>();
+      set.add(geoRoot);
+      sheetGeoRootsByExplicitNet.set(name, set);
+      if (!firstNodeByExplicitNet.has(name)) {
+        firstNodeByExplicitNet.set(name, k1);
+      }
+    }
+    const pairedSameSheetLabelNets = new Set<string>();
+    for (const [name, roots] of sheetGeoRootsByExplicitNet.entries()) {
+      if (roots.size >= 2) {
+        pairedSameSheetLabelNets.add(name);
+      }
+    }
+
+    // E004: 检查悬空导线端点（先于同名合并检查几何根是否真正连到引脚，防止孤立漂浮线段绕过 E004）
+    for (const seg of flatSegs) {
+      const segName = seg.netName?.trim();
+      const segGeoRoot = uf.find(ptKey(sheet.relPath, seg.x1, seg.y1));
+      const isValidSameSheetNetLabelStub =
+        Boolean(segName) &&
+        pairedSameSheetLabelNets.has(segName!) &&
+        sheetPinRootsBeforeNameMerge.has(segGeoRoot);
       for (const [ex, ey] of [
         [seg.x1, seg.y1],
         [seg.x2, seg.y2]
@@ -342,7 +372,7 @@ export function runErcAndLint(
         const hitsFlag = specialComps.some(
           (f) => Math.hypot(f.origin.x - ex, f.origin.y - ey) <= SCH_SNAP_EPS
         );
-        if (!hitsPin && !hitsFlag) {
+        if (!hitsPin && !hitsFlag && !isValidSameSheetNetLabelStub) {
           ercFindings.push({
             gate: "erc",
             code: "E004",
@@ -352,6 +382,17 @@ export function runErcAndLint(
             objects: [seg.wireId, ...(seg.netName ? [seg.netName] : [])],
             fixHint: `请将导线端点 (${ex}, ${ey}) 吸附到真实引脚、节点或电源/端口坐标上`
           });
+        }
+      }
+    }
+
+    // 合并同页显式同名 NetLabel 导线连通分量（仅限同页，确保 E002 / N002 与嘉立创真实网表引擎完全一致）
+    for (const name of pairedSameSheetLabelNets) {
+      const anchor = firstNodeByExplicitNet.get(name);
+      if (!anchor) continue;
+      for (const seg of flatSegs) {
+        if (seg.netName?.trim() === name) {
+          uf.union(anchor, ptKey(sheet.relPath, seg.x1, seg.y1));
         }
       }
     }

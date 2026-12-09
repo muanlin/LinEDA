@@ -142,6 +142,82 @@ await new Promise((r) => setTimeout(r, 500));
 return out;
 `;
 
+const ADD_NETLABELS_SCRIPT = `
+${READY_HELPER}
+const plan = __CLI__.args.plan;
+const schs = await schsOf();
+const pages = await pagesOf();
+const out = { labels: [] };
+if (!plan.labels || !plan.labels.length || !schs.length) return out;
+const projectId = schs[0].parentProjectUuid;
+const sch = schs.find((x) => x.name === plan.schematicName) || schs[0];
+const hasSourceApi = Boolean(
+  eda.sch_SourcePrimitiveAttribute &&
+    typeof eda.sch_SourcePrimitiveAttribute.addNetLabel === "function"
+);
+if (hasSourceApi) {
+  for (const lb of plan.labels) {
+    const pageName = lb.pageName || (pages[0] && pages[0].name) || "P1";
+    try {
+      const r = await eda.sch_SourcePrimitiveAttribute.addNetLabel({
+        projectId,
+        schematicName: sch.name,
+        pageName,
+        net: lb.net,
+        x: lb.x,
+        y: lb.y,
+        rotation: lb.rotation || 0,
+        mirror: false
+      });
+      const ok = !!(r && r.ok !== false);
+      out.labels.push({
+        net: lb.net,
+        ok,
+        id: r && r.value && r.value.primitiveId,
+        ...(ok ? {} : { error: r && r.error ? String(r.error.message || r.error) : "addNetLabel failed" })
+      });
+    } catch (e) {
+      out.labels.push({ net: lb.net, ok: false, error: String((e && e.message) || e) });
+    }
+  }
+  if (eda.sch_SourceDocument && typeof eda.sch_SourceDocument.waitForPersistReady === "function") {
+    await eda.sch_SourceDocument.waitForPersistReady().catch(() => {});
+  }
+  await eda.sch_Document.save().catch(() => {});
+  await new Promise((r) => setTimeout(r, 400));
+  return out;
+}
+if (!eda.sch_PrimitiveAttribute || typeof eda.sch_PrimitiveAttribute.createNetLabel !== "function") {
+  throw new Error("当前嘉立创EDA客户端未暴露 addNetLabel / createNetLabel API");
+}
+const byPage = new Map();
+for (const lb of plan.labels) {
+  const k = lb.pageName || (pages[0] && pages[0].name) || "P1";
+  if (!byPage.has(k)) byPage.set(k, []);
+  byPage.get(k).push(lb);
+}
+for (const [pageName, items] of byPage) {
+  const page = pages.find((p) => p.name === pageName) || pages[0];
+  if (!page) continue;
+  const tabId = await eda.dmt_EditorControl.openDocument(page.uuid);
+  if (tabId && typeof eda.dmt_EditorControl.waitForDocumentReady === "function") {
+    await eda.dmt_EditorControl.waitForDocumentReady(tabId).catch(() => {});
+  }
+  await new Promise((r) => setTimeout(r, 500));
+  for (const lb of items) {
+    try {
+      const created = await eda.sch_PrimitiveAttribute.createNetLabel(lb.x, lb.y, lb.net);
+      out.labels.push({ net: lb.net, ok: Boolean(created) });
+    } catch (e) {
+      out.labels.push({ net: lb.net, ok: false, error: String((e && e.message) || e) });
+    }
+  }
+  await eda.sch_Document.save().catch(() => {});
+  await new Promise((r) => setTimeout(r, 400));
+}
+return out;
+`;
+
 const ADD_NETPORTS_SCRIPT = `
 ${READY_HELPER}
 const plan = __CLI__.args.plan;
@@ -175,6 +251,12 @@ for (const [pageName, items] of byPage) {
         pt.rotation || 0,
         false
       );
+      if (created && typeof created.setState_Name === "function") {
+        try {
+          created.setState_Name(pt.net);
+          if (typeof created.done === "function") await created.done();
+        } catch {}
+      }
       const id =
         created && typeof created.getState_PrimitiveId === "function"
           ? created.getState_PrimitiveId()
@@ -810,7 +892,9 @@ export async function instantiateDesignInClient(params: {
     };
   });
 
-  // 构造 Power/Ground 旗标计划与官方 NetPort 计划（均由 Session 1 客户端原生 API 实例化，零离线伪造 Device 记录）
+  // 构造 Power/Ground 旗标、单页简洁网络标签（NetLabel）与跨页官方网络端口（NetPort）计划：
+  // - 同页信号跳线一律用原生 addNetLabel（紧凑蓝色网络标签，杜绝单页原理图出现突兀的红色菱形 NetPort）
+  // - 仅多图页跨页网络才使用 createNetPort（并同步显式设置名称可见）
   const flagItems = (spec.sch.flags ?? [])
     .filter((f) => f.kind !== "port")
     .map((f) => ({
@@ -822,16 +906,55 @@ export async function instantiateDesignInClient(params: {
       rotation: roundCoord(f.rotation ?? 0, 2)
     }));
 
-  const portItems = (spec.sch.flags ?? [])
-    .filter((f) => f.kind === "port")
-    .map((f) => ({
-      pageName: f.sheet ?? defaultSheet,
-      direction: "BI",
-      net: f.net,
-      x: roundCoord(f.x, 2),
-      y: roundCoord(f.y, 2),
-      rotation: roundCoord(f.rotation ?? 0, 2)
-    }));
+  const rawPortFlags = (spec.sch.flags ?? []).filter((f) => f.kind === "port");
+  const pagesByPortNet = new Map<string, Set<string>>();
+  for (const f of rawPortFlags) {
+    const pName = f.sheet ?? defaultSheet;
+    let set = pagesByPortNet.get(f.net);
+    if (!set) {
+      set = new Set<string>();
+      pagesByPortNet.set(f.net, set);
+    }
+    set.add(pName);
+  }
+  const hasMultiSheets = (spec.sheets?.length ?? 1) > 1;
+  const netLabelItems: {
+    readonly pageName: string;
+    readonly net: string;
+    readonly x: number;
+    readonly y: number;
+    readonly rotation: number;
+  }[] = [];
+  const portItems: {
+    readonly pageName: string;
+    readonly direction: "BI";
+    readonly net: string;
+    readonly x: number;
+    readonly y: number;
+    readonly rotation: number;
+  }[] = [];
+  for (const f of rawPortFlags) {
+    const pageName = f.sheet ?? defaultSheet;
+    const isCrossSheetPort = hasMultiSheets && (pagesByPortNet.get(f.net)?.size ?? 0) > 1;
+    if (isCrossSheetPort) {
+      portItems.push({
+        pageName,
+        direction: "BI",
+        net: f.net,
+        x: roundCoord(f.x, 2),
+        y: roundCoord(f.y, 2),
+        rotation: roundCoord(f.rotation ?? 0, 2)
+      });
+    } else {
+      netLabelItems.push({
+        pageName,
+        net: f.net,
+        x: roundCoord(f.x, 2),
+        y: roundCoord(f.y, 2),
+        rotation: 0
+      });
+    }
+  }
 
   // 按页对同网导线进行端点连通分量划分：
   // - 连通分量已接同网 Power/Ground/Port 旗标 -> 所有导线隐藏标签（不传 net，依靠旗标自动继承网络，杜绝重复打印）
@@ -1052,12 +1175,28 @@ export async function instantiateDesignInClient(params: {
     }
   }
 
+  const wireTouchesNetLabel = (w: {
+    readonly pageName: string;
+    readonly net?: string | undefined;
+    readonly points: readonly (readonly [number, number])[];
+  }): boolean => {
+    if (!w.net || netLabelItems.length === 0) return false;
+    return netLabelItems.some(
+      (lb) =>
+        lb.pageName === w.pageName &&
+        lb.net === w.net &&
+        w.points.some(([px, py]) => Math.hypot(lb.x - px, lb.y - py) <= 0.5)
+    );
+  };
+
   const wireItems = validWires.map((w, i) => {
     const root = findWire(i);
+    const hasOwnNetLabel = wireTouchesNetLabel(w);
     const hideLabel = !w.net || compHasFlag.has(root) || bestLabelWireByComp.get(root) !== i;
     return {
       pageName: w.pageName,
-      ...(w.net ? { net: w.net } : {}),
+      // 若短导线端点已由官方 addNetLabel 绑定同一网络名，则导线本身不再重复传 net，彻底消除 SW2SW2 双重文字重叠
+      ...(w.net && !hasOwnNetLabel ? { net: w.net } : {}),
       hideLabel,
       points: w.points
     };
@@ -1252,6 +1391,29 @@ export async function instantiateDesignInClient(params: {
       }
     }
     notes.push(`Session 1 已绘制 ${wireItems.length} 条端点对齐原理图导线并保存`);
+
+    // 必须在导线落盘之后再放置官方 NetLabel，确保嘉立创网表引擎将 _NETLABEL_ 精确吸附绑定到对应导线（杜绝 $1N* 匿名网）
+    for (const chunk of chunkByJsonSize(netLabelItems, 9000)) {
+      const res = await cli.invokeSession(session.sessionId, ADD_NETLABELS_SCRIPT, {
+        args: { plan: { schematicName: skeleton.schematicTitle, labels: chunk } },
+        timeoutMs: 120_000
+      });
+      if (!res.ok) {
+        throw new Error(`Session 1 放置官方网络标签失败: ${res.error?.message ?? "unknown"}`);
+      }
+      const val = isPlainRecord(res.value) ? res.value : undefined;
+      const labels = Array.isArray(val?.["labels"]) ? val["labels"] : [];
+      const failed = labels.filter((l) => isPlainRecord(l) && l["ok"] === false);
+      if (failed.length > 0) {
+        const msg = failed
+          .map((f) => `${String((f as Record<string, unknown>)["net"])}: ${String((f as Record<string, unknown>)["error"] ?? "failed")}`)
+          .join("; ");
+        throw new Error(`Session 1 部分官方网络标签放置失败: ${msg}`);
+      }
+    }
+    if (netLabelItems.length > 0) {
+      notes.push(`Session 1 已通过官方 addNetLabel 放置 ${netLabelItems.length} 个简洁同页网络标签（无冗余菱形端口）`);
+    }
   });
 
   // 3.5 Session 1 后置确定性磁盘修饰（Session 2 打开前生效）：

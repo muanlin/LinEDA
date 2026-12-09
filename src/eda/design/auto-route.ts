@@ -43,6 +43,10 @@ export interface AutoRoutePcbOptions {
   readonly clearanceMil?: number | undefined;
   /** 铜元素距板边安全距离（mil，默认 13，最低 12） */
   readonly boardEdgeMarginMil?: number | undefined;
+  /** 过孔钻孔直径（mil，默认 12，同步自 eda_pcb_rules.viaRule） */
+  readonly viaHoleMil?: number | undefined;
+  /** 过孔外径（mil，默认 24，满足嘉立创 JLCPCB Capability 最小 24 mil 外径，同步自 eda_pcb_rules.viaRule） */
+  readonly viaDiameterMil?: number | undefined;
 }
 
 export interface AutoRoutePcbResult {
@@ -63,8 +67,7 @@ const BOOT_NET_RE = /^(boot|bst|btst)(_[a-z0-9]+|\d*)$/i;
 const THERMAL_PAD_NUM_RE = /^(ep|pad|thermal|gnd_pad|0|9|17|25|33)$/i;
 
 const VIA_HOLE_MIL = 12;
-const VIA_DIAMETER_MIL = 22.5; // 焊环 5.25 mil > D009 最小 5 mil
-const VIA_RADIUS_MIL = VIA_DIAMETER_MIL / 2;
+const VIA_DIAMETER_MIL = 24; // 焊环 6 mil > D009 最小 5 mil，且原生满足嘉立创 JLCPCB Capability 最小 24 mil 过孔外径
 const CLEARANCE_MIL = 6.5; // 严格高于 D002 / D010 默认 6 mil
 const HOLE_CLEARANCE_MIL = 13.5; // 严格高于嘉立创EDA原生 otherClearance 钻孔间距（0.3 mm = 11.811 mil）
 const EDGE_MARGIN_MIL = 13; // 严格高于 D003 默认 12 mil
@@ -287,6 +290,12 @@ export function autoRoutePcbGeometry(
 ): AutoRoutePcbResult {
   const effectiveClearanceMil = Math.max(CLEARANCE_MIL, options?.clearanceMil ?? CLEARANCE_MIL);
   const effectiveEdgeMarginMil = Math.max(EDGE_MARGIN_MIL, options?.boardEdgeMarginMil ?? EDGE_MARGIN_MIL);
+  const effectiveViaHoleMil = Math.max(8, options?.viaHoleMil ?? VIA_HOLE_MIL);
+  const effectiveViaDiameterMil = Math.max(
+    effectiveViaHoleMil + 10,
+    options?.viaDiameterMil ?? VIA_DIAMETER_MIL
+  );
+  const effectiveViaRadiusMil = effectiveViaDiameterMil / 2;
   const netRuleMap = new Map<string, { readonly defaultMil: number; readonly minMil: number }>();
   if (options?.netTrackWidthsMil) {
     for (const [netKey, spec] of Object.entries(options.netTrackWidthsMil)) {
@@ -354,10 +363,10 @@ export function autoRoutePcbGeometry(
 
   const isViaClear = (net: string, vx: number, vy: number, allowThermalSmdPad = false): boolean => {
     if (
-      vx - VIA_RADIUS_MIL < outline.minX + effectiveEdgeMarginMil ||
-      vx + VIA_RADIUS_MIL > outline.maxX - effectiveEdgeMarginMil ||
-      vy - VIA_RADIUS_MIL < outline.minY + effectiveEdgeMarginMil ||
-      vy + VIA_RADIUS_MIL > outline.maxY - effectiveEdgeMarginMil
+      vx - effectiveViaRadiusMil < outline.minX + effectiveEdgeMarginMil ||
+      vx + effectiveViaRadiusMil > outline.maxX - effectiveEdgeMarginMil ||
+      vy - effectiveViaRadiusMil < outline.minY + effectiveEdgeMarginMil ||
+      vy + effectiveViaRadiusMil > outline.maxY - effectiveEdgeMarginMil
     ) {
       return false;
     }
@@ -366,7 +375,7 @@ export function autoRoutePcbGeometry(
       if (fp.pad.holeDiameter !== undefined && fp.pad.holeDiameter > 0) {
         const holeGap =
           Math.hypot(vx - fp.pad.pcbAt.x, vy - fp.pad.pcbAt.y) -
-          VIA_HOLE_MIL / 2 -
+          effectiveViaHoleMil / 2 -
           fp.pad.holeDiameter / 2;
         if (holeGap < HOLE_CLEARANCE_MIL) {
           return false;
@@ -384,14 +393,14 @@ export function autoRoutePcbGeometry(
         }
         continue;
       }
-      if (pointToAabbDist(vx, vy, fp.box) - VIA_RADIUS_MIL < effectiveClearanceMil) {
+      if (pointToAabbDist(vx, vy, fp.box) - effectiveViaRadiusMil < effectiveClearanceMil) {
         return false;
       }
     }
     for (const trk of allCurrentTracks()) {
       if (trk.net === net) continue;
       const d = pointToSegmentDist(vx, vy, trk.startX, trk.startY, trk.endX, trk.endY);
-      if (d - VIA_RADIUS_MIL - trk.widthMil / 2 < effectiveClearanceMil) {
+      if (d - effectiveViaRadiusMil - trk.widthMil / 2 < effectiveClearanceMil) {
         return false;
       }
     }
@@ -399,14 +408,14 @@ export function autoRoutePcbGeometry(
       const centerDist = Math.hypot(vx - v.xMil, vy - v.yMil);
       if (v.net === net) {
         // 同网允许精确复用已有过孔坐标，禁止在钻孔净距内紧贴另打第二颗孔
-        if (centerDist > 0.5 && centerDist - VIA_HOLE_MIL / 2 - v.holeMil / 2 < HOLE_CLEARANCE_MIL) {
+        if (centerDist > 0.5 && centerDist - effectiveViaHoleMil / 2 - v.holeMil / 2 < HOLE_CLEARANCE_MIL) {
           return false;
         }
         continue;
       }
       if (
-        centerDist - VIA_RADIUS_MIL - v.diameterMil / 2 < effectiveClearanceMil ||
-        centerDist - VIA_HOLE_MIL / 2 - v.holeMil / 2 < HOLE_CLEARANCE_MIL
+        centerDist - effectiveViaRadiusMil - v.diameterMil / 2 < effectiveClearanceMil ||
+        centerDist - effectiveViaHoleMil / 2 - v.holeMil / 2 < HOLE_CLEARANCE_MIL
       ) {
         return false;
       }
@@ -450,8 +459,8 @@ export function autoRoutePcbGeometry(
             net: gndNet,
             xMil: rx,
             yMil: ry,
-            holeMil: VIA_HOLE_MIL,
-            diameterMil: VIA_DIAMETER_MIL
+            holeMil: effectiveViaHoleMil,
+            diameterMil: effectiveViaDiameterMil
           });
           thermalViasAdded += 1;
         }
@@ -708,7 +717,7 @@ export function autoRoutePcbGeometry(
     for (const fp of allPads) {
       if (fp.net === net) {
         if (fp.pad.holeDiameter !== undefined && fp.pad.holeDiameter > 0) {
-          const holeKeepout = fp.pad.holeDiameter / 2 + VIA_HOLE_MIL / 2 + HOLE_CLEARANCE_MIL + 1;
+          const holeKeepout = fp.pad.holeDiameter / 2 + effectiveViaHoleMil / 2 + HOLE_CLEARANCE_MIL + 1;
           markRect(
             0,
             fp.pad.pcbAt.x,
@@ -728,10 +737,10 @@ export function autoRoutePcbGeometry(
       const viaInfl =
         fp.pad.holeDiameter !== undefined && fp.pad.holeDiameter > 0
           ? Math.max(
-              VIA_RADIUS_MIL + effectiveClearanceMil + 0.5,
-              fp.pad.holeDiameter / 2 + VIA_HOLE_MIL / 2 + HOLE_CLEARANCE_MIL + 1
+              effectiveViaRadiusMil + effectiveClearanceMil + 0.5,
+              fp.pad.holeDiameter / 2 + effectiveViaHoleMil / 2 + HOLE_CLEARANCE_MIL + 1
             )
-          : VIA_RADIUS_MIL + effectiveClearanceMil + 0.5;
+          : effectiveViaRadiusMil + effectiveClearanceMil + 0.5;
       if (layersInteract(1, fp.pad.layerId)) {
         markRect(0, fp.box.minX, fp.box.minY, fp.box.maxX, fp.box.maxY, infl, blocked, false);
         // 顶层异网焊盘外扩 35 mil 软避让区，防止先布线贴死相邻未布线 SMD 焊盘的出线通道
@@ -755,7 +764,7 @@ export function autoRoutePcbGeometry(
         markRect(l, x1, y1, x2, y2, step * 0.6, sameNet, false);
       } else {
         const infl = hw + trk.widthMil / 2 + effectiveClearanceMil + 0.5;
-        const viaInfl = VIA_RADIUS_MIL + trk.widthMil / 2 + effectiveClearanceMil + 0.5;
+        const viaInfl = effectiveViaRadiusMil + trk.widthMil / 2 + effectiveClearanceMil + 0.5;
         markRect(l, x1, y1, x2, y2, infl, blocked, false);
         markRect(0, x1, y1, x2, y2, viaInfl, viaBlocked, true);
       }
@@ -763,7 +772,7 @@ export function autoRoutePcbGeometry(
 
     // 3. 已有过孔阻塞（异网阻走线与过孔；同网禁止在钻孔净距内另打紧贴过孔，仅允许精确复用同一点）
     for (const v of allCurrentVias()) {
-      const holeKeepout = v.holeMil / 2 + VIA_HOLE_MIL / 2 + HOLE_CLEARANCE_MIL + 1;
+      const holeKeepout = v.holeMil / 2 + effectiveViaHoleMil / 2 + HOLE_CLEARANCE_MIL + 1;
       if (v.net === net) {
         markRect(0, v.xMil, v.yMil, v.xMil, v.yMil, holeKeepout, viaBlocked, true);
         const exactIx = Math.round((v.xMil - minGx) / step);
@@ -781,7 +790,7 @@ export function autoRoutePcbGeometry(
       }
       const r = v.diameterMil / 2;
       const infl = hw + r + effectiveClearanceMil + 0.5;
-      const viaInfl = Math.max(VIA_RADIUS_MIL + r + effectiveClearanceMil + 0.5, holeKeepout);
+      const viaInfl = Math.max(effectiveViaRadiusMil + r + effectiveClearanceMil + 0.5, holeKeepout);
       markRect(0, v.xMil, v.yMil, v.xMil, v.yMil, infl, blocked, false);
       markRect(1, v.xMil, v.yMil, v.xMil, v.yMil, infl, blocked, false);
       markRect(0, v.xMil, v.yMil, v.xMil, v.yMil, viaInfl, viaBlocked, true);
@@ -793,8 +802,8 @@ export function autoRoutePcbGeometry(
       const yTrackBad =
         y - hw < outline.minY + effectiveEdgeMarginMil || y + hw > outline.maxY - effectiveEdgeMarginMil;
       const yViaBad =
-        y - VIA_RADIUS_MIL < outline.minY + effectiveEdgeMarginMil ||
-        y + VIA_RADIUS_MIL > outline.maxY - effectiveEdgeMarginMil;
+        y - effectiveViaRadiusMil < outline.minY + effectiveEdgeMarginMil ||
+        y + effectiveViaRadiusMil > outline.maxY - effectiveEdgeMarginMil;
       for (let ix = 0; ix < nx; ix += 1) {
         const x = coordX(ix);
         if (
@@ -807,8 +816,8 @@ export function autoRoutePcbGeometry(
         }
         if (
           yViaBad ||
-          x - VIA_RADIUS_MIL < outline.minX + effectiveEdgeMarginMil ||
-          x + VIA_RADIUS_MIL > outline.maxX - effectiveEdgeMarginMil
+          x - effectiveViaRadiusMil < outline.minX + effectiveEdgeMarginMil ||
+          x + effectiveViaRadiusMil > outline.maxX - effectiveEdgeMarginMil
         ) {
           viaBlocked[iy * nx + ix] = 1;
         }
@@ -1005,8 +1014,8 @@ export function autoRoutePcbGeometry(
           net,
           xMil: roundCoord(x, 2),
           yMil: roundCoord(y, 2),
-          holeMil: VIA_HOLE_MIL,
-          diameterMil: VIA_DIAMETER_MIL
+          holeMil: effectiveViaHoleMil,
+          diameterMil: effectiveViaDiameterMil
         });
         segLayer = l;
         runStartX = x;

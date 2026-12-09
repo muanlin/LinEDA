@@ -39,8 +39,14 @@ import { loadEprj3Project } from "../../src/eda/eprj3/project-loader.ts";
 import { asPcbMil, pcbPoint, sheetPoint } from "../../src/eda/eprj3/units.ts";
 import { runLocalDrcGate } from "../../src/eda/verify/local-drc.ts";
 import { runErcAndLint } from "../../src/eda/verify/erc-lint.ts";
+import { runFormatGate } from "../../src/eda/verify/format-gate.ts";
 import { createEdaManufactureService } from "../../src/eda/manufacture/service.ts";
 import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
+import { applyEprj3Patch } from "../../src/eda/eprj3/patcher.ts";
+import { autoWireSchematic } from "../../src/eda/design/auto-wire.ts";
+import { autoRoutePcbGeometry } from "../../src/eda/design/auto-route.ts";
+import { extractProjectGeometry } from "../../src/eda/eprj3/geometry.ts";
+import { serializeV3LogRecord } from "../../src/eda/eprj3/log-codec.ts";
 import { createEdaEprj3Plugin } from "../../src/plugins/eda-eprj3.ts";
 import { createModeManagerPlugin } from "../../src/plugins/mode-manager.ts";
 import { createModePolicyPlugin } from "../../src/plugins/policy-mode.ts";
@@ -139,6 +145,7 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
         pcb: { place: [{ ref: "R1", xMil: 500, yMil: 500 }] }
       };
 
+      let sawAddNetLabel = false;
       let sawCreateNetPort = false;
       let sawImportChanges = false;
       let sid = 0;
@@ -168,6 +175,10 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
           }
           if (code.includes("addNetFlag")) {
             return { ok: true, value: { flags: [{ net: "GND", ok: true }] } };
+          }
+          if (code.includes("addNetLabel")) {
+            sawAddNetLabel = true;
+            return { ok: true, value: { labels: [{ net: "FB_NODE", ok: true, id: "lbl1" }] } };
           }
           if (code.includes("createNetPort")) {
             sawCreateNetPort = true;
@@ -204,7 +215,7 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
         clearCache: () => {}
       };
 
-      // Case A: 原理图保存失败 -> 必须抛错并阻断 importChanges
+      // Case A: 原理图保存失败 -> 必须抛错并阻断 importChanges；单页 port 走 addNetLabel（无红菱形）
       await assert.rejects(
         () =>
           instantiateDesignInClient({
@@ -216,7 +227,8 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
           }),
         /原理图客户端保存失败，已阻断进入 PCB 阶段/
       );
-      assert.equal(sawCreateNetPort, true, "Session 1 必须调用官方 createNetPort");
+      assert.equal(sawAddNetLabel, true, "单页原理图信号跳线必须使用官方 addNetLabel（简洁蓝色网络标签）");
+      assert.equal(sawCreateNetPort, false, "单页原理图禁止使用红色菱形 createNetPort");
       assert.equal(sawImportChanges, false, "原理图门禁未通过时绝不可调用 importChanges");
 
       // Case B: 存在未标准化元件 -> 必须阻断
@@ -1177,6 +1189,246 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
       assert.ok(chunkCalls.length >= 1, "chunkId 项目必须通过分片脚本拉取");
       const chunkText = await readFile(join(dir, "chunk-out", "board_3d.step"), "utf-8");
       assert.equal(chunkText, "ISO-10303-21;CHUNKED-STEP-BODY-END;");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("13. patcher.ts 增量移动/改属性必须写回完整合并对象，delete_record 强制使用原记录真实类型（防小写 track/via 污染）", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lineda-patch-fullbody-"));
+    try {
+      const spec: DesignSpec = {
+        projectName: "PatchIntegrityTest",
+        board: { widthMm: 30, heightMm: 20, layers: 2 },
+        components: [{ ref: "R1", value: "10k", symbol: "RES", footprint: "R0603" }],
+        nets: { SIG: ["R1.1"], GND: ["R1.2"] },
+        sch: { place: [{ ref: "R1", x: 100, y: 200 }], wires: [], flags: [] },
+        pcb: {
+          place: [{ ref: "R1", xMil: 500, yMil: 400 }],
+          tracks: [{ net: "SIG", layer: "top", widthMil: 10, points: [[500, 400], [600, 400]] }],
+          vias: [{ net: "GND", xMil: 650, yMil: 450, holeMil: 12, diameterMil: 24 }]
+        }
+      };
+      await buildEprj3Project(dir, spec, { projectDir: "PatchIntegrityTest", overwrite: true });
+      const eprj3 = createEprj3EngineService(dir);
+      const geomBefore = await eprj3.queryGeometry("PatchIntegrityTest");
+      const pcb = geomBefore.pcbs[0]!;
+      const sheet = geomBefore.sheets[0]!;
+      const trackId = pcb.tracks[0]!.recordId;
+      const viaId = pcb.vias[0]!.recordId;
+
+      await applyEprj3Patch(dir, "PatchIntegrityTest", [
+        { op: "move_pcb_component", ref: "R1", xMil: 720, yMil: 520, angle: 90 },
+        { op: "move_sch_component", ref: "R1", x: 150, y: 250, rotation: 90 },
+        { op: "update_attr", fileRelPath: sheet.relPath, ref: "R1", key: "Value", value: "4.7k" },
+        // 故意传入 LLM 常见的小写别名 track / via，验证 patcher 强制归一为 LINE / VIA
+        { op: "delete_record", fileRelPath: pcb.relPath, recordType: "track", recordId: trackId },
+        { op: "delete_record", fileRelPath: pcb.relPath, recordType: "via", recordId: viaId }
+      ]);
+
+      const rawPcb = await readFile(join(dir, "PatchIntegrityTest", pcb.relPath), "utf-8");
+      const pcbLines = rawPcb.trim().split(/\r?\n/);
+      const lastCompLine = [...pcbLines].reverse().find((l) => l.includes('"type":"COMPONENT"'));
+      assert.ok(lastCompLine, "应追加 COMPONENT 更新记录");
+      const bodyStr = lastCompLine!.slice(lastCompLine!.indexOf("||") + 2).replace(/\|$/, "");
+      const bodyObj = JSON.parse(bodyStr) as Record<string, unknown>;
+      assert.equal(bodyObj["x"], 720);
+      assert.equal(bodyObj["y"], 520);
+      assert.equal(bodyObj["angle"], 90);
+      assert.ok(bodyObj["layerId"] !== undefined, "move_pcb_component 必须保留 layerId 等原始字段，禁止残缺覆盖");
+      assert.ok(bodyObj["footprint"] !== undefined || bodyObj["attrs"] !== undefined, "move_pcb_component 必须保留封装/属性引用");
+
+      assert.ok(!rawPcb.includes('"type":"track"'), "绝不可向 .epcb2 写入小写 track 墓碑记录");
+      assert.ok(!rawPcb.includes('"type":"via"'), "绝不可向 .epcb2 写入小写 via 墓碑记录");
+      assert.ok(rawPcb.includes(`"type":"LINE"`) && rawPcb.includes(`"id":"${trackId}"`), "删走线必须写出 LINE 墓碑");
+      assert.ok(rawPcb.includes(`"type":"VIA"`) && rawPcb.includes(`"id":"${viaId}"`), "删过孔必须写出 VIA 墓碑");
+
+      const rawSch = await readFile(join(dir, "PatchIntegrityTest", sheet.relPath), "utf-8");
+      const schLines = rawSch.trim().split(/\r?\n/);
+      const lastAttrLine = [...schLines].reverse().find((l) => l.includes('"type":"ATTR"'));
+      assert.ok(lastAttrLine);
+      const attrBody = JSON.parse(lastAttrLine!.slice(lastAttrLine!.indexOf("||") + 2).replace(/\|$/, "")) as Record<string, unknown>;
+      assert.equal(attrBody["value"], "4.7k");
+      assert.ok(typeof attrBody["parentId"] === "string" && attrBody["parentId"].length > 0, "update_attr 必须保留 parentId/key");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("14. 原理图美学与布线细节优化：LED限流电阻自动竖直、IC顶脚不横穿本体拉地线、过孔默认24mil满足JLCPCB规则", () => {
+    // 1. LED 限流电阻 R5（VOUT_5V <-> LED_A）应自动竖直摆放（rotation=90/270），不再水平导致导线穿体
+    // 2. 多脚 IC 左右顶部水平脚（U1.1 & U1.15 均接 GND）不得拉直线横穿 IC 顶边
+    const spec: DesignSpec = {
+      projectName: "SchAestheticsTest",
+      board: { widthMm: 40, heightMm: 30, layers: 2 },
+      components: [
+        {
+          ref: "U1",
+          value: "IC",
+          symbol: "IC",
+          footprint: "SOIC8",
+          customPins: [
+            { number: "1", name: "PS_SYNC", x: -40, y: 20, rotation: 180, length: 10 },
+            { number: "2", name: "VOUT", x: -40, y: -20, rotation: 180, length: 10 },
+            { number: "15", name: "VSEL", x: 40, y: 20, rotation: 0, length: 10 },
+            { number: "14", name: "VIN", x: 40, y: -20, rotation: 0, length: 10 }
+          ]
+        },
+        { ref: "R5", value: "1k", symbol: "RES", footprint: "R0603" },
+        { ref: "LED1", value: "Green", symbol: "LED", footprint: "LED0603" }
+      ],
+      nets: {
+        VOUT_5V: ["U1.2", "R5.1"],
+        LED_A: ["R5.2", "LED1.1"],
+        GND: ["U1.1", "U1.15", "LED1.2"],
+        VIN: ["U1.14"]
+      },
+      sch: {
+        autoWire: true,
+        place: [
+          { ref: "U1", x: 300, y: 400, rotation: 0 },
+          { ref: "R5", x: 520, y: 420, rotation: 0 },
+          { ref: "LED1", x: 520, y: 340, rotation: 270 }
+        ],
+        wires: [],
+        flags: []
+      },
+      pcb: { place: [] }
+    };
+    const wired = autoWireSchematic(spec);
+    const r5Place = wired.sch.place.find((p) => p.ref === "R5");
+    assert.ok(r5Place && (r5Place.rotation === 90 || r5Place.rotation === 270), `R5 应自动转为竖直摆放，实际 rot=${r5Place?.rotation}`);
+
+    // 验证不存在横穿 U1 顶边 (x=260..340, y=420) 的 GND 导线
+    const crossesIcTop = wired.sch.wires.some((w) => {
+      for (let i = 0; i + 1 < w.points.length; i += 1) {
+        const [x1, y1] = w.points[i]!;
+        const [x2, y2] = w.points[i + 1]!;
+        if (Math.abs(y1 - 420) <= 1 && Math.abs(y2 - 420) <= 1) {
+          if (Math.min(x1, x2) < 300 && Math.max(x1, x2) > 300) return true;
+        }
+      }
+      return false;
+    });
+    assert.equal(crossesIcTop, false, "U1.1 与 U1.15 水平地脚不得拉直线横穿 U1 顶部本体");
+
+    // 3. autoRoutePcbGeometry 过孔默认 24mil 外径，并支持 viaDiameterMil/viaHoleMil 覆盖
+    const pcbWithEp: Eprj3PcbGeometry = {
+      pcbName: "PCB1",
+      relPath: "pcb/PCB1.epcb2",
+      outline: {
+        recordId: "out1",
+        widthMil: asPcbMil(1000),
+        heightMil: asPcbMil(800),
+        bbox: { minX: 0, minY: 0, maxX: 1000, maxY: 800 },
+        polygon: [pcbPoint(0, 0), pcbPoint(1000, 0), pcbPoint(1000, 800), pcbPoint(0, 800)]
+      },
+      components: [
+        {
+          recordId: "u1",
+          designator: "U1",
+          value: "IC",
+          footprintName: "QFN",
+          footprintUuid: "fp-qfn",
+          layerId: 1,
+          isBottomLayer: false,
+          origin: pcbPoint(500, 400),
+          angle: 0,
+          locked: false,
+          bbox: { minX: 430, minY: 330, maxX: 570, maxY: 470 },
+          pads: [
+            { padId: "p1", number: "1", layerId: 1, local: pcbPoint(-60, 0), pcbAt: pcbPoint(440, 400), width: asPcbMil(20), height: asPcbMil(10), netName: "VIN" },
+            { padId: "p2", number: "2", layerId: 1, local: pcbPoint(-60, 20), pcbAt: pcbPoint(440, 420), width: asPcbMil(20), height: asPcbMil(10), netName: "SW" },
+            { padId: "p3", number: "3", layerId: 1, local: pcbPoint(60, 0), pcbAt: pcbPoint(560, 400), width: asPcbMil(20), height: asPcbMil(10), netName: "VOUT" },
+            { padId: "p4", number: "4", layerId: 1, local: pcbPoint(60, 20), pcbAt: pcbPoint(560, 420), width: asPcbMil(20), height: asPcbMil(10), netName: "FB" },
+            { padId: "ep", number: "EP", layerId: 1, local: pcbPoint(0, 0), pcbAt: pcbPoint(500, 400), width: asPcbMil(90), height: asPcbMil(90), netName: "GND" }
+          ]
+        }
+      ],
+      tracks: [],
+      vias: [],
+      hasBottomLayerComponents: false,
+      warnings: []
+    };
+    const rDefault = autoRoutePcbGeometry(pcbWithEp);
+    assert.ok(rDefault.vias.length > 0);
+    assert.equal(rDefault.vias[0]?.diameterMil, 24, "默认过孔外径必须为 24 mil 以原生满足 JLCPCB 最小 24 mil 规则");
+    assert.equal(rDefault.vias[0]?.holeMil, 12);
+
+    const rCustom = autoRoutePcbGeometry(pcbWithEp, { viaHoleMil: 14, viaDiameterMil: 28 });
+    assert.equal(rCustom.vias[0]?.diameterMil, 28);
+    assert.equal(rCustom.vias[0]?.holeMil, 14);
+  });
+
+  it("15. 离线 geometry.ts 无缝识别原生 _NETLABEL_ 属性原子并消除 E004 假悬空告警", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lineda-netlabel-geom-"));
+    try {
+      const spec: DesignSpec = {
+        projectName: "NetLabelTest",
+        board: { widthMm: 30, heightMm: 20, layers: 2 },
+        components: [
+          { ref: "R1", value: "10k", symbol: "RES", footprint: "R0603" },
+          { ref: "R2", value: "10k", symbol: "RES", footprint: "R0603" }
+        ],
+        nets: { GND: ["R1.1", "R2.2"] },
+        sch: {
+          autoWire: false,
+          place: [
+            { ref: "R1", x: 200, y: 300, rotation: 0 },
+            { ref: "R2", x: 500, y: 300, rotation: 0 }
+          ],
+          wires: [
+            { net: "GND", points: [[160, 300], [180, 300]] },
+            { net: "GND", points: [[520, 300], [540, 300]] }
+          ],
+          flags: [
+            { kind: "ground", net: "GND", x: 160, y: 300 },
+            { kind: "ground", net: "GND", x: 540, y: 300 }
+          ]
+        },
+        pcb: { place: [{ ref: "R1", xMil: 300, yMil: 300 }, { ref: "R2", xMil: 600, yMil: 300 }] }
+      };
+      const built = await buildEprj3Project(dir, spec, { projectDir: "NetLabelTest", overwrite: true });
+      assert.equal(built.ok, true, JSON.stringify(built.plan));
+      const preLoaded = await loadEprj3Project(dir, "NetLabelTest");
+      // 模拟客户端 addNetLabel：两条无 NET 属性的短导线 + 端点上的原生 _NETLABEL_ ATTR 原子
+      const sheetPath = join(built.projectDir, preLoaded.sheets[0]!.relPath);
+      const appendLines = [
+        serializeV3LogRecord(
+          { type: "WIRE", ticket: 9001, id: "w_nl1" },
+          { line: [[220, 300, 250, 300]] }
+        ),
+        serializeV3LogRecord(
+          { type: "WIRE", ticket: 9002, id: "w_nl2" },
+          { line: [[450, 300, 480, 300]] }
+        ),
+        serializeV3LogRecord(
+          { type: "ATTR", ticket: 9003, id: "nl1" },
+          { key: "_NETLABEL_", value: "FB_SIG", x: 250, y: 300, parentId: "" }
+        ),
+        serializeV3LogRecord(
+          { type: "ATTR", ticket: 9004, id: "nl2" },
+          { key: "_NETLABEL_", value: "FB_SIG", x: 450, y: 300, parentId: "" }
+        )
+      ].join("\n");
+      const orig = await readFile(sheetPath, "utf8");
+      await writeFile(sheetPath, `${orig.trimEnd()}\n${appendLines}\n`, "utf8");
+
+      const loaded = await loadEprj3Project(dir, "NetLabelTest");
+      const geom = extractProjectGeometry(loaded);
+      const sheet = geom.sheets[0]!;
+      const portAnchors = sheet.components.filter((c) => c.kind === "port" && c.globalNet === "FB_SIG");
+      assert.equal(portAnchors.length, 2, "两个 _NETLABEL_ 应被提取为 port 网络锚点");
+      const fbWires = sheet.wires.filter((w) => w.netName === "FB_SIG");
+      assert.equal(fbWires.length, 2, "两条短导线应自动继承落在其线段上的 _NETLABEL_ 网络名");
+
+      const fmtFindings = runFormatGate(loaded, geom);
+      const f002 = fmtFindings.filter((f) => f.code === "F002");
+      assert.equal(f002.length, 0, "虚拟 _NETLABEL_ 锚点不应误报 F002 缺少嵌入符号");
+
+      const { ercFindings } = runErcAndLint(geom);
+      const e004 = ercFindings.filter((f) => f.code === "E004");
+      assert.equal(e004.length, 0, "带 _NETLABEL_ 的短导线端点不应误报 E004 悬空导线");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
