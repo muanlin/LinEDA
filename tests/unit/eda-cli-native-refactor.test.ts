@@ -19,7 +19,7 @@ import type {
   EdaLibraryDeviceGeometry,
   EdaLibraryService,
   JlcCliService
-} from "../../src/contracts/services/eda.ts";
+} from "../../src/eda/contracts/eda.ts";
 import { createJlcCliService } from "../../src/eda/cli/session-pool.ts";
 import { createEdaLibraryService } from "../../src/eda/cli/library.ts";
 import { instantiateDesignInClient } from "../../src/eda/cli/instantiator.ts";
@@ -27,12 +27,9 @@ import { buildEprj3Project } from "../../src/eda/design/project-builder.ts";
 import { validateDesignSpec } from "../../src/eda/design/spec-validator.ts";
 import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
 import { createEdaManufactureService } from "../../src/eda/manufacture/service.ts";
-import { PluginRuntime } from "../../src/runtime/plugin-runtime.ts";
-import { createModeManagerPlugin } from "../../src/plugins/mode-manager.ts";
-import { createModePolicyPlugin } from "../../src/plugins/policy-mode.ts";
-import { createToolsPlugin } from "../../src/plugins/tools.ts";
-import { createEdaEprj3Plugin } from "../../src/plugins/eda-eprj3.ts";
-import { createEdaManufacturePlugin } from "../../src/plugins/eda-manufacture.ts";
+import { startEdaTestRuntime } from "../helpers/eda-runtime.ts";
+import edaEprj3Plugin from "../../src/eda/plugins/eprj3.ts";
+import edaManufacturePlugin from "../../src/eda/plugins/manufacture.ts";
 import {
   definePlugin,
   JlcCliServiceKey,
@@ -287,7 +284,7 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
         spec: validated,
         options: { projectDir: "SixLayerNative", overwrite: true }
       });
-      assert.equal(res.ok, true, res.fallbackReason);
+      assert.equal(res.ok, true, res.ok ? undefined : res.fallbackReason);
       assert.equal(sawMirrorTrue, true, "PLACE_SYMBOLS_SCRIPT 必须透传 isMirror: true -> mirror: true");
       assert.equal(sawGroupBoxScript, true, "sch.groups 必须调用官方 SCH_SourcePrimitiveRectangle + Text");
       assert.equal(sawCopperLayers6, true, "6 层板必须在 Session 2 自动设置 copperLayers=6");
@@ -551,7 +548,6 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       assert.equal(await readFile(join(dir, "mfg-extra", "ipc_d_356a.ipc"), "utf-8"), "P  JOB");
 
       // 7. 插件工具集与 Plan/Build 策略边界验证
-      const runtime = new PluginRuntime(() => ({ info: () => {}, warn: () => {}, error: () => {} }));
       const mockCliPlugin = definePlugin({
         id: "test-mock-cli",
         version: "1.0.0",
@@ -561,13 +557,14 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
           ctx.provide(JlcCliServiceKey, mockCli);
         }
       });
-      await runtime.startAll([
-        { plugin: createModeManagerPlugin(), config: { defaultMode: "plan", defaultPermission: "allow-all" } },
-        { plugin: createModePolicyPlugin(), config: { rootDir: dir, requireApprovalInBuild: false } },
-        { plugin: createToolsPlugin(), config: {} },
+      const runtime = await startEdaTestRuntime(dir, [
+        { id: "mode-manager", config: { defaultMode: "plan", defaultPermission: "allow-all" } },
+        { id: "policy-mode", config: { rootDir: dir, requireApprovalInBuild: false } },
+        { id: "tools", config: {} }
+      ], [
         { plugin: mockCliPlugin, config: {} },
-        { plugin: createEdaEprj3Plugin(), config: { rootDir: dir } },
-        { plugin: createEdaManufacturePlugin(), config: { rootDir: dir } }
+        { plugin: edaEprj3Plugin, config: { rootDir: dir } },
+        { plugin: edaManufacturePlugin, config: { rootDir: dir } }
       ]);
 
       const policy = runtime.getService(PolicyServiceKey);
@@ -836,7 +833,6 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       assert.equal(impSes.ok, true);
 
       // 验证 eda_project_patch 自动联动官方 format validate + policy-mode 新工具权限
-      const runtime = new PluginRuntime(() => ({ info: () => {}, warn: () => {}, error: () => {} }));
       const mockCliPlugin = definePlugin({
         id: "test-mock-cli-2",
         version: "1.0.0",
@@ -846,13 +842,14 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
           ctx.provide(JlcCliServiceKey, mockCli);
         }
       });
-      await runtime.startAll([
-        { plugin: createModeManagerPlugin(), config: { defaultMode: "plan", defaultPermission: "allow-all" } },
-        { plugin: createModePolicyPlugin(), config: { rootDir: dir, requireApprovalInBuild: false } },
-        { plugin: createToolsPlugin(), config: {} },
+      const runtime = await startEdaTestRuntime(dir, [
+        { id: "mode-manager", config: { defaultMode: "plan", defaultPermission: "allow-all" } },
+        { id: "policy-mode", config: { rootDir: dir, requireApprovalInBuild: false } },
+        { id: "tools", config: {} }
+      ], [
         { plugin: mockCliPlugin, config: {} },
-        { plugin: createEdaEprj3Plugin(), config: { rootDir: dir } },
-        { plugin: createEdaManufacturePlugin(), config: { rootDir: dir } }
+        { plugin: edaEprj3Plugin, config: { rootDir: dir } },
+        { plugin: edaManufacturePlugin, config: { rootDir: dir } }
       ]);
       const policy = runtime.getService(PolicyServiceKey);
       const mode = runtime.getService(ModeServiceKey);

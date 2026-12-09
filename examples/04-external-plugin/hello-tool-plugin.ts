@@ -1,13 +1,13 @@
 /**
- * LinEDA - P8-1 独立示例外部插件
- * 仅依赖 src/sdk.ts，通过配置中的 modulePath 显式加载，无需修改 Agent 源码。
+ * LinEDA - 独立示例外部插件
+ * 仅依赖 lincode/sdk 公共契约，通过配置中的 modulePath 显式加载，无需修改应用源码。
  */
 
 import {
   PLUGIN_API_VERSION,
   ToolRegistryKey,
   type PluginDefinition
-} from "../../src/sdk.ts";
+} from "lincode/sdk";
 
 export default function createExternalHelloPlugin(): PluginDefinition {
   return {

@@ -14,7 +14,7 @@ import type {
   DesignPadSpec,
   DesignPcbPlaceSpec,
   DesignSpec
-} from "../../contracts/services/eda.ts";
+} from "../contracts/eda.ts";
 import { footprintPadToPcb, mmToMil, normalizeAngleDeg, pcbPoint, roundCoord } from "../eprj3/units.ts";
 import { resolveFootprintPads } from "./presets.ts";
 
@@ -282,6 +282,7 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
   if (!spec.pcb || !autoPlaceCfg) {
     return spec;
   }
+  const proximity = typeof autoPlaceCfg === "object" ? autoPlaceCfg.proximity ?? [] : [];
 
   const requestedMargin =
     typeof autoPlaceCfg === "object" && typeof autoPlaceCfg.marginMil === "number"
@@ -379,6 +380,7 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
   ];
 
   let bestPlacements: DesignPcbPlaceSpec[] | undefined;
+  let bestProximityDeficit = Number.POSITIVE_INFINITY;
 
   for (const [margin, gap] of attempts) {
     const usableMinX = boardMinX + margin;
@@ -504,6 +506,7 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
       comp: DesignComponentSpec,
       candPads: readonly PlacedPadInfo[],
       candRect: PlacedRect,
+      origin: { readonly xMil: number; readonly yMil: number },
       angle: number,
       target: { readonly tx: number; readonly ty: number; readonly swPads: readonly PlacedPadInfo[] },
       excludeRef?: string
@@ -512,6 +515,16 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
       const cx = (candRect.minX + candRect.maxX) / 2;
       const cy = (candRect.minY + candRect.maxY) / 2;
       let score = 0;
+
+      for (const constraint of proximity) {
+        const peer = constraint.ref === comp.ref ? constraint.nearRef :
+          constraint.nearRef === comp.ref ? constraint.ref : undefined;
+        if (!peer || peer === excludeRef) continue;
+        const anchor = placedMap.get(peer);
+        if (!anchor) continue;
+        const distance = Math.hypot(origin.xMil - anchor.xMil, origin.yMil - anchor.yMil);
+        score += Math.max(0, distance - constraint.maxDistanceMil) * 200;
+      }
 
       // 1. 精确焊盘间加权曼哈顿线长（短走线原则核心目标）
       for (const mp of candPads) {
@@ -638,7 +651,10 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
           const oNets = netsByRef.get(oRef);
           const sharesNonGnd =
             oNets !== undefined && [...myNets].some((n) => !GND_NET_RE.test(n) && oNets.has(n));
-          if (!sharesNonGnd) continue;
+          const explicitPeer = proximity.some(({ ref, nearRef }) =>
+            (ref === comp.ref && nearRef === oRef) || (nearRef === comp.ref && ref === oRef)
+          );
+          if (!sharesNonGnd && !explicitPeer) continue;
           const ox = (st.rect.minX + st.rect.maxX) / 2;
           const oy = (st.rect.minY + st.rect.maxY) / 2;
           const baseBox = computeLocalFootprintBox(comp, pads, 0, 1);
@@ -718,7 +734,7 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
           if (collides) continue;
 
           const candPads = computePlacedPads(comp, pads, padNetMap, xMil, yMil, angle, 1);
-          const sc = scoreCandidate(comp, candPads, rect, angle, target, excludeRef);
+          const sc = scoreCandidate(comp, candPads, rect, { xMil, yMil }, angle, target, excludeRef);
           validFound += 1;
           if (sc < bestScore) {
             bestScore = sc;
@@ -754,7 +770,7 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
               if (!rectInsideUsable(rect, usableMinX, usableMinY, usableMaxX, usableMaxY)) continue;
               if (otherRects.some((or) => rectsOverlapWithGap(rect, or, gap))) continue;
               const candPads = computePlacedPads(comp, pads, padNetMap, rx, ry, angle, 1);
-              const sc = scoreCandidate(comp, candPads, rect, angle, target, excludeRef);
+              const sc = scoreCandidate(comp, candPads, rect, { xMil: rx, yMil: ry }, angle, target, excludeRef);
               if (sc < bestScore) {
                 bestScore = sc;
                 bestState = {
@@ -824,16 +840,24 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
       const role = roleByRef.get(comp.ref) ?? "other";
       if (role === "input_conn" || role === "output_conn") continue;
       const target = computeIdealTarget(comp, comp.ref);
-      const currScore = scoreCandidate(comp, current.pads, current.rect, current.angle, target, comp.ref);
+      const currScore = scoreCandidate(comp, current.pads, current.rect, current, current.angle, target, comp.ref);
       const refined = findBestPlacement(comp, comp.ref);
       if (refined) {
-        const refScore = scoreCandidate(comp, refined.pads, refined.rect, refined.angle, target, comp.ref);
+        const refScore = scoreCandidate(comp, refined.pads, refined.rect, refined, refined.angle, target, comp.ref);
         if (refScore + 1 < currScore) {
           placedMap.set(comp.ref, refined);
         }
       }
     }
 
+    const deficit = proximity.reduce((sum, { ref, nearRef, maxDistanceMil }) => {
+      const a = placedMap.get(ref);
+      const b = placedMap.get(nearRef);
+      return a && b ? sum + Math.max(0, Math.hypot(a.xMil - b.xMil, a.yMil - b.yMil) - maxDistanceMil) :
+        Number.POSITIVE_INFINITY;
+    }, 0);
+    if (bestPlacements && deficit >= bestProximityDeficit) continue;
+    bestProximityDeficit = deficit;
     bestPlacements = [
       ...fixedPlaces,
       ...unplacedAll.map((c) => {
@@ -847,7 +871,7 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
         };
       })
     ];
-    break;
+    if (deficit === 0) break;
   }
 
   if (!bestPlacements) {

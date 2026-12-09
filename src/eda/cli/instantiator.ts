@@ -17,7 +17,7 @@ import type {
   EdaLibraryService,
   Eprj3BuildOptions,
   JlcCliService
-} from "../../contracts/services/eda.ts";
+} from "../contracts/eda.ts";
 import {
   buildClientSkeletonProject,
   computeSchAttrPositions,

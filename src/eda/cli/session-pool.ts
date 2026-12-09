@@ -25,8 +25,8 @@ import type {
   JlcCliServerControlResult,
   JlcCliService,
   JlcCliSessionInfo
-} from "../../contracts/services/eda.ts";
-import { resolveSafeExistingPath } from "../../core/shared/path-guard.ts";
+} from "../contracts/eda.ts";
+import { resolveSafeExistingPath } from "lincode/workspace";
 import {
   createNodeCliRunner,
   ensureCliScratchDir,
@@ -36,6 +36,7 @@ import {
   parseCliJsonEnvelope,
   type CliProcessRunner
 } from "./locator.ts";
+import { assertNotOfflineDraft } from "../eprj3/offline-draft.ts";
 
 export interface JlcCliServiceOptions {
   readonly workspaceRoot: string;
@@ -355,6 +356,7 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
         let resolvedProjectDir: string | undefined;
         if (projectDir !== undefined && projectDir.trim() !== "") {
           resolvedProjectDir = await resolveEprj3FilePath(options.workspaceRoot, projectDir);
+          assertNotOfflineDraft(dirname(resolvedProjectDir));
           args.push("--path", resolvedProjectDir);
         }
         const out = await execCli(bin, args, { timeoutMs: 60_000 });
@@ -386,6 +388,7 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
     async attachOrOpenVisibleSession(projectDir: string): Promise<JlcCliSessionInfo> {
       const { bin } = await ensureReadyCli();
       const eprj3Abs = await resolveEprj3FilePath(options.workspaceRoot, projectDir);
+      assertNotOfflineDraft(dirname(eprj3Abs));
       const targetFileNorm = normalizePathForCompare(eprj3Abs);
       const targetDirNorm = normalizePathForCompare(dirname(eprj3Abs));
 
@@ -593,6 +596,7 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
     }> {
       const { bin } = await ensureReadyCli();
       const eprj3Abs = await resolveEprj3FilePath(options.workspaceRoot, projectDir);
+      assertNotOfflineDraft(dirname(eprj3Abs));
       const out = await execCli(bin, ["open", "--path", eprj3Abs], { timeoutMs: 60_000 });
       const env = parseCliJsonEnvelope(out.stdout);
       if (!env || !env.ok) {

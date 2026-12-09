@@ -20,25 +20,25 @@ import type {
   EdaLibraryDeviceItem,
   EdaLibraryService,
   JlcCliService
-} from "../../src/contracts/services/eda.ts";
+} from "../../src/eda/contracts/eda.ts";
 import {
   ModeServiceKey,
   ToolExecutorKey
 } from "../../src/sdk.ts";
-import { PluginRuntime } from "../../src/runtime/plugin-runtime.ts";
+import { startEdaTestRuntime } from "../helpers/eda-runtime.ts";
+import edaEprj3Plugin from "../../src/eda/plugins/eprj3.ts";
+import edaVerifyPlugin from "../../src/eda/plugins/verify.ts";
 import { rankAndFilterLibraryItems } from "../../src/eda/cli/library.ts";
 import { autoPlacePcb } from "../../src/eda/design/auto-place.ts";
 import { autoRoutePcbGeometry } from "../../src/eda/design/auto-route.ts";
 import { autoWireSchematic } from "../../src/eda/design/auto-wire.ts";
+import { materializeDesignSpec, planDesignSpec } from "../../src/eda/design/project-builder.ts";
+import { asPcbMil, pcbPoint } from "../../src/eda/eprj3/units.ts";
+import { readEdaSource, searchEdaSources } from "../../src/eda/workflow/research.ts";
 import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
 import { createEdaManufactureService } from "../../src/eda/manufacture/service.ts";
 import { createEdaVerifyService } from "../../src/eda/verify/service.ts";
 import { formatDesignRules } from "../../src/eda/workflow/design-rules.ts";
-import { createEdaEprj3Plugin } from "../../src/plugins/eda-eprj3.ts";
-import { createEdaVerifyPlugin } from "../../src/plugins/eda-verify.ts";
-import { createModeManagerPlugin } from "../../src/plugins/mode-manager.ts";
-import { createModePolicyPlugin } from "../../src/plugins/policy-mode.ts";
-import { createToolsPlugin } from "../../src/plugins/tools.ts";
 
 function parseRoutePayload(code: string): {
   readonly tracks: readonly { readonly net: string; readonly widthMil: number }[];
@@ -153,6 +153,73 @@ function buildBuckTestSpec(): DesignSpec {
 }
 
 describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回归", () => {
+  it("保留手工落点和资料依据，补齐原理图，并报告实际 PCB 器件距离", () => {
+    const spec = buildBuckTestSpec();
+    const input = {
+      ...spec,
+      evidence: [{ ref: "U1", sourceUrl: "https://www.ti.com/lit/ds/symlink/tps54202.pdf",
+        locator: "Typical Application", finding: "核对反馈网络和目标输入输出工况" }],
+      sch: {
+        autoWire: true,
+        autoPlaceGroups: [["J1", "C1", "C2"], ["U1", "C3", "L1"], ["C4", "R1", "R2", "J2"]],
+        place: [{ ref: "J1", x: 140, y: 670 }]
+      },
+      pcb: {
+        autoPlace: { proximity: [{ ref: "C2", nearRef: "U1", maxDistanceMil: 1 }] }
+      }
+    };
+    const actual = materializeDesignSpec(input);
+    assert.equal(actual.sch.place.length, spec.components.length);
+    assert.deepEqual(actual.sch.place[0], input.sch.place[0]);
+    assert.ok(actual.sch.wires.length > 0);
+    assert.deepEqual(actual.evidence, input.evidence);
+    const conflict = planDesignSpec(input).errors.find((entry) => entry.code === "PRE009");
+    assert.match(conflict?.message ?? "", /C2 与 U1.*实测.*要求 ≤ 1 mil/);
+    assert.throws(() => materializeDesignSpec({
+      ...input, sch: { ...input.sch, autoPlaceGroups: [["U1"], ["U1"]] }
+    }), /重复位号/);
+  });
+
+  it("规则路由拒绝用低于电气下限的线宽通过狭窄板框", () => {
+    const atY = (y: number) => [48, 192].map((x, index) => ({
+      recordId: `c${index}`, designator: `J${index + 1}`, value: "PAD", footprintName: "PAD",
+      footprintUuid: "pad", layerId: 1, isBottomLayer: false, locked: false,
+      angle: 0, origin: pcbPoint(x, y), bbox: { minX: x - 5, maxX: x + 5, minY: y - 5, maxY: y + 5 },
+      pads: [{
+        padId: `p${index}`, number: "1", local: pcbPoint(0, 0), pcbAt: pcbPoint(x, y),
+        width: asPcbMil(10), height: asPcbMil(10), netName: "VBUS", layerId: 1
+      }]
+    }));
+    const rules = { netTrackWidthsMil: { VBUS: { defaultMil: 30, minMil: 24 } } };
+    const route = (maxY: number) => autoRoutePcbGeometry({
+      pcbName: "PCB", relPath: "PCB.epcb2", hasBottomLayerComponents: false, warnings: [],
+      components: atY(Math.floor(maxY / 2)), tracks: [], vias: [],
+      outline: { recordId: "outline", polygon: [], widthMil: asPcbMil(240), heightMil: asPcbMil(maxY),
+        bbox: { minX: 0, minY: 0, maxX: 240, maxY } }
+    }, rules);
+    const blocked = route(48);
+    assert.equal(blocked.ok, false);
+    assert.deepEqual(blocked.unroutedNets, ["VBUS"]);
+    const routed = route(85);
+    assert.equal(routed.ok, true);
+    assert.ok(routed.tracks.length > 0 && routed.tracks.every((track) => track.widthMil >= 24));
+  });
+
+  it("资料检索只返回原厂网址，读取手册保留来源并报告拦截", async () => {
+    const signal = new AbortController().signal;
+    const fetchSearch: typeof fetch = async () => new Response([
+      '<a class="result__a" href="/l/?uddg=https%3A%2F%2Fwww.ti.com%2Fproduct%2FTPS63070">TI <b>TPS63070</b></a>',
+      '<a class="result__a" href="https://www.ti.com.example.org/part">Other</a>'
+    ].join("\n"));
+    const results = await searchEdaSources("TPS63070", signal, fetchSearch);
+    assert.deepEqual(results, [{ title: "TI TPS63070", url: "https://www.ti.com/product/TPS63070" }]);
+    const fetchSource: typeof fetch = async () => new Response("Electrical Characteristics\nFeedback voltage: 0.8 V\nOperating conditions");
+    const read = await readEdaSource(results[0]!.url, ["feedback"], signal, fetchSource);
+    assert.equal(read.sourceUrl, results[0]!.url);
+    assert.match(read.excerpts[0] ?? "", /Feedback voltage/);
+    await assert.rejects(searchEdaSources("datasheet", signal, async () => new Response("", { status: 202 })), /HTTP 202/);
+    await assert.rejects(readEdaSource("https://www.ti.com.example.org/", [], signal, fetchSource), /原厂/);
+  });
   it("1. 立创库排序优先精确型号与有效立创 C 编号，并支持 preferredFootprint 加权", () => {
     const raw: EdaLibraryDeviceItem[] = [
       {
@@ -394,15 +461,15 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
 
   it("5. Token 压缩与 DesignSpec 缓存复用：summary 大幅减容、eda_verify_all 免重复传 designSpec", async () => {
     const workDir = await mkdtemp(join(tmpdir(), "lineda-token-opt-"));
-    const runtime = new PluginRuntime();
+    const runtime = await startEdaTestRuntime(workDir, [
+      { id: "mode-manager", config: { defaultMode: "build" } },
+      { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false } },
+      { id: "tools", config: {} }
+    ], [
+      { plugin: edaEprj3Plugin, config: { rootDir: workDir } },
+      { plugin: edaVerifyPlugin, config: { rootDir: workDir } }
+    ]);
     try {
-      await runtime.startAll([
-        { plugin: createModeManagerPlugin(), config: { defaultMode: "build" } },
-        { plugin: createModePolicyPlugin(), config: { requireApprovalInBuild: false } },
-        { plugin: createToolsPlugin(), config: {} },
-        { plugin: createEdaEprj3Plugin(), config: { rootDir: workDir } },
-        { plugin: createEdaVerifyPlugin(), config: { rootDir: workDir } }
-      ]);
 
       const mode = runtime.getService(ModeServiceKey);
       mode.setMode("build");

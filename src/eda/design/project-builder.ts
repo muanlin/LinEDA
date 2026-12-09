@@ -20,14 +20,14 @@ import type {
   Eprj3BuildOptions,
   Eprj3BuildResult,
   Eprj3PlanReport
-} from "../../contracts/services/eda.ts";
-import { resolveSafeWritePath } from "../../core/shared/path-guard.ts";
+} from "../contracts/eda.ts";
+import { resolveSafeWritePath } from "lincode/workspace";
 import { serializeV3LogRecord } from "../eprj3/log-codec.ts";
 import { summarizeLoadedProject } from "../eprj3/project-loader.ts";
 import { publishEprj3Build } from "../eprj3/project-write.ts";
 import { mmToMil, roundCoord } from "../eprj3/units.ts";
 import { autoPlacePcb } from "./auto-place.ts";
-import { autoWireSchematic } from "./auto-wire.ts";
+import { autoPlaceSchematic, autoWireSchematic } from "./auto-wire.ts";
 import { runPrewriteConnectivityGate } from "./connectivity-gate.ts";
 import {
   buildA4FrameEmbeddedDocs,
@@ -1152,7 +1152,7 @@ export interface WrittenSkeletonInfo {
 /** 校验并物化 DesignSpec（执行 autoWire + autoPlace，返回确定性规范） */
 export function materializeDesignSpec(rawSpec: unknown): DesignSpec {
   const validated = validateDesignSpec(rawSpec);
-  return autoPlacePcb(autoWireSchematic(validated));
+  return autoPlacePcb(autoWireSchematic(autoPlaceSchematic(validated)));
 }
 
 /** 仅运行 DesignSpec 校验、自动连线/布局物化、双尺度几何解析与写盘前连通性预检，绝不触碰磁盘 */

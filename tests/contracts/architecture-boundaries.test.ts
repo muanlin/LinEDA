@@ -1,23 +1,21 @@
 /**
  * LinEDA - 架构边界守卫测试 (Architecture Boundaries Contract)
  *
- * 以自动化契约测试强制守护核心分层规则，防止迭代过程中出现逆向依赖、跨插件耦合与契约漂移：
- * 1. `src/contracts/**` 禁止导入自身目录外的任何内部实现；
- * 2. `src/core/**` 禁止导入任何业务或插件模块；
- * 3. `src/runtime/**` 禁止反向依赖 `src/plugins/**`；
- * 4. `src/plugins/<A>` 禁止直接导入 `src/plugins/<B>`（仅允许同插件目录内拆分）；
+ * 应用包形态下的分层规则（框架基座由 lincode 运行时依赖提供，仓库内只保留 EDA 领域代码）：
+ * 1. `src/eda/**` 的相对导入必须留在 eda/ 内；裸导入仅允许 node:* 与 lincode/*；
+ * 2. `src/eda/plugins/<A>` 禁止直接导入 `src/eda/plugins/<B>`（插件隔离，仅允许经契约服务交互）；
+ * 3. `src/sdk.ts` 只做再导出，不得包含实现；
+ * 4. EDA 契约正典的全部 ServiceKey 必须同步导出于 sdk.ts 且引用相等；
  * 5. `src/**` 严格 0 处 `any` 类型逃逸；
- * 6. `src/contracts/services.ts` 导出的全部 ServiceKey 必须同步导出于 `src/sdk.ts` 并映射至 `DSH_SERVICE_MAP`。
+ * 6. `bin/lineda.ts` 只允许依赖 lincode 宿主、EDA 包根辅助与产品版本。
  */
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
-import * as servicesMod from "../../src/contracts/services.ts";
+import * as edaContracts from "../../src/eda/contracts/eda.ts";
 import * as sdkMod from "../../src/sdk.ts";
-import { resolveDshServiceKey } from "../../src/runtime/dsh-compat.ts";
-import { CONTRACT_SUMMARY } from "../../src/plugins/plugin-builder-templates.ts";
 
 const SRC_DIR = resolve(process.cwd(), "src");
 
@@ -34,177 +32,120 @@ function walkTsFiles(dir: string): string[] {
   return results;
 }
 
-function extractRelativeImports(filePath: string, content: string): string[] {
-  const targets: string[] = [];
+function extractImports(filePath: string, content: string): { relativeTargets: string[]; bareSpecifiers: string[] } {
+  const relativeTargets: string[] = [];
+  const bareSpecifiers: string[] = [];
   const staticRe = /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\bfrom\s+)?["']([^"']+)["']/g;
   const dynamicRe = /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g;
   for (const re of [staticRe, dynamicRe]) {
     for (const m of content.matchAll(re)) {
       const spec = m[1];
-      if (!spec || !spec.startsWith(".")) continue;
-      const absTarget = resolve(dirname(filePath), spec);
-      targets.push(relative(SRC_DIR, absTarget).replace(/\\/g, "/"));
+      if (!spec) continue;
+      if (spec.startsWith(".")) {
+        const absTarget = resolve(dirname(filePath), spec);
+        relativeTargets.push(relative(SRC_DIR, absTarget).replace(/\\/g, "/"));
+      } else {
+        bareSpecifiers.push(spec);
+      }
     }
   }
-  return targets;
+  return { relativeTargets, bareSpecifiers };
 }
 
-test("架构边界与契约同步守卫", async (t) => {
+test("架构边界与契约同步守卫（应用包形态）", async (t) => {
   const srcFiles = walkTsFiles(SRC_DIR);
 
-  await t.test("1. src/contracts/** 严禁依赖契约层外部模块", () => {
-    const violations: string[] = [];
-    for (const file of srcFiles) {
-      const rel = relative(SRC_DIR, file).replace(/\\/g, "/");
-      if (!rel.startsWith("contracts/")) continue;
-      const content = readFileSync(file, "utf-8");
-      for (const target of extractRelativeImports(file, content)) {
-        if (!target.startsWith("contracts/")) {
-          violations.push(`${rel} -> ${target}`);
-        }
-      }
-    }
-    assert.deepEqual(violations, [], `contracts 层存在越界依赖:\n${violations.join("\n")}`);
-  });
-
-  await t.test("2. src/core/** 严禁依赖 core 目录外的任何业务实现", () => {
-    const violations: string[] = [];
-    for (const file of srcFiles) {
-      const rel = relative(SRC_DIR, file).replace(/\\/g, "/");
-      if (!rel.startsWith("core/")) continue;
-      const content = readFileSync(file, "utf-8");
-      for (const target of extractRelativeImports(file, content)) {
-        if (!target.startsWith("core/")) {
-          violations.push(`${rel} -> ${target}`);
-        }
-      }
-    }
-    assert.deepEqual(violations, [], `core 层存在越界依赖:\n${violations.join("\n")}`);
-  });
-
-  await t.test("3. src/runtime/** 仅允许依赖 runtime/contracts/core，严禁跨层依赖 plugins/config/tools", () => {
-    const violations: string[] = [];
-    for (const file of srcFiles) {
-      const rel = relative(SRC_DIR, file).replace(/\\/g, "/");
-      if (!rel.startsWith("runtime/")) continue;
-      const content = readFileSync(file, "utf-8");
-      for (const target of extractRelativeImports(file, content)) {
-        if (
-          !target.startsWith("runtime/") &&
-          !target.startsWith("contracts/") &&
-          !target.startsWith("core/")
-        ) {
-          violations.push(`${rel} -> ${target}`);
-        }
-      }
-    }
-    assert.deepEqual(violations, [], `runtime 层存在非法跨层依赖:\n${violations.join("\n")}`);
-  });
-
-  await t.test("3b. src/eda/** 仅允许依赖 eda/contracts/core，严禁反向依赖 plugins/runtime", () => {
+  await t.test("1. src/eda/** 相对导入必须留在 eda/ 内，裸导入仅允许 node:* 与 lincode/*", () => {
     const violations: string[] = [];
     for (const file of srcFiles) {
       const rel = relative(SRC_DIR, file).replace(/\\/g, "/");
       if (!rel.startsWith("eda/")) continue;
       const content = readFileSync(file, "utf-8");
-      for (const target of extractRelativeImports(file, content)) {
-        if (
-          !target.startsWith("eda/") &&
-          !target.startsWith("contracts/") &&
-          !target.startsWith("core/")
-        ) {
-          violations.push(`${rel} -> ${target}`);
+      const { relativeTargets, bareSpecifiers } = extractImports(file, content);
+      for (const target of relativeTargets) {
+        if (!target.startsWith("eda/")) violations.push(`${rel} -> ${target}`);
+      }
+      for (const spec of bareSpecifiers) {
+        if (!spec.startsWith("node:") && spec !== "lincode" && !spec.startsWith("lincode/")) {
+          violations.push(`${rel} -> ${spec}（非 lincode 裸导入）`);
         }
       }
     }
-    assert.deepEqual(violations, [], `eda 领域层存在非法跨层依赖:\n${violations.join("\n")}`);
+    assert.deepEqual(violations, [], `eda 层存在越界依赖:\n${violations.join("\n")}`);
   });
 
-  await t.test("4. src/plugins/<A> 严禁跨插件直接导入 src/plugins/<B>", () => {
-    // 唯一历史豁免：plugin-builder.ts 导入同归属模板文件 plugin-builder-templates.ts
-    const allowedInternalHelperPairs = new Set([
-      "plugins/plugin-builder.ts -> plugins/plugin-builder-templates.ts"
-    ]);
+  await t.test("2. src/eda/plugins/<A> 禁止直接导入 src/eda/plugins/<B>", () => {
     const violations: string[] = [];
     for (const file of srcFiles) {
       const rel = relative(SRC_DIR, file).replace(/\\/g, "/");
-      if (!rel.startsWith("plugins/")) continue;
-      const fromPlugin = rel.split("/")[1]!.replace(/\.ts$/, "");
+      const match = /^eda\/plugins\/([^/]+)\.ts$/.exec(rel);
+      if (!match) continue;
+      const own = match[1];
       const content = readFileSync(file, "utf-8");
-      for (const target of extractRelativeImports(file, content)) {
-        if (!target.startsWith("plugins/")) continue;
-        const toPlugin = target.split("/")[1]!.replace(/\.ts$/, "");
-        if (fromPlugin !== toPlugin) {
-          const edge = `${rel} -> ${target}`;
-          if (!allowedInternalHelperPairs.has(edge)) {
-            violations.push(edge);
-          }
-        }
+      for (const target of extractImports(file, content).relativeTargets) {
+        const other = /^eda\/plugins\/([^/]+)\.ts$/.exec(target);
+        if (other && other[1] !== own) violations.push(`${rel} -> ${target}`);
       }
     }
-    assert.deepEqual(violations, [], `检测到非法跨插件直接导入:\n${violations.join("\n")}`);
+    assert.deepEqual(violations, [], `EDA 插件间存在直接耦合:\n${violations.join("\n")}`);
   });
 
-  await t.test("5. src/** 保持严格零 any 纪律", () => {
-    const anyViolations: string[] = [];
-    for (const file of srcFiles) {
-      const rel = relative(SRC_DIR, file).replace(/\\/g, "/");
-      const content = readFileSync(file, "utf-8");
-      const matches = content.match(/:\s*any\b|\bas\s+any\b|<any>/g);
-      if (matches && matches.length > 0) {
-        anyViolations.push(`${rel} (${matches.length} 处)`);
-      }
-    }
-    assert.deepEqual(anyViolations, [], `检测到 any 类型逃逸:\n${anyViolations.join("\n")}`);
+  await t.test("3. src/sdk.ts 只做再导出，不得包含实现", () => {
+    const content = readFileSync(resolve(SRC_DIR, "sdk.ts"), "utf-8");
+    const stripped = content
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\/\/[^\n]*/g, "")
+      .trim();
+    const lines = stripped.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
+    const nonExport = lines.filter((line) => !/^(export|import|\}|\{|\*|type\s)/.test(line) && !line.startsWith("from "));
+    // 允许 import type 辅助声明与 export type 别名；禁止函数/类/常量实现
+    const impl = nonExport.filter((line) => /^(function|class|const|let|var)\s/.test(line));
+    assert.deepEqual(impl, [], `sdk.ts 不应包含实现代码:\n${impl.join("\n")}`);
   });
 
-  await t.test("6. 全部 ServiceKey 必须同步导出于 sdk.ts、CONTRACT_SUMMARY 与 DSH_SERVICE_MAP", () => {
-    const serviceEntries = Object.entries(servicesMod).filter(
-      ([name, val]) =>
-        name.endsWith("Key") &&
-        typeof val === "object" &&
-        val !== null &&
-        typeof (val as { id?: unknown }).id === "string"
+  await t.test("4. EDA 契约正典的全部 ServiceKey 必须同步导出于 sdk.ts 且引用相等", () => {
+    const keys = Object.entries(edaContracts).filter(
+      ([name, value]) => name.endsWith("Key") && typeof value === "object" && value !== null && "id" in value
     );
-
-    const uniqueIds = new Set<string>();
-    for (const [keyName, keyObj] of serviceEntries) {
-      const id = (keyObj as { id: string }).id;
-      uniqueIds.add(id);
-
-      assert.equal(
-        (sdkMod as Record<string, unknown>)[keyName],
-        keyObj,
-        `src/sdk.ts 缺少 ServiceKey 导出: ${keyName}`
-      );
-      assert.equal(
-        resolveDshServiceKey(id).id,
-        id,
-        `DSH_SERVICE_MAP 缺少标准服务 ID 映射: ${id}`
-      );
-    }
-
-    const summaryIds = new Set(CONTRACT_SUMMARY.serviceKeys.map((item) => item.id));
-    for (const id of uniqueIds) {
-      assert.ok(summaryIds.has(id), `CONTRACT_SUMMARY.serviceKeys 遗漏了服务 ID: ${id}`);
+    assert.ok(keys.length >= 7, `EDA 契约服务键数量异常: ${keys.length}`);
+    for (const [name, key] of keys) {
+      const exported = (sdkMod as Record<string, unknown>)[name];
+      assert.equal(exported, key, `sdk.ts 遗漏或漂移了服务键: ${name}`);
     }
   });
 
-  await t.test("7. 遗留原型文件已清理且非组合根模块（如 eval/）严禁直连 src/plugins/**", () => {
-    assert.equal(existsSync(resolve(SRC_DIR, "loop/agent-loop.ts")), false);
-    assert.equal(existsSync(resolve(SRC_DIR, "cli/chat.ts")), false);
-
+  await t.test("5. src/** 严格 0 处 any 类型逃逸", () => {
     const violations: string[] = [];
+    const anyRe = /(?::\s*any\b|<any>|as\s+any\b|\bany\[\])/g;
     for (const file of srcFiles) {
       const rel = relative(SRC_DIR, file).replace(/\\/g, "/");
-      if (rel === "catalog.ts" || rel === "bootstrap.ts" || rel.startsWith("plugins/")) continue;
       const content = readFileSync(file, "utf-8");
-      for (const target of extractRelativeImports(file, content)) {
-        if (target.startsWith("plugins/")) {
-          violations.push(`${rel} -> ${target}`);
-        }
+      const stripped = content.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+      for (const m of stripped.matchAll(anyRe)) {
+        violations.push(`${rel}: ${m[0]}`);
       }
     }
-    assert.deepEqual(violations, [], `非组合根模块存在直连插件:\n${violations.join("\n")}`);
+    assert.deepEqual(violations, [], `src 存在 any 逃逸:\n${violations.join("\n")}`);
+  });
+
+  await t.test("6. bin/lineda.ts 只允许依赖 lincode 宿主、EDA 包根辅助与产品版本", () => {
+    const file = resolve(process.cwd(), "bin", "lineda.ts");
+    const content = readFileSync(file, "utf-8");
+    const violations: string[] = [];
+    const staticRe = /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\bfrom\s+)?["']([^"']+)["']/g;
+    const dynamicRe = /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g;
+    for (const re of [staticRe, dynamicRe]) {
+      for (const m of content.matchAll(re)) {
+        const spec = m[1];
+        if (!spec) continue;
+        const ok =
+          spec.startsWith("node:") ||
+          spec === "lincode" || spec.startsWith("lincode/") ||
+          spec === "../src/version.ts" ||
+          spec === "../src/eda/shared/package-root.ts";
+        if (!ok) violations.push(spec);
+      }
+    }
+    assert.deepEqual(violations, [], `bin/lineda.ts 存在越界依赖:\n${violations.join("\n")}`);
   });
 });

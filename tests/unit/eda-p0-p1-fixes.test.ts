@@ -1,12 +1,12 @@
 /**
- * LinEDA - P0/P1 全链路修复回归测试套件
+ * LinEDA - P0/P1 全链路修复回归测试套件（EDA 领域部分）
  *
  * 覆盖：
- * 1. SSE 分片空闲超时（持续活跃流超过 wall-clock 不误杀；停滞流触发空闲超时）与 progress 心跳事件
- * 2. Agent 循环面对思考耗尽 max_tokens (finishReason="length", content="", toolCalls=[]) 自动扩容续跑与显式报错
- * 3. sch.autoWire + pcb.autoPlace + PRE007 异网短路拦截 + PRE006 PCB 布局预检 + 新增贴片预设 + 库缓存自动注入
- * 4. Gate 4 Buck 拓扑暗知识校验（I006 BOOT、I007 SW 大电容、I008 RT 定时电阻、I009 续流二极管反接）
- * 5. 客户端原理图 DRC 自动打开图页与无头截图离线 PNG 渲染兜底
+ * 1. sch.autoWire + pcb.autoPlace + PRE007 异网短路拦截 + PRE006 PCB 布局预检 + 新增贴片预设 + 库缓存自动注入
+ * 2. Gate 4 Buck 拓扑暗知识校验（I006 BOOT、I007 SW 大电容、I008 RT 定时电阻、I009 续流二极管反接）
+ * 3. 客户端原理图 DRC 自动打开图页与无头截图离线 PNG 渲染兜底
+ *
+ * 注：SSE 空闲超时与 Agent 循环 max_tokens 扩容属基座框架行为，由 lincode 运行时上游测试覆盖。
  */
 
 import assert from "node:assert/strict";
@@ -15,36 +15,21 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { DesignPinSpec, DesignSpec } from "../../src/contracts/services/eda.ts";
-import type { ModelProvider, ModelRequest, ModelResponse } from "../../src/contracts/model.ts";
+import type { DesignPinSpec, DesignSpec } from "../../src/eda/contracts/eda.ts";
 import {
-  AgentRunnerKey,
   EdaManufactureServiceKey,
-  ModelProviderKey,
-  PLUGIN_API_VERSION,
-  ToolExecutorKey,
-  type PluginDefinition
+  ToolExecutorKey
 } from "../../src/sdk.ts";
-import { PluginRuntime } from "../../src/runtime/plugin-runtime.ts";
-import { OpenAICompatibleProvider } from "../../src/model/openai-compatible-provider.ts";
-import { createAgentLoopPlugin } from "../../src/plugins/agent-loop.ts";
-import { createBasicContextPlugin } from "../../src/plugins/context-basic.ts";
-import { createMemorySessionPlugin } from "../../src/plugins/session-memory.ts";
-import { createModeManagerPlugin } from "../../src/plugins/mode-manager.ts";
-import { createModePolicyPlugin } from "../../src/plugins/policy-mode.ts";
-import { createToolsPlugin } from "../../src/plugins/tools.ts";
-import { createEdaCliPlugin } from "../../src/plugins/eda-cli.ts";
-import { createEdaEprj3Plugin } from "../../src/plugins/eda-eprj3.ts";
-import { createEdaLibraryPlugin } from "../../src/plugins/eda-library.ts";
-import { createEdaManufacturePlugin } from "../../src/plugins/eda-manufacture.ts";
+import { startEdaTestRuntime } from "../helpers/eda-runtime.ts";
+import edaCliPlugin from "../../src/eda/plugins/cli.ts";
+import edaEprj3Plugin from "../../src/eda/plugins/eprj3.ts";
+import edaLibraryPlugin from "../../src/eda/plugins/library.ts";
+import edaManufacturePlugin from "../../src/eda/plugins/manufacture.ts";
 import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
+import { clearOfflineDraftMark } from "../../src/eda/eprj3/offline-draft.ts";
 import { createEdaVerifyService } from "../../src/eda/verify/service.ts";
 import { resolveFootprintPads } from "../../src/eda/design/presets.ts";
 import type { CliExecOutput, CliProcessRunner } from "../../src/eda/cli/locator.ts";
-
-function makeSilentRuntime(): PluginRuntime {
-  return new PluginRuntime(() => ({ info: () => {}, warn: () => {}, error: () => {} }));
-}
 
 const BUCK_IC_PINS: readonly DesignPinSpec[] = [
   { number: "1", name: "BOOT", x: -40, y: 20, rotation: 180, length: 10 },
@@ -56,153 +41,6 @@ const BUCK_IC_PINS: readonly DesignPinSpec[] = [
   { number: "7", name: "GND", x: 40, y: 10, rotation: 0, length: 10 },
   { number: "8", name: "SW", x: 40, y: 20, rotation: 0, length: 10 }
 ];
-
-test("P0-1a: SSE 分片空闲超时 — 活跃长流不误杀，进度心跳正常派发", async () => {
-  const encoder = new TextEncoder();
-  const mockFetch: typeof fetch = async () => {
-    const stream = new ReadableStream<Uint8Array>({
-      async start(controller) {
-        // 连续 4 段间隔 55ms（总计 >220ms，大于 timeoutMs=120ms），但单段间隔 <120ms 不应超时
-        const chunks = [
-          `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "A".repeat(1600) } }] })}\n\n`,
-          `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "B".repeat(1600) } }] })}\n\n`,
-          `data: ${JSON.stringify({ choices: [{ delta: { content: "hello " } }] })}\n\n`,
-          `data: ${JSON.stringify({ choices: [{ delta: { content: "world" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`
-        ];
-        for (const chunk of chunks) {
-          await new Promise((r) => setTimeout(r, 55));
-          controller.enqueue(encoder.encode(chunk));
-        }
-        controller.close();
-      }
-    });
-    return new Response(stream, {
-      status: 200,
-      headers: { "Content-Type": "text/event-stream" }
-    });
-  };
-
-  const provider = new OpenAICompatibleProvider({
-    providerLabel: "MockDS",
-    apiKey: "test-key",
-    baseUrl: "https://mock.local",
-    model: "deepseek-flash",
-    timeoutMs: 120,
-    fetchImpl: mockFetch
-  });
-
-  const progressEvents: { phase: string; chars: number }[] = [];
-  let doneContent = "";
-  for await (const ev of provider.completeStream({
-    messages: [{ role: "user", content: "hi" }]
-  })) {
-    if (ev.type === "progress") {
-      progressEvents.push({ phase: ev.phase, chars: ev.chars });
-    } else if (ev.type === "done") {
-      doneContent = ev.response.content;
-    }
-  }
-
-  assert.equal(doneContent, "hello world");
-  assert.ok(progressEvents.length >= 2, `应派发思考进度心跳，实际: ${progressEvents.length}`);
-  assert.equal(progressEvents[0]?.phase, "reasoning");
-});
-
-test("P0-1b: Agent 循环拦截思考耗尽 max_tokens 空输出 — 自动扩容续跑，连续耗尽则显式报错", async () => {
-  const seenMaxTokens: (number | undefined)[] = [];
-  let callIdx = 0;
-
-  const recoveringModel: ModelProvider = {
-    name: "Mock:recover",
-    contextWindow: 1_000_000,
-    maxOutputTokens: 128_000,
-    async complete(req: ModelRequest): Promise<ModelResponse> {
-      callIdx += 1;
-      seenMaxTokens.push(req.maxTokens);
-      if (callIdx === 1) {
-        return {
-          content: "",
-          reasoningContent: "thinking exhausted...",
-          finishReason: "length",
-          usage: { promptTokens: 500, completionTokens: 16_384, totalTokens: 16_884 }
-        };
-      }
-      return {
-        content: "已精简思考并完成回复",
-        finishReason: "stop",
-        usage: { promptTokens: 600, completionTokens: 120, totalTokens: 720 }
-      };
-    }
-  };
-
-  const runtime = makeSilentRuntime();
-  const modelPlugin: PluginDefinition = {
-    id: "test-recover-model",
-    version: "1.0.0",
-    apiVersion: PLUGIN_API_VERSION,
-    provides: [ModelProviderKey],
-    activate(ctx) {
-      ctx.provide(ModelProviderKey, recoveringModel);
-    }
-  };
-
-  await runtime.startAll([
-    { plugin: modelPlugin },
-    { plugin: createMemorySessionPlugin(), config: { systemPrompt: "sys" } },
-    { plugin: createBasicContextPlugin() },
-    { plugin: createToolsPlugin() },
-    { plugin: createModePolicyPlugin() },
-    { plugin: createAgentLoopPlugin() }
-  ]);
-
-  const runner = runtime.getService(AgentRunnerKey);
-  const res = await runner.runTurn("design buck");
-  assert.equal(res.status, "completed");
-  assert.equal(res.reply, "已精简思考并完成回复");
-  assert.equal(seenMaxTokens[0], undefined);
-  assert.ok((seenMaxTokens[1] ?? 0) >= 32_768, `重试应扩容 maxTokens，实际: ${seenMaxTokens[1]}`);
-  await runtime.shutdown();
-
-  // 连续 3 次全空 length 截断 -> 必须显式抛错而非静默 completed 空回复
-  const alwaysEmptyModel: ModelProvider = {
-    name: "Mock:empty-length",
-    contextWindow: 1_000_000,
-    maxOutputTokens: 65_536,
-    async complete(): Promise<ModelResponse> {
-      return {
-        content: "",
-        reasoningContent: "forever thinking...",
-        finishReason: "length",
-        usage: { promptTokens: 500, completionTokens: 32_768, totalTokens: 33_268 }
-      };
-    }
-  };
-  const rt2 = makeSilentRuntime();
-  await rt2.startAll([
-    {
-      plugin: {
-        id: "test-always-empty",
-        version: "1.0.0",
-        apiVersion: PLUGIN_API_VERSION,
-        provides: [ModelProviderKey],
-        activate(ctx) {
-          ctx.provide(ModelProviderKey, alwaysEmptyModel);
-        }
-      }
-    },
-    { plugin: createMemorySessionPlugin(), config: { systemPrompt: "sys" } },
-    { plugin: createBasicContextPlugin() },
-    { plugin: createToolsPlugin() },
-    { plugin: createModePolicyPlugin() },
-    { plugin: createAgentLoopPlugin() }
-  ]);
-
-  await assert.rejects(
-    () => rt2.getService(AgentRunnerKey).runTurn("design buck"),
-    /耗尽单次输出 Token 上限/
-  );
-  await rt2.shutdown();
-});
 
 test("P0-2 & P0-4 & P1-2: sch.autoWire + pcb.autoPlace + 新增预设 + PRE007 异网短路 + Gate 4 Buck I006-I009", async () => {
   // 1. 验证新增常用封装预设与别名归一化
@@ -354,7 +192,6 @@ test("P0-2 & P0-4 & P1-2: sch.autoWire + pcb.autoPlace + 新增预设 + PRE007 �
 
 test("P0-3 & P0-4 & P1-1: 器件库缓存自动注入、客户端 DRC 先打开图页、无头截图离线 PNG 兜底", async () => {
   const workDir = await mkdtemp(join(tmpdir(), "lineda-mfg-fixes-"));
-  const runtime = makeSilentRuntime();
   let schDrcOpenedPage = false;
 
   const mockRunner: CliProcessRunner = {
@@ -429,17 +266,18 @@ test("P0-3 & P0-4 & P1-1: 器件库缓存自动注入、客户端 DRC 先打开�
     spawnDetached(): void {}
   };
 
-  try {
-    await runtime.startAll([
-      { plugin: createModeManagerPlugin(), config: { defaultMode: "build" } },
-      { plugin: createModePolicyPlugin(), config: { rootDir: workDir, requireApprovalInBuild: false } },
-      { plugin: createToolsPlugin(), config: {} },
-      { plugin: createEdaCliPlugin(), config: { rootDir: workDir, binaryPath: "mock-lceda", runner: mockRunner } },
-      { plugin: createEdaLibraryPlugin(), config: {} },
-      { plugin: createEdaEprj3Plugin(), config: { rootDir: workDir } },
-      { plugin: createEdaManufacturePlugin(), config: { rootDir: workDir } }
-    ]);
+  const runtime = await startEdaTestRuntime(workDir, [
+    { id: "mode-manager", config: { defaultMode: "build" } },
+    { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false } },
+    { id: "tools", config: {} }
+  ], [
+    { plugin: edaCliPlugin, config: { rootDir: workDir, binaryPath: "mock-lceda", runner: mockRunner } },
+    { plugin: edaLibraryPlugin, config: {} },
+    { plugin: edaEprj3Plugin, config: { rootDir: workDir } },
+    { plugin: edaManufacturePlugin, config: { rootDir: workDir } }
+  ]);
 
+  try {
     const executor = runtime.getService(ToolExecutorKey);
     // 1. 先解析 C999999 写入器件库缓存
     const libRes = await executor.execute({
@@ -484,6 +322,9 @@ test("P0-3 & P0-4 & P1-1: 器件库缓存自动注入、客户端 DRC 先打开�
     const parsedBuild = JSON.parse(buildRes.output) as { ok: boolean; written: boolean };
     assert.equal(parsedBuild.ok, true);
     assert.equal(parsedBuild.written, true);
+    // mock 客户端场景：工程视同已官方实例化（清除离线草稿标记）；
+    // 真机护栏语义（客户端拒绝打开离线草稿）由 eda-publish-resilience 测试覆盖
+    await clearOfflineDraftMark(join(workDir, "cached-ic-proj"));
 
     // 3. 客户端原理图 DRC 脚本必须先打开图页再执行 check
     const mfg = runtime.getService(EdaManufactureServiceKey);

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { DesignSpec } from "../../src/contracts/services/eda.ts";
+import type { DesignSpec } from "../../src/eda/contracts/eda.ts";
 import {
   definePlugin,
   Eprj3EngineServiceKey,
@@ -14,11 +14,9 @@ import {
 } from "../../src/sdk.ts";
 import { parseEngineeringValue } from "../../src/eda/design/spec-validator.ts";
 import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
-import { PluginRuntime } from "../../src/runtime/plugin-runtime.ts";
-import { createEdaEprj3Plugin } from "../../src/plugins/eda-eprj3.ts";
-import { createModeManagerPlugin } from "../../src/plugins/mode-manager.ts";
-import { createModePolicyPlugin } from "../../src/plugins/policy-mode.ts";
-import { createToolsPlugin } from "../../src/plugins/tools.ts";
+import { startEdaTestRuntime } from "../helpers/eda-runtime.ts";
+import edaEprj3Plugin from "../../src/eda/plugins/eprj3.ts";
+import type { EdaEventMap } from "../../src/eda/contracts/events.ts";
 
 /**
  * 样板基准电路：Type-C 5V 转 3.3V LDO（AMS1117-3.3）电源模块
@@ -290,7 +288,6 @@ test("Phase 2: DesignSpec 校验、写盘前连通性预检、构建、几何提
     });
 
     await t.test("5. eda-eprj3 插件接入 PluginRuntime 与 policy-mode（Plan 只读 / Build 放行写入）", async () => {
-      const runtime = new PluginRuntime(() => ({ info: () => {}, warn: () => {}, error: () => {} }));
       const events: string[] = [];
 
       const eventSpyPlugin = definePlugin({
@@ -298,20 +295,21 @@ test("Phase 2: DesignSpec 校验、写盘前连通性预检、构建、几何提
         version: "0.1.0",
         apiVersion: PLUGIN_API_VERSION,
         activate(ctx) {
-          ctx.on("eda:project:loaded", (p) => {
+          ctx.on<EdaEventMap["eda:project:loaded"]>("eda:project:loaded", (p) => {
             events.push(`loaded:${p.projectName}`);
           });
-          ctx.on("eda:project:changed", (p) => {
+          ctx.on<EdaEventMap["eda:project:changed"]>("eda:project:changed", (p) => {
             events.push(`changed:${p.action}:${p.projectName}`);
           });
         }
       });
 
-      await runtime.startAll([
-        { plugin: createModeManagerPlugin(), config: { defaultMode: "plan" } },
-        { plugin: createModePolicyPlugin(), config: { rootDir: workspaceRoot, requireApprovalInBuild: false } },
-        { plugin: createToolsPlugin(), config: {} },
-        { plugin: createEdaEprj3Plugin(), config: { rootDir: workspaceRoot } },
+      const runtime = await startEdaTestRuntime(workspaceRoot, [
+        { id: "mode-manager", config: { defaultMode: "plan" } },
+        { id: "policy-mode", config: { rootDir: workspaceRoot, requireApprovalInBuild: false } },
+        { id: "tools", config: {} }
+      ], [
+        { plugin: edaEprj3Plugin, config: { rootDir: workspaceRoot } },
         { plugin: eventSpyPlugin, config: {} }
       ]);
 

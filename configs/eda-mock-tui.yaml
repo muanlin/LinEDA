@@ -1,9 +1,11 @@
-# LinEDA - EDA 离线 Mock TUI 启动配置（默认装配 eda-eprj3 离线引擎）
+# LinEDA - 正式 Mock TUI 配置：独立 LinCode 宿主装配
+# EDA 插件经 LinEDA 包公开子路径（packageName + subpath）加载，其余为 LinCode 内置插件。
+# EDA 工具名单经 policy-mode 追加名单显式声明（只读 28 + 写入 19）。
 plugins:
   - id: model-mock
     config:
       replies:
-        - "已就绪 LinEDA（Mock 模型），可使用 eda_design_plan / eda_project_inspect / eda_geometry_query 进行离线工程分析。"
+        - "已就绪 LinEDA（Mock 模型 · 独立 LinCode 宿主），可使用 eda_design_plan / eda_project_inspect / eda_geometry_query / eda_verify_all 进行离线工程分析。"
   - id: mode-manager
     config:
       defaultMode: plan
@@ -11,21 +13,85 @@ plugins:
   - id: policy-mode
     config:
       requireApprovalInBuild: true
+      additionalReadOnlyTools:
+        - eda_project_inspect
+        - eda_geometry_query
+        - eda_project_plan
+        - eda_design_plan
+        - eda_cli_doctor
+        - eda_cli_doc_api
+        - eda_cli_sessions
+        - eda_cli_functions
+        - eda_cli_format_validate
+        - eda_lib_search
+        - eda_lib_resolve
+        - eda_lib_pins
+        - eda_lib_footprint
+        - eda_lib_cbb
+        - eda_verify_all
+        - eda_verify_erc
+        - eda_verify_netlist
+        - eda_verify_drc
+        - eda_client_netlist
+        - eda_client_drc
+        - eda_pcb_ratlines
+        - eda_render_screenshot
+        - eda_delivery_report
+        - eda_design_rules
+        - eda_research
+        - eda_workflow_stage
+        - eda_skill_guide
+        - eda_skill_check
+      additionalBuildTools:
+        - eda_project_build
+        - eda_project_patch
+        - eda_cli_open_preview
+        - eda_cli_invoke
+        - eda_cli_mode
+        - eda_cli_server
+        - eda_sch_replace_component
+        - eda_sch_auto_layout
+        - eda_pcb_stackup
+        - eda_pcb_rules
+        - eda_pcb_auto_layout
+        - eda_pcb_fanout
+        - eda_pcb_pour
+        - eda_pcb_autoroute
+        - eda_route_design
+        - eda_pcb_transaction
+        - eda_pcb_import_exchange
+        - eda_export_mfg
+        - eda_skill_run
   - id: tools
     config:
       toolTimeoutMs: 90000
   - id: tool-files-read
+  - id: tool-document
   - id: tool-files-edit
   - id: tool-files-write
   - id: tool-code-search
   - id: tool-question
   - id: eda-eprj3
+    packageName: lineda
+    subpath: ./eda/plugins/eprj3
   - id: eda-verify
+    packageName: lineda
+    subpath: ./eda/plugins/verify
   - id: eda-cli
+    packageName: lineda
+    subpath: ./eda/plugins/cli
   - id: eda-library
+    packageName: lineda
+    subpath: ./eda/plugins/library
   - id: eda-manufacture
+    packageName: lineda
+    subpath: ./eda/plugins/manufacture
   - id: eda-workflow
+    packageName: lineda
+    subpath: ./eda/plugins/workflow
   - id: eda-jlc-skill
+    packageName: lineda
+    subpath: ./eda/plugins/jlc-skill
   - id: sandbox-local
   - id: tool-shell
   - id: session-memory

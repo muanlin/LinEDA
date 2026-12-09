@@ -24,6 +24,7 @@ credentials*.json
 # Agent runtime, user data, session data & databases
 .LinEDA/
 .lineda/
+.lincode/
 sessions/
 user-data/
 userdata/

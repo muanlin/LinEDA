@@ -11,37 +11,29 @@ import {
   Eprj3EngineServiceKey,
   WebServerServiceKey
 } from "../../src/sdk.ts";
-import { PluginRuntime } from "../../src/runtime/plugin-runtime.ts";
-import { createMockModelPlugin } from "../../src/plugins/model-mock.ts";
-import { createMemorySessionPlugin } from "../../src/plugins/session-memory.ts";
-import { createBasicContextPlugin } from "../../src/plugins/context-basic.ts";
-import { createModeManagerPlugin } from "../../src/plugins/mode-manager.ts";
-import { createModePolicyPlugin } from "../../src/plugins/policy-mode.ts";
-import { createToolsPlugin } from "../../src/plugins/tools.ts";
-import { createAgentLoopPlugin } from "../../src/plugins/agent-loop.ts";
-import { createWebUiPlugin } from "../../src/plugins/web-ui.ts";
-import { createEdaEprj3Plugin } from "../../src/plugins/eda-eprj3.ts";
-import { createEdaVerifyPlugin } from "../../src/plugins/eda-verify.ts";
-import { createEdaWebPanelPlugin } from "../../src/plugins/eda-web-panel.ts";
+import { startEdaTestRuntime } from "../helpers/eda-runtime.ts";
+import edaEprj3Plugin from "../../src/eda/plugins/eprj3.ts";
+import edaVerifyPlugin from "../../src/eda/plugins/verify.ts";
+import edaWebPanelPlugin from "../../src/eda/plugins/web-panel.ts";
 
 test("Phase 6: eda-web-panel 面板注册、Bearer Token 鉴权、路径安全守卫与 Type-C LDO 基准样板端到端", async () => {
   const workDir = await mkdtemp(join(tmpdir(), "lineda-phase6-web-"));
-  const runtime = new PluginRuntime(() => ({ info: () => {}, warn: () => {}, error: () => {} }));
+  const runtime = await startEdaTestRuntime(workDir, [
+    { id: "model-mock", config: { replies: ["ok"] } },
+    { id: "session-memory", config: {} },
+    { id: "context-basic", config: {} },
+    { id: "mode-manager", config: { defaultMode: "build" } },
+    { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false } },
+    { id: "tools", config: {} },
+    { id: "agent-loop", config: {} },
+    { id: "web-ui", config: { host: "127.0.0.1", port: 0, rootDir: workDir } }
+  ], [
+    { plugin: edaEprj3Plugin, config: { rootDir: workDir } },
+    { plugin: edaVerifyPlugin, config: { rootDir: workDir } },
+    { plugin: edaWebPanelPlugin, config: {} }
+  ]);
 
   try {
-    await runtime.startAll([
-      { plugin: createMockModelPlugin(), config: { replies: ["ok"] } },
-      { plugin: createMemorySessionPlugin(), config: {} },
-      { plugin: createBasicContextPlugin(), config: {} },
-      { plugin: createModeManagerPlugin(), config: { defaultMode: "build" } },
-      { plugin: createModePolicyPlugin(), config: { rootDir: workDir, requireApprovalInBuild: false } },
-      { plugin: createToolsPlugin(), config: {} },
-      { plugin: createAgentLoopPlugin(), config: {} },
-      { plugin: createWebUiPlugin(), config: { host: "127.0.0.1", port: 0, rootDir: workDir } },
-      { plugin: createEdaEprj3Plugin(), config: { rootDir: workDir } },
-      { plugin: createEdaVerifyPlugin(), config: { rootDir: workDir } },
-      { plugin: createEdaWebPanelPlugin(), config: {} }
-    ]);
 
     const web = runtime.getService(WebServerServiceKey);
     const eprj3 = runtime.getService(Eprj3EngineServiceKey);

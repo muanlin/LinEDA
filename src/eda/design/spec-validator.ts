@@ -21,7 +21,7 @@ import type {
   DesignSchPlaceSpec,
   DesignSchWireSpec,
   DesignSpec
-} from "../../contracts/services/eda.ts";
+} from "../contracts/eda.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -307,16 +307,52 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
       return m.trim();
     });
   }
+  const rawEvidence = raw["evidence"];
+  if (rawEvidence !== undefined && !Array.isArray(rawEvidence)) {
+    throw new Error("design.evidence 必须是数组");
+  }
+  const evidence = rawEvidence?.map((entry: unknown, index) => {
+    const ctx = `design.evidence[${index}]`;
+    if (!isRecord(entry)) throw new Error(`${ctx} 必须是对象`);
+    const ref = reqString(entry, "ref", ctx);
+    const sourceUrl = reqString(entry, "sourceUrl", ctx);
+    if (!components.some((part) => part.ref === ref) ||
+        !URL.canParse(sourceUrl) || new URL(sourceUrl).protocol !== "https:") {
+      throw new Error(`${ctx} 需要已声明的器件位号和 HTTPS 资料地址`);
+    }
+    return { ref, sourceUrl, locator: reqString(entry, "locator", ctx), finding: reqString(entry, "finding", ctx) };
+  });
 
   // sch
   if (!isRecord(raw["sch"])) {
     throw new Error("design.sch 必须是对象");
   }
   const schRaw = raw["sch"];
-  if (!Array.isArray(schRaw["place"])) {
+  const groupInput = schRaw["autoPlaceGroups"];
+  let autoPlaceGroups: readonly (readonly string[])[] | undefined;
+  if (groupInput !== undefined) {
+    if (!Array.isArray(groupInput) || groupInput.length === 0) {
+      throw new Error("design.sch.autoPlaceGroups 必须是非空位号分组数组");
+    }
+    const grouped = new Set<string>();
+    autoPlaceGroups = groupInput.map((group: unknown, index) => {
+      if (!Array.isArray(group) || group.length === 0) {
+        throw new Error(`design.sch.autoPlaceGroups[${index}] 必须是非空位号数组`);
+      }
+      return group.map((ref: unknown) => {
+        if (typeof ref !== "string" || !components.some((part) => part.ref === ref) || grouped.has(ref)) {
+          throw new Error(`design.sch.autoPlaceGroups 包含未知或重复位号 '${String(ref)}'`);
+        }
+        grouped.add(ref);
+        return ref;
+      });
+    });
+  }
+  const schPlaceInput = schRaw["place"] === undefined && autoPlaceGroups ? [] : schRaw["place"];
+  if (!Array.isArray(schPlaceInput)) {
     throw new Error("design.sch.place 必须是数组");
   }
-  const schPlace: DesignSchPlaceSpec[] = schRaw["place"].map((item, idx) => {
+  const schPlace: DesignSchPlaceSpec[] = schPlaceInput.map((item, idx) => {
     const ctx = `design.sch.place[${idx}]`;
     if (!isRecord(item)) throw new Error(`${ctx} 必须是对象`);
     const sheet = optString(item, "sheet", ctx);
@@ -410,11 +446,29 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
     if (typeof pcbRaw["autoPlace"] === "boolean") {
       autoPlace = pcbRaw["autoPlace"];
     } else if (isRecord(pcbRaw["autoPlace"])) {
-      const marginMil = optNumber(pcbRaw["autoPlace"], "marginMil", "design.pcb.autoPlace");
-      const clearanceMil = optNumber(pcbRaw["autoPlace"], "clearanceMil", "design.pcb.autoPlace");
+      const placement = pcbRaw["autoPlace"];
+      const marginMil = optNumber(placement, "marginMil", "design.pcb.autoPlace");
+      const clearanceMil = optNumber(placement, "clearanceMil", "design.pcb.autoPlace");
+      const rawProximity = placement["proximity"];
+      if (rawProximity !== undefined && !Array.isArray(rawProximity)) {
+        throw new Error("design.pcb.autoPlace.proximity 必须是数组");
+      }
+      const proximity = rawProximity?.map((entry: unknown, index) => {
+        const ctx = `design.pcb.autoPlace.proximity[${index}]`;
+        if (!isRecord(entry)) throw new Error(`${ctx} 必须是对象`);
+        const ref = reqString(entry, "ref", ctx);
+        const nearRef = reqString(entry, "nearRef", ctx);
+        const maxDistanceMil = reqNumber(entry, "maxDistanceMil", ctx);
+        if (ref === nearRef || ![ref, nearRef].every((name) => components.some((part) => part.ref === name)) ||
+            maxDistanceMil <= 0) {
+          throw new Error(`${ctx} 需要两个不同的有效位号及大于零的 maxDistanceMil`);
+        }
+        return { ref, nearRef, maxDistanceMil };
+      });
       autoPlace = {
         ...(marginMil !== undefined ? { marginMil } : {}),
-        ...(clearanceMil !== undefined ? { clearanceMil } : {})
+        ...(clearanceMil !== undefined ? { clearanceMil } : {}),
+        ...(proximity !== undefined ? { proximity } : {})
       };
     } else if (pcbRaw["autoPlace"] !== undefined) {
       throw new Error("design.pcb.autoPlace 必须是布尔值或 { marginMil?, clearanceMil? } 对象");
@@ -549,12 +603,14 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
     board,
     components,
     nets,
+    ...(evidence !== undefined ? { evidence } : {}),
     sch: {
       place: schPlace,
       wires: schWires,
       ...(schFlags !== undefined ? { flags: schFlags } : {}),
       ...(schGroups !== undefined ? { groups: schGroups } : {}),
-      ...(autoWire !== undefined ? { autoWire } : {})
+      ...(autoWire !== undefined ? { autoWire } : {}),
+      ...(autoPlaceGroups !== undefined ? { autoPlaceGroups } : {})
     },
     ...(pcb !== undefined ? { pcb } : {}),
     ...(intent !== undefined ? { intent } : {})

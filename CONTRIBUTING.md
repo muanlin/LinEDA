@@ -20,12 +20,12 @@
 ## 3. 代码、契约与插件规范
 
 - **严格 TypeScript**：遵守 `tsconfig.json` 的 `strict`、`noUncheckedIndexedAccess`、`exactOptionalPropertyTypes`、`verbatimModuleSyntax`；边界输入（JSON / YAML / `.eprj3` 日志行 / CLI JSON 响应 / Tool 参数 / 外部配置）一律使用 `unknown` 并做运行时校验，禁用 `any` 与不安全类型断言。
-- **插件隔离边界**：业务协作仅通过 `src/contracts/` 的 `ServiceKey` 与 `src/sdk.ts` 完成，严禁插件之间互相导入内部实现。
+- **插件隔离边界**：业务协作仅通过 `lincode/sdk`（经 `src/sdk.ts` 再导出）与 `src/eda/contracts/` 的 `ServiceKey` 完成，严禁插件之间互相导入内部实现。
 - **时空可组合生命周期**：所有工具、命令、事件监听、定时器、子进程与嘉立创EDA无头会话在取得时立即通过 `ctx.onDispose`、`ctx.effect`、`ctx.inject` 或 `ctx.plugin` 纳入 `PluginScope`，保证卸载、休眠与事务性热重载（`reload`）时精确回收。
 - **安全边界**：
-  - 所有文件与 `.eprj3` 目录读写必须经过 `src/core/shared/path-guard.ts` 路径守卫，阻断越界路径与符号链接逃逸；
+  - 所有文件与 `.eprj3` 目录读写必须经过 `lincode/workspace` 公开路径守卫，阻断越界路径与符号链接逃逸；
   - 嘉立创EDA CLI 调用必须使用参数数组（`spawn` / `execFile`，禁止拼接 shell 字符串），所有写盘、脚本执行（`invoke`）与制造导出动作均受 `PolicyServiceKey` 与审批策略管控。
-- **零运行依赖优先**：优先使用 Node.js >= 24 内置能力（`node:fs`、`node:child_process`、`node:test`、`node:zlib`、`fetch` 等），避免引入重型第三方运行时依赖。
+- **唯一运行时依赖**：基座能力一律来自 `lincode` 公开入口（`lincode/sdk`、`lincode/host`、`lincode/workspace`、`lincode/documents`）；其余优先使用 Node.js >= 24 内置能力（`node:fs`、`node:child_process`、`node:test`、`node:zlib`、`fetch` 等），不得引入其他第三方运行时依赖。
 
 ## 4. 文档同步与版本管理
 

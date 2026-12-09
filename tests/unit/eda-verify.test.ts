@@ -9,7 +9,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { DesignSpec } from "../../src/contracts/services/eda.ts";
+import type { DesignSpec } from "../../src/eda/contracts/eda.ts";
 import {
   definePlugin,
   EdaVerifyServiceKey,
@@ -17,12 +17,10 @@ import {
   ToolExecutorKey,
   ToolRegistryKey
 } from "../../src/sdk.ts";
-import { PluginRuntime } from "../../src/runtime/plugin-runtime.ts";
-import { createModeManagerPlugin } from "../../src/plugins/mode-manager.ts";
-import { createModePolicyPlugin } from "../../src/plugins/policy-mode.ts";
-import { createToolsPlugin } from "../../src/plugins/tools.ts";
-import { createEdaEprj3Plugin } from "../../src/plugins/eda-eprj3.ts";
-import { createEdaVerifyPlugin } from "../../src/plugins/eda-verify.ts";
+import { startEdaTestRuntime } from "../helpers/eda-runtime.ts";
+import edaEprj3Plugin from "../../src/eda/plugins/eprj3.ts";
+import edaVerifyPlugin from "../../src/eda/plugins/verify.ts";
+import type { EdaEventMap } from "../../src/eda/contracts/events.ts";
 import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
 import { createEdaVerifyService } from "../../src/eda/verify/service.ts";
 import { runNetlistAudit } from "../../src/eda/verify/intent-netlist.ts";
@@ -289,33 +287,33 @@ test("Phase 4: 五级离线校验引擎正反例与 eda-verify 插件集成", as
 
   await t.test("4. eda-verify 插件在 Plan 只读模式下放行校验并派发 eda:verify:completed 事件", async () => {
     const workDir = await mkdtemp(join(tmpdir(), "lineda-verify-plugin-"));
-    const runtime = new PluginRuntime(() => ({ info: () => {}, warn: () => {}, error: () => {} }));
     const verifyEvents: string[] = [];
+
+    const spyPlugin = definePlugin({
+      id: "test-verify-spy",
+      version: "0.1.0",
+      apiVersion: PLUGIN_API_VERSION,
+      activate(ctx) {
+        ctx.on<EdaEventMap["eda:verify:completed"]>("eda:verify:completed", (p) => {
+          verifyEvents.push(`${p.projectName}:${p.ok}:${p.errorCount}`);
+        });
+      }
+    });
+
+    const runtime = await startEdaTestRuntime(workDir, [
+      { id: "mode-manager", config: { defaultMode: "plan" } },
+      { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false } },
+      { id: "tools", config: {} }
+    ], [
+      { plugin: edaEprj3Plugin, config: { rootDir: workDir } },
+      { plugin: edaVerifyPlugin, config: { rootDir: workDir } },
+      { plugin: spyPlugin, config: {} }
+    ]);
 
     try {
       const spec = buildCleanTypeCLdoSpec();
       const eprj3 = createEprj3EngineService(workDir);
       await eprj3.buildDesign(spec, { projectDir: "clean-ldo" });
-
-      const spyPlugin = definePlugin({
-        id: "test-verify-spy",
-        version: "0.1.0",
-        apiVersion: PLUGIN_API_VERSION,
-        activate(ctx) {
-          ctx.on("eda:verify:completed", (p) => {
-            verifyEvents.push(`${p.projectName}:${p.ok}:${p.errorCount}`);
-          });
-        }
-      });
-
-      await runtime.startAll([
-        { plugin: createModeManagerPlugin(), config: { defaultMode: "plan" } },
-        { plugin: createModePolicyPlugin(), config: { rootDir: workDir, requireApprovalInBuild: false } },
-        { plugin: createToolsPlugin(), config: {} },
-        { plugin: createEdaEprj3Plugin(), config: { rootDir: workDir } },
-        { plugin: createEdaVerifyPlugin(), config: { rootDir: workDir } },
-        { plugin: spyPlugin, config: {} }
-      ]);
 
       assert.equal(runtime.hasService(EdaVerifyServiceKey), true);
       const registry = runtime.getService(ToolRegistryKey);

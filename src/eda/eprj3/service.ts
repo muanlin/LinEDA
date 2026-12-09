@@ -19,8 +19,8 @@ import type {
   Eprj3PlanReport,
   Eprj3ProjectSummary,
   JlcCliService
-} from "../../contracts/services/eda.ts";
-import { resolveSafeWritePath } from "../../core/shared/path-guard.ts";
+} from "../contracts/eda.ts";
+import { resolveSafeWritePath } from "lincode/workspace";
 import {
   ClientInstantiationError,
   instantiateDesignInClient,
@@ -36,6 +36,7 @@ import { validateDesignSpec } from "../design/spec-validator.ts";
 import { extractProjectGeometry } from "./geometry.ts";
 import { applyEprj3Patch } from "./patcher.ts";
 import { loadEprj3Project, summarizeLoadedProject } from "./project-loader.ts";
+import { clearOfflineDraftMark, markOfflineDraft } from "./offline-draft.ts";
 
 export interface Eprj3EngineServiceDeps {
   readonly getCli?: (() => JlcCliService | undefined) | undefined;
@@ -103,6 +104,7 @@ export function createEprj3EngineService(
         const res = await buildEprj3Project(workspaceRoot, rawSpec, options);
         if (res.written) {
           designSpecCache.set(cacheKeyFor(res.projectDir), validateDesignSpec(rawSpec));
+          await markOfflineDraft(res.projectDir, "离线矢量构建（mode='offline'）");
         }
         return res;
       }
@@ -150,6 +152,7 @@ export function createEprj3EngineService(
             if (!inst.ok) throw new ClientInstantiationError(inst.fallbackReason);
             const { loaded } = inst;
             designSpecCache.set(cacheKeyFor(loaded.projectDir), materialized);
+            await clearOfflineDraftMark(loaded.projectDir);
             return {
               ok: true,
               written: true,
@@ -167,6 +170,7 @@ export function createEprj3EngineService(
             const offline = await buildEprj3Project(workspaceRoot, enriched, options);
             if (offline.written) {
               designSpecCache.set(cacheKeyFor(offline.projectDir), materialized);
+              await markOfflineDraft(offline.projectDir, `客户端两阶段实例化失败，auto 回退离线草稿: ${err.message}`);
             }
             return {
               ...offline,
@@ -185,6 +189,7 @@ export function createEprj3EngineService(
       const offlineRes = await buildEprj3Project(workspaceRoot, rawSpec, options);
       if (offlineRes.written) {
         designSpecCache.set(cacheKeyFor(offlineRes.projectDir), validated);
+        await markOfflineDraft(offlineRes.projectDir, "客户端不可用或未启用，离线矢量构建");
       }
       return offlineRes;
     },

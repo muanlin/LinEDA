@@ -12,7 +12,7 @@ import type {
   PcbPoint,
   SheetPoint,
   SheetUnit
-} from "../../contracts/services/eda.ts";
+} from "../contracts/eda.ts";
 
 const MIL_PER_MM = 1000 / 25.4;
 const MIL_PER_SHEET_UNIT = 10;

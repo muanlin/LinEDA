@@ -89,71 +89,93 @@ export async function verifyPluginPackage(pkgDir) {
     throw new Error(`LinEDA 插件包必须设置 "type": "module"，当前为 ${String(pkg.type)}`);
   }
 
-  const manifest = pkg.lineda;
+  const manifest = pkg.lincode;
   if (!isRecord(manifest)) {
-    throw new Error("package.json 缺少 lineda 插件清单字段");
+    throw new Error("package.json 缺少 lincode 插件清单字段");
   }
   if (!isApiVersionCompatible(manifest.apiVersion)) {
-    throw new Error(`不支持的 lineda.apiVersion: ${String(manifest.apiVersion)}（要求 '1.0'）`);
+    throw new Error(`不支持的 lincode.apiVersion: ${String(manifest.apiVersion)}（要求 '1.0'）`);
   }
   if (!VALID_TIERS.has(manifest.permissionTier)) {
     throw new Error(
-      `非法的 lineda.permissionTier: ${String(manifest.permissionTier)}（可选: readonly / workspace-write / exec / network / full）`
+      `非法的 lincode.permissionTier: ${String(manifest.permissionTier)}（可选: readonly / workspace-write / exec / network / full）`
     );
   }
 
-  const entryRel =
+  // 单入口包：lincode.entry 或 main；多入口应用包：exports 中的插件子路径（*/plugins/*）
+  let entryRels;
+  const singleEntry =
     typeof manifest.entry === "string" && manifest.entry.trim() !== ""
       ? manifest.entry.trim()
       : typeof pkg.main === "string" && pkg.main.trim() !== ""
         ? pkg.main.trim()
         : undefined;
-  if (!entryRel) {
-    throw new Error("缺少 lineda.entry 或 main 入口路径");
-  }
-
-  const entryAbs = resolve(absDir, entryRel);
-  const relToRoot = relative(absDir, entryAbs);
-  if (relToRoot.startsWith("..") || isAbsolute(relToRoot)) {
-    throw new Error(`插件入口路径越界: ${entryRel}`);
-  }
-  if (!existsSync(entryAbs)) {
-    throw new Error(`插件入口文件不存在: ${entryAbs}`);
-  }
-  const realRoot = realpathSync(absDir);
-  const realEntry = realpathSync(entryAbs);
-  const realRel = relative(realRoot, realEntry);
-  if (realRel.startsWith("..") || isAbsolute(realRel)) {
-    throw new Error(`插件入口符号链接越界: ${entryRel}`);
-  }
-
-  for (const fileName of readdirSync(absDir)) {
-    if (fileName === ".env" || (fileName.startsWith(".env.") && fileName !== ".env.example")) {
-      throw new Error(`检测到敏感环境文件 '${fileName}'，禁止包含在插件发布目录中`);
+  if (singleEntry) {
+    entryRels = [singleEntry];
+  } else {
+    entryRels = [];
+    if (isRecord(pkg.exports)) {
+      for (const [subpath, target] of Object.entries(pkg.exports)) {
+        if (!subpath.includes("/plugins/")) continue;
+        const file = typeof target === "string" ? target : isRecord(target) ? target.default : undefined;
+        if (typeof file === "string" && file.trim() !== "") entryRels.push(file.trim());
+      }
+    }
+    if (entryRels.length === 0) {
+      throw new Error("缺少 lincode.entry / main 入口，且 exports 中无插件子路径（*/plugins/*）");
     }
   }
 
-  try {
-    const mod = await import(`${pathToFileURL(entryAbs).href}?v=${Date.now()}`);
-    if (!isValidPluginExport(mod)) {
-      throw new Error(`入口模块 '${entryRel}' 未导出合法的 LinEDA PluginDefinition 或 DSH apply 插件`);
+  for (const entryRel of entryRels) {
+    const entryAbs = resolve(absDir, entryRel);
+    const relToRoot = relative(absDir, entryAbs);
+    if (relToRoot.startsWith("..") || isAbsolute(relToRoot)) {
+      throw new Error(`插件入口路径越界: ${entryRel}`);
     }
-  } catch (err) {
-    const isPeerLincodeMissing =
-      err instanceof Error &&
-      "code" in err &&
-      err.code === "ERR_MODULE_NOT_FOUND" &&
-      err.message.includes("package 'lineda'");
-    if (!isPeerLincodeMissing) {
-      throw err;
+    if (!existsSync(entryAbs)) {
+      throw new Error(`插件入口文件不存在: ${entryAbs}`);
     }
-    const source = readFileSync(entryAbs, "utf8");
-    const hasExport =
-      /\bexport\s+default\b/.test(source) ||
-      /\bexport\s+(?:async\s+)?function\s+(?:apply|createPlugin)\b/.test(source) ||
-      /\bexport\s+(?:const|let)\s+(?:plugin|apply|createPlugin)\b/.test(source);
-    if (!hasExport) {
-      throw new Error(`入口模块 '${entryRel}' 未导出合法的 LinEDA PluginDefinition 或 DSH apply 插件`);
+    const realRoot = realpathSync(absDir);
+    const realEntry = realpathSync(entryAbs);
+    const realRel = relative(realRoot, realEntry);
+    if (realRel.startsWith("..") || isAbsolute(realRel)) {
+      throw new Error(`插件入口符号链接越界: ${entryRel}`);
+    }
+  }
+
+  // 发布目录禁止携带敏感环境文件；源码仓库形态（含 .gitignore，.env 已被忽略）跳过
+  if (!existsSync(resolve(absDir, ".gitignore"))) {
+    for (const fileName of readdirSync(absDir)) {
+      if (fileName === ".env" || (fileName.startsWith(".env.") && fileName !== ".env.example")) {
+        throw new Error(`检测到敏感环境文件 '${fileName}'，禁止包含在插件发布目录中`);
+      }
+    }
+  }
+
+  for (const entryRel of entryRels) {
+    const entryAbs = resolve(absDir, entryRel);
+    try {
+      const mod = await import(`${pathToFileURL(entryAbs).href}?v=${Date.now()}`);
+      if (!isValidPluginExport(mod)) {
+        throw new Error(`入口模块 '${entryRel}' 未导出合法的 LinCode PluginDefinition 或 DSH apply 插件`);
+      }
+    } catch (err) {
+      const isPeerLincodeMissing =
+        err instanceof Error &&
+        "code" in err &&
+        err.code === "ERR_MODULE_NOT_FOUND" &&
+        err.message.includes("package 'lincode'");
+      if (!isPeerLincodeMissing) {
+        throw err;
+      }
+      const source = readFileSync(entryAbs, "utf8");
+      const hasExport =
+        /\bexport\s+default\b/.test(source) ||
+        /\bexport\s+(?:async\s+)?function\s+(?:apply|createPlugin)\b/.test(source) ||
+        /\bexport\s+(?:const|let)\s+(?:plugin|apply|createPlugin)\b/.test(source);
+      if (!hasExport) {
+        throw new Error(`入口模块 '${entryRel}' 未导出合法的 LinCode PluginDefinition 或 DSH apply 插件`);
+      }
     }
   }
 
@@ -162,7 +184,7 @@ export async function verifyPluginPackage(pkgDir) {
     version: pkg.version,
     pluginId: typeof manifest.pluginId === "string" ? manifest.pluginId : pkg.name,
     permissionTier: manifest.permissionTier,
-    entry: entryRel
+    entry: entryRels.join(", ")
   };
 }
 

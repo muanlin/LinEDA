@@ -23,13 +23,10 @@ import {
   type JlcCliRemoteSession,
   type SlashCommandIo
 } from "../../src/sdk.ts";
-import { PluginRuntime } from "../../src/runtime/plugin-runtime.ts";
-import { createCommandsPlugin } from "../../src/plugins/commands.ts";
-import { createModeManagerPlugin } from "../../src/plugins/mode-manager.ts";
-import { createModePolicyPlugin } from "../../src/plugins/policy-mode.ts";
-import { createToolsPlugin } from "../../src/plugins/tools.ts";
-import { createEdaCliPlugin } from "../../src/plugins/eda-cli.ts";
-import { createEdaLibraryPlugin } from "../../src/plugins/eda-library.ts";
+import { startEdaTestRuntime } from "../helpers/eda-runtime.ts";
+import edaCliPlugin from "../../src/eda/plugins/cli.ts";
+import edaLibraryPlugin from "../../src/eda/plugins/library.ts";
+import type { EdaEventMap } from "../../src/eda/contracts/events.ts";
 import {
   isVersionAtLeast,
   parseCliJsonEnvelope,
@@ -303,12 +300,8 @@ test("Phase 3: 嘉立创EDA CLI 桥接、版本门禁、会话零泄漏与官方
     try {
       // 2a. 低版本拒绝
       const lowMock = createMockCliRunner({ version: "4.1.80", connected: true });
-      const rtLow = new PluginRuntime(() => ({ info: () => {}, warn: () => {}, error: () => {} }));
-      await rtLow.startAll([
-        {
-          plugin: createEdaCliPlugin(),
-          config: { rootDir: workDir, cliPath: "mock-lceda-pro", runner: lowMock.runner }
-        }
+      const rtLow = await startEdaTestRuntime(workDir, [], [
+        { plugin: edaCliPlugin, config: { rootDir: workDir, cliPath: "mock-lceda-pro", runner: lowMock.runner } }
       ]);
       try {
         const cli = rtLow.getService(JlcCliServiceKey);
@@ -327,10 +320,9 @@ test("Phase 3: 嘉立创EDA CLI 桥接、版本门禁、会话零泄漏与官方
         connected: false,
         connectAfterBoot: true
       });
-      const rtCold = new PluginRuntime(() => ({ info: () => {}, warn: () => {}, error: () => {} }));
-      await rtCold.startAll([
+      const rtCold = await startEdaTestRuntime(workDir, [], [
         {
-          plugin: createEdaCliPlugin(),
+          plugin: edaCliPlugin,
           config: {
             rootDir: workDir,
             cliPath: "mock-lceda-pro",
@@ -367,24 +359,20 @@ test("Phase 3: 嘉立创EDA CLI 桥接、版本门禁、会话零泄漏与官方
       version: "0.1.0",
       apiVersion: PLUGIN_API_VERSION,
       activate(ctx) {
-        ctx.on("eda:cli:session:opened", (p) => {
+        ctx.on<EdaEventMap["eda:cli:session:opened"]>("eda:cli:session:opened", (p) => {
           lifecycleEvents.push(`open:${p.sessionId}`);
         });
-        ctx.on("eda:cli:session:closed", (p) => {
+        ctx.on<EdaEventMap["eda:cli:session:closed"]>("eda:cli:session:closed", (p) => {
           lifecycleEvents.push(`close:${p.sessionId}:${p.reason}`);
         });
       }
     });
 
-    const runtime = new PluginRuntime(() => ({ info: () => {}, warn: () => {}, error: () => {} }));
+    const runtime = await startEdaTestRuntime(workDir, [], [
+      { plugin: edaCliPlugin, config: { rootDir: workDir, cliPath: "mock-lceda-pro", runner: mock.runner } },
+      { plugin: spyPlugin, config: {} }
+    ]);
     try {
-      await runtime.startAll([
-        {
-          plugin: createEdaCliPlugin(),
-          config: { rootDir: workDir, cliPath: "mock-lceda-pro", runner: mock.runner }
-        },
-        { plugin: spyPlugin, config: {} }
-      ]);
 
       const cli = runtime.getService(JlcCliServiceKey);
 
@@ -413,7 +401,7 @@ test("Phase 3: 嘉立创EDA CLI 桥接、版本门禁、会话零泄漏与官方
       assert.equal(cli.listActiveSessions().length, 1);
 
       await runtime.reload({
-        plugin: createEdaCliPlugin(),
+        plugin: edaCliPlugin,
         config: { rootDir: workDir, cliPath: "mock-lceda-pro", runner: mock.runner }
       });
       assert.ok(mock.state.closedSessionIds.includes(leaked.sessionId), "热重载时旧会话必须被回收");
@@ -428,20 +416,17 @@ test("Phase 3: 嘉立创EDA CLI 桥接、版本门禁、会话零泄漏与官方
   await t.test("4. eda-library 官方库检索、几何标准化、缓存命中与 policy-mode + /eda-doctor 联动", async () => {
     const workDir = await mkdtemp(join(tmpdir(), "lineda-lib-test-"));
     const mock = createMockCliRunner({ version: "4.1.94", connected: true });
-    const runtime = new PluginRuntime(() => ({ info: () => {}, warn: () => {}, error: () => {} }));
+    const runtime = await startEdaTestRuntime(workDir, [
+      { id: "commands", config: {} },
+      { id: "mode-manager", config: { defaultMode: "plan" } },
+      { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false } },
+      { id: "tools", config: {} }
+    ], [
+      { plugin: edaCliPlugin, config: { rootDir: workDir, cliPath: "mock-lceda-pro", runner: mock.runner } },
+      { plugin: edaLibraryPlugin, config: {} }
+    ]);
 
     try {
-      await runtime.startAll([
-        { plugin: createCommandsPlugin(), config: {} },
-        { plugin: createModeManagerPlugin(), config: { defaultMode: "plan" } },
-        { plugin: createModePolicyPlugin(), config: { rootDir: workDir, requireApprovalInBuild: false } },
-        { plugin: createToolsPlugin(), config: {} },
-        {
-          plugin: createEdaCliPlugin(),
-          config: { rootDir: workDir, cliPath: "mock-lceda-pro", runner: mock.runner }
-        },
-        { plugin: createEdaLibraryPlugin(), config: {} }
-      ]);
 
       assert.equal(runtime.hasService(JlcCliServiceKey), true);
       assert.equal(runtime.hasService(EdaLibraryServiceKey), true);
@@ -583,23 +568,23 @@ test("Phase 3: 嘉立创EDA CLI 桥接、版本门禁、会话零泄漏与官方
       ]
     });
 
-    const runtime = new PluginRuntime(() => ({ info: () => {}, warn: () => {}, error: () => {} }));
-    try {
-      await runtime.startAll([
-        { plugin: createCommandsPlugin(), config: {} },
-        { plugin: createModeManagerPlugin(), config: { defaultMode: "plan" } },
-        { plugin: createModePolicyPlugin(), config: { rootDir: workDir, requireApprovalInBuild: false } },
-        { plugin: createToolsPlugin(), config: {} },
-        {
-          plugin: createEdaCliPlugin(),
-          config: {
-            rootDir: workDir,
-            cliPath: "mock-lceda-pro",
-            liveWatch: true,
-            runner: mock.runner
-          }
+    const runtime = await startEdaTestRuntime(workDir, [
+      { id: "commands", config: {} },
+      { id: "mode-manager", config: { defaultMode: "plan" } },
+      { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false } },
+      { id: "tools", config: {} }
+    ], [
+      {
+        plugin: edaCliPlugin,
+        config: {
+          rootDir: workDir,
+          cliPath: "mock-lceda-pro",
+          liveWatch: true,
+          runner: mock.runner
         }
-      ]);
+      }
+    ]);
+    try {
 
       const cli = runtime.getService(JlcCliServiceKey);
       const executor = runtime.getService(ToolExecutorKey);

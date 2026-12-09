@@ -7,12 +7,12 @@
 
 import { readdir, readFile } from "node:fs/promises";
 import { basename, join, relative, resolve } from "node:path";
-import { resolveSafeExistingPath } from "../../core/shared/path-guard.ts";
+import { resolveSafeExistingPath } from "lincode/workspace";
 import type {
   Eprj3PcbSummary,
   Eprj3ProjectSummary,
   Eprj3SheetSummary
-} from "../../contracts/services/eda.ts";
+} from "../contracts/eda.ts";
 import {
   parseV3LogText,
   type V3DocumentBlock,

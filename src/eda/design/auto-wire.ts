@@ -18,7 +18,7 @@ import type {
   DesignSchPlaceSpec,
   DesignSchWireSpec,
   DesignSpec
-} from "../../contracts/services/eda.ts";
+} from "../contracts/eda.ts";
 import { computeBBox, roundCoord, sheetPoint, symbolPinToSheet } from "../eprj3/units.ts";
 import { resolveSymbolPins } from "./presets.ts";
 
@@ -1330,4 +1330,44 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
       flags
     }
   };
+}
+
+/** 用功能分组的顺序补齐未指定的落点，坐标单位为 10 mil。单页槽位耗尽时自动增页（跨页网络由 auto-wire 以同名 port 连通）。 */
+export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
+  const groups = spec.sch.autoPlaceGroups;
+  if (!groups) return spec;
+  const place = [...spec.sch.place];
+  const placed = new Set(place.map((item) => item.ref));
+  const grouped = new Set(groups.flat());
+  const sheets = [...(spec.sheets?.length ? spec.sheets : ["P1"])];
+  const slotsOf = (sheet: string): { sheet: string; x: number; y: number }[] =>
+    [670, 550, 430, 310].flatMap((y) =>
+      Array.from({ length: 7 }, (_, column) => ({ sheet, x: 140 + column * 135, y }))
+    );
+  let slots = sheets.flatMap(slotsOf);
+  const sequence = [...groups, spec.components.filter((part) => !grouped.has(part.ref)).map((part) => part.ref)];
+  for (const ref of sequence.flat()) {
+    if (placed.has(ref)) continue;
+    const isFree = ({ sheet, x, y }: { sheet: string; x: number; y: number }): boolean =>
+      !place.some((item) =>
+        (item.sheet ?? sheets[0]) === sheet && Math.abs(item.x - x) < 110 && Math.abs(item.y - y) < 95
+      );
+    let slot = slots.find(isFree);
+    if (!slot) {
+      // 自动翻页：新增原理图页并扩展槽位，避免 >28 器件时硬报错阻断 design_plan
+      let pageNo = sheets.length + 1;
+      let nextSheet = `P${pageNo}`;
+      while (sheets.includes(nextSheet)) {
+        pageNo += 1;
+        nextSheet = `P${pageNo}`;
+      }
+      sheets.push(nextSheet);
+      slots = [...slots, ...slotsOf(nextSheet)];
+      slot = slots.find(isFree);
+    }
+    if (!slot) throw new Error(`原理图自动布局没有可用落点：${ref}。请增加原理图页或明确指定位置。`);
+    place.push({ ref, ...slot });
+    placed.add(ref);
+  }
+  return { ...spec, sheets, sch: { ...spec.sch, place } };
 }

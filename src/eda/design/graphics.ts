@@ -9,7 +9,7 @@
  *   彻底杜绝空壳符号与无丝印裸焊盘。
  */
 
-import type { DesignPadSpec, DesignPinSpec } from "../../contracts/services/eda.ts";
+import type { DesignPadSpec, DesignPinSpec } from "../contracts/eda.ts";
 import { serializeV3LogRecord } from "../eprj3/log-codec.ts";
 import { roundCoord } from "../eprj3/units.ts";
 import { buildOfficialA4FrameDocs, buildOfficialA4SheetRecords } from "./frame-a4.ts";

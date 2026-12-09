@@ -28,7 +28,7 @@ import type {
   Eprj3GeometryReport,
   Eprj3PinGeometry,
   Eprj3SchComponentGeometry
-} from "../../contracts/services/eda.ts";
+} from "../contracts/eda.ts";
 import {
   buildAttrIndex,
   classifySchComponent,

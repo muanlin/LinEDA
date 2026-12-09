@@ -54,7 +54,7 @@ try {
     commit,
     license: pkg.license || "MIT",
     syncedAt: new Date().toISOString().slice(0, 10),
-    note: "本目录完整保留上游 easyeda-eprj3-skill 原始代码与模板，零改动移植；请通过 `npm run skill:sync` 跟随上游更新，所有 LinCode 适配逻辑均位于 src/eda/skill/jlc-skill-adapter.ts 与 src/plugins/eda-jlc-skill.ts。"
+    note: "本目录完整保留上游 easyeda-eprj3-skill 原始代码与模板，零改动移植；请通过 `npm run skill:sync` 跟随上游更新，所有 LinCode 适配逻辑均位于 src/eda/skill/jlc-skill-adapter.ts 与 src/eda/plugins/jlc-skill.ts。"
   };
   writeFileSync(join(targetDir, "UPSTREAM.json"), `${JSON.stringify(meta, null, 2)}\n`, "utf8");
   console.log(`[sync-jlc-skill] Synced ${meta.name}@${meta.version} (${commit.slice(0, 10)}) -> ${targetDir}`);

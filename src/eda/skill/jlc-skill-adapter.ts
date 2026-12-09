@@ -21,9 +21,9 @@ import type {
   EdaJlcSkillRunResult,
   EdaJlcSkillService,
   JlcCliService
-} from "../../contracts/services/eda.ts";
-import { resolveLinEdaPackageRoot } from "../../core/shared/package-root.ts";
-import { resolveSafeExistingPath, resolveSafeWritePath } from "../../core/shared/path-guard.ts";
+} from "../contracts/eda.ts";
+import { resolveLinEdaPackageRoot } from "../shared/package-root.ts";
+import { resolveSafeExistingPath, resolveSafeWritePath } from "lincode/workspace";
 
 export interface JlcSkillAdapterOptions {
   /** 允许官方脚本读写的工程根目录（默认 `EDA_PROJECTS_DIR` 或当前工作目录） */

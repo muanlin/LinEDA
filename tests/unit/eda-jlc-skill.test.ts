@@ -13,11 +13,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { PluginRuntime } from "../../src/runtime/plugin-runtime.ts";
-import { createReadOnlyPolicyPlugin } from "../../src/plugins/policy-readonly.ts";
-import { createToolsPlugin } from "../../src/plugins/tools.ts";
-import { createCommandsPlugin } from "../../src/plugins/commands.ts";
-import { createEdaJlcSkillPlugin } from "../../src/plugins/eda-jlc-skill.ts";
+import { startEdaTestRuntime } from "../helpers/eda-runtime.ts";
+import edaJlcSkillPlugin from "../../src/eda/plugins/jlc-skill.ts";
 import {
   CommandRegistryKey,
   EdaJlcSkillServiceKey,
@@ -27,14 +24,14 @@ import {
 describe("eda-jlc-skill 官方 Skill 适配插件", () => {
   it("1. 正常挂载提供服务、注册工具与 /eda-skill，并完整读取官方原版文档与 Recipe", async () => {
     const workDir = await mkdtemp(join(tmpdir(), "lineda-jlc-skill-"));
-    const runtime = new PluginRuntime();
+    const runtime = await startEdaTestRuntime(workDir, [
+      { id: "policy-readonly", config: {} },
+      { id: "tools", config: {} },
+      { id: "commands", config: {} }
+    ], [
+      { plugin: edaJlcSkillPlugin, config: { rootDir: workDir } }
+    ]);
     try {
-      await runtime.startAll([
-        { plugin: createReadOnlyPolicyPlugin(), config: {} },
-        { plugin: createToolsPlugin(), config: {} },
-        { plugin: createCommandsPlugin(), config: {} },
-        { plugin: createEdaJlcSkillPlugin(), config: { rootDir: workDir } }
-      ]);
 
       assert.equal(runtime.hasService(EdaJlcSkillServiceKey), true);
       const skill = runtime.getService(EdaJlcSkillServiceKey);
@@ -77,13 +74,13 @@ describe("eda-jlc-skill 官方 Skill 适配插件", () => {
 
   it("2. 直接运行未改动的上游官方脚本（recipe.js / init.js / validate.js）并正确校验输出", async () => {
     const workDir = await mkdtemp(join(tmpdir(), "lineda-jlc-skill-run-"));
-    const runtime = new PluginRuntime();
+    const runtime = await startEdaTestRuntime(workDir, [
+      { id: "policy-readonly", config: {} },
+      { id: "tools", config: {} }
+    ], [
+      { plugin: edaJlcSkillPlugin, config: { rootDir: workDir } }
+    ]);
     try {
-      await runtime.startAll([
-        { plugin: createReadOnlyPolicyPlugin(), config: {} },
-        { plugin: createToolsPlugin(), config: {} },
-        { plugin: createEdaJlcSkillPlugin(), config: { rootDir: workDir } }
-      ]);
 
       const skill = runtime.getService(EdaJlcSkillServiceKey);
 
@@ -118,13 +115,13 @@ describe("eda-jlc-skill 官方 Skill 适配插件", () => {
 
   it("3. 安全边界守卫：拦截非白名单脚本、只读模式写脚本与 path-guard 目录穿越", async () => {
     const workDir = await mkdtemp(join(tmpdir(), "lineda-jlc-skill-sec-"));
-    const runtime = new PluginRuntime();
+    const runtime = await startEdaTestRuntime(workDir, [
+      { id: "policy-readonly", config: {} },
+      { id: "tools", config: {} }
+    ], [
+      { plugin: edaJlcSkillPlugin, config: { rootDir: workDir } }
+    ]);
     try {
-      await runtime.startAll([
-        { plugin: createReadOnlyPolicyPlugin(), config: {} },
-        { plugin: createToolsPlugin(), config: {} },
-        { plugin: createEdaJlcSkillPlugin(), config: { rootDir: workDir } }
-      ]);
 
       const skill = runtime.getService(EdaJlcSkillServiceKey);
 

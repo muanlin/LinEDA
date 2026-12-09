@@ -10,7 +10,7 @@
  * 任何外部/系统库器件均可通过 `DesignComponentSpec.customPins` / `customPads` 注入真实客户端几何。
  */
 
-import type { DesignPadSpec, DesignPinSpec } from "../../contracts/services/eda.ts";
+import type { DesignPadSpec, DesignPinSpec } from "../contracts/eda.ts";
 
 export interface SymbolPreset {
   readonly name: string;

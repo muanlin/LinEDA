@@ -19,7 +19,7 @@ import type {
   EdaLibraryService,
   JlcCliService,
   JlcCliSessionInfo
-} from "../../src/contracts/services/eda.ts";
+} from "../../src/eda/contracts/eda.ts";
 import {
   instantiateDesignInClient,
   stripEmptyShells

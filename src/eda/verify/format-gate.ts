@@ -13,7 +13,7 @@
 import type {
   EdaVerifyFinding,
   Eprj3GeometryReport
-} from "../../contracts/services/eda.ts";
+} from "../contracts/eda.ts";
 import type { LoadedEprj3Project } from "../eprj3/project-loader.ts";
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {

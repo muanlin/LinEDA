@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { resolveSafeWritePath } from "../../core/shared/path-guard.ts";
+import { resolveSafeWritePath } from "lincode/workspace";
 import { loadEprj3Project, type LoadedEprj3Project } from "./project-loader.ts";
 
 const pendingWrites = new Map<string, Promise<void>>();
@@ -19,6 +19,40 @@ export async function withProjectWrite<T>(projectDir: string, run: () => Promise
   } finally {
     release();
     if (pendingWrites.get(key) === pending) pendingWrites.delete(key);
+  }
+}
+
+const RETRYABLE_RENAME_CODES: ReadonlySet<string> = new Set(["EPERM", "EBUSY", "EACCES"]);
+const RENAME_RETRY_DELAYS_MS: readonly number[] = [200, 400, 800, 1600, 3200, 5000];
+
+function errorCodeOf(err: unknown): string | undefined {
+  if (typeof err !== "object" || err === null || !("code" in err)) return undefined;
+  const code = (err as { readonly code?: unknown }).code;
+  return typeof code === "string" ? code : undefined;
+}
+
+/**
+ * Windows 目录 rename 韧性重试：客户端无头会话关闭后句柄释放是异步的，
+ * 发布紧接着 rename 暂存目录会撞锁报 EPERM（2026-12-09 mode='client' 发布失败根因）。
+ * 此处按指数退避等待句柄释放；错误码不可重试或目标路径已存在时立即失败，避免掩盖真实错误。
+ */
+export async function renameResilient(
+  from: string,
+  to: string,
+  renameImpl: (from: string, to: string) => Promise<void> = rename
+): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await renameImpl(from, to);
+      return;
+    } catch (err: unknown) {
+      const code = errorCodeOf(err);
+      const delay = RENAME_RETRY_DELAYS_MS[attempt];
+      if (code === undefined || !RETRYABLE_RENAME_CODES.has(code) || delay === undefined || existsSync(to)) {
+        throw err;
+      }
+      await new Promise((resolveSleep) => setTimeout(resolveSleep, delay));
+    }
   }
 }
 
@@ -85,21 +119,21 @@ export async function publishEprj3Build<T>(
       const published: string[] = [];
       try {
         for (const name of current) {
-          await rename(join(projectDir, name), join(backup, name));
+          await renameResilient(join(projectDir, name), join(backup, name));
           backedUp.push(name);
         }
         for (const name of next.filter(isProjectEntry)) {
-          await rename(join(candidate, name), join(projectDir, name));
+          await renameResilient(join(candidate, name), join(projectDir, name));
           published.push(name);
         }
         return { loaded: await loadEprj3Project(workspaceRoot, projectDir), result };
       } catch (err: unknown) {
         const failures: unknown[] = [];
         for (const name of published.reverse()) {
-          await rename(join(projectDir, name), join(candidate, name)).catch((error: unknown) => failures.push(error));
+          await renameResilient(join(projectDir, name), join(candidate, name)).catch((error: unknown) => failures.push(error));
         }
         for (const name of backedUp.reverse()) {
-          await rename(join(backup, name), join(projectDir, name)).catch((error: unknown) => failures.push(error));
+          await renameResilient(join(backup, name), join(projectDir, name)).catch((error: unknown) => failures.push(error));
         }
         if (failures.length > 0) {
           preserveStage = true;

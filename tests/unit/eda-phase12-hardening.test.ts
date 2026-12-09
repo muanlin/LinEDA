@@ -24,9 +24,10 @@ import type {
   EdaLibraryService,
   Eprj3PcbGeometry,
   JlcCliService
-} from "../../src/contracts/services/eda.ts";
+} from "../../src/eda/contracts/eda.ts";
 import { ModeServiceKey, PolicyServiceKey, ToolExecutorKey } from "../../src/sdk.ts";
-import { PluginRuntime } from "../../src/runtime/plugin-runtime.ts";
+import { startEdaTestRuntime } from "../helpers/eda-runtime.ts";
+import edaEprj3Plugin from "../../src/eda/plugins/eprj3.ts";
 import { createJlcCliService } from "../../src/eda/cli/session-pool.ts";
 import { createEdaLibraryService, isOfficialLcscId, rankAndFilterLibraryItems } from "../../src/eda/cli/library.ts";
 import { instantiateDesignInClient } from "../../src/eda/cli/instantiator.ts";
@@ -47,10 +48,6 @@ import { autoWireSchematic } from "../../src/eda/design/auto-wire.ts";
 import { autoRoutePcbGeometry } from "../../src/eda/design/auto-route.ts";
 import { extractProjectGeometry } from "../../src/eda/eprj3/geometry.ts";
 import { serializeV3LogRecord } from "../../src/eda/eprj3/log-codec.ts";
-import { createEdaEprj3Plugin } from "../../src/plugins/eda-eprj3.ts";
-import { createModeManagerPlugin } from "../../src/plugins/mode-manager.ts";
-import { createModePolicyPlugin } from "../../src/plugins/policy-mode.ts";
-import { createToolsPlugin } from "../../src/plugins/tools.ts";
 
 describe("Phase 1 & Phase 2 实机问题加固测试", () => {
   it("1. sanitizeProjectSegment 清洗斜杠与非法字符，且 skeletonOnly 不写出伪造 NetPort 记录", async () => {
@@ -418,14 +415,10 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
   it("5. policy-mode protectedSourceDirs 在 EDA Build 模式下硬拦截修改宿主源码/脚本", async () => {
     const rootDir = await mkdtemp(join(tmpdir(), "lineda-p1-guard-"));
     try {
-      const runtime = new PluginRuntime(() => ({ info: () => {}, warn: () => {}, error: () => {} }));
-      await runtime.startAll([
+      const runtime = await startEdaTestRuntime(rootDir, [
+        { id: "mode-manager", config: { defaultMode: "build", defaultPermission: "allow-all" } },
         {
-          plugin: createModeManagerPlugin(),
-          config: { defaultMode: "build", defaultPermission: "allow-all" }
-        },
-        {
-          plugin: createModePolicyPlugin(),
+          id: "policy-mode",
           config: {
             rootDir,
             requireApprovalInBuild: false,
@@ -439,7 +432,7 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
 
       const denySrc = await policy.evaluate("edit_file", { path: "src/eda/verify/local-drc.ts" });
       assert.equal(denySrc.decision, "deny");
-      assert.ok(denySrc.reason?.includes("受保护的宿主源码/配置路径"));
+      assert.ok(denySrc.reason?.includes("受宿主保护"));
 
       const denyScript = await policy.evaluate("write_file", { path: "scripts/pcb-reroute.ts" });
       assert.equal(denyScript.decision, "deny");
@@ -590,12 +583,12 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
       );
       assert.equal(buildRes.ok, true);
 
-      const runtime = new PluginRuntime(() => ({ info: () => {}, warn: () => {}, error: () => {} }));
-      await runtime.startAll([
-        { plugin: createModeManagerPlugin(), config: { defaultMode: "build", defaultPermission: "allow-all" } },
-        { plugin: createModePolicyPlugin(), config: { rootDir: dir, requireApprovalInBuild: false } },
-        { plugin: createToolsPlugin(), config: {} },
-        { plugin: createEdaEprj3Plugin(), config: { rootDir: dir } }
+      const runtime = await startEdaTestRuntime(dir, [
+        { id: "mode-manager", config: { defaultMode: "build", defaultPermission: "allow-all" } },
+        { id: "policy-mode", config: { rootDir: dir, requireApprovalInBuild: false } },
+        { id: "tools", config: {} }
+      ], [
+        { plugin: edaEprj3Plugin, config: { rootDir: dir } }
       ]);
       const exec = runtime.getService(ToolExecutorKey);
       const qOut = await exec.execute({
@@ -818,6 +811,10 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
             scripts["drc"] = code;
             return { ok: true, value: { passed: true, violations: [] } };
           }
+          if (code.includes("pcb_Drc.checkDetailed")) {
+            scripts["pcbDrc"] = code;
+            return { ok: true, value: { state: "passed", violations: [] } };
+          }
           return { ok: true, value: {} };
         },
         closeSession: async () => {},
@@ -853,7 +850,9 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
       await mfg.runClientSchDrc("proj");
       assert.ok(scripts["drc"]?.includes("openAndActivateDoc(p.uuid, 1)"));
       assert.ok(scripts["drc"]?.includes("waitForAllDocsConsistent"));
-      assert.ok(scripts["drc"]?.includes("openAndActivateDoc(pcbs[0].uuid, 3)"));
+      assert.ok(!scripts["drc"]?.includes("openAndActivateDoc(pcbs[0].uuid, 3)"));
+      assert.equal((await mfg.runClientPcbDrc?.("proj"))?.ok, true);
+      assert.ok(scripts["pcbDrc"]?.includes("openAndActivateDoc(pcbs[0].uuid, 3)"));
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

@@ -9,7 +9,7 @@ import { deflateSync } from "node:zlib";
 import type {
   Eprj3PcbGeometry,
   Eprj3SheetGeometry
-} from "../../contracts/services/eda.ts";
+} from "../contracts/eda.ts";
 
 type Rgb = readonly [number, number, number];
 

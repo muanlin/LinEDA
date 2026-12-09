@@ -5,7 +5,7 @@
  * 结合 `Eprj3EngineService` 提供结构化几何锚点（供多模态视觉自检）与离线 BOM 兜底导出。
  */
 
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type {
@@ -42,10 +42,11 @@ import type {
   EdaScreenshotResult,
   Eprj3EngineService,
   JlcCliService
-} from "../../contracts/services/eda.ts";
-import { resolveSafeExistingPath, resolveSafeWritePath } from "../../core/shared/path-guard.ts";
+} from "../contracts/eda.ts";
+import { resolveSafeExistingPath, resolveSafeWritePath } from "lincode/workspace";
 import { autoRoutePcbGeometry, type AutoRoutePcbOptions } from "../design/auto-route.ts";
 import { withProjectWrite } from "../eprj3/project-write.ts";
+import { loadEprj3Project } from "../eprj3/project-loader.ts";
 import { checkPcbCopperConnectivity } from "../verify/local-drc.ts";
 import { renderOfflinePcbPng, renderOfflineSchematicPng } from "./offline-preview.ts";
 
@@ -1730,7 +1731,17 @@ export function createEdaManufactureService(
 ): EdaManufactureService {
   // 缓存经 eda_pcb_rules 配置的线宽/间距规则，自动同步给 netclass_astar 布线器，保持客户端规则管理器与本地布线器一致
   const routeOptionsByProject = new Map<string, AutoRoutePcbOptions>();
-  const lastExports = new Map<string, EdaManufactureExportResult>();
+  const lastExports = new Map<string, { readonly fingerprint: string; readonly result: EdaManufactureExportResult }>();
+
+  async function fingerprintProject(projectDir: string): Promise<string> {
+    const loaded = await loadEprj3Project(workspaceRoot, projectDir);
+    const paths = [loaded.manifestPath, ...loaded.sheets.map((item) => item.absPath),
+      ...loaded.pcbs.map((item) => item.absPath)].sort();
+    const digests = await Promise.all(paths.map(async (path) =>
+      createHash("sha256").update(await readFile(path)).digest("hex")
+    ));
+    return createHash("sha256").update(JSON.stringify([paths, digests])).digest("hex");
+  }
 
   return {
     async exportClientNetlist(projectDir: string): Promise<EdaClientNetlistResult> {
@@ -2906,7 +2917,16 @@ export function createEdaManufactureService(
     },
 
     async getLastManufacturingExport(projectDir): Promise<EdaManufactureExportResult | undefined> {
-      return lastExports.get(await resolveSafeExistingPath(workspaceRoot, projectDir));
+      const entry = lastExports.get(await resolveSafeExistingPath(workspaceRoot, projectDir));
+      if (!entry || entry.fingerprint !== await fingerprintProject(projectDir)) return undefined;
+      const current = await Promise.all(Object.values(entry.result.nativeArtifacts ?? {}).map(async (artifact) => {
+        const path = await resolveSafeExistingPath(entry.result.outDir, artifact.path).catch(() => undefined);
+        if (!path) return false;
+        const digest = await readFile(path).then((content) => createHash("sha256").update(content).digest("hex"),
+          () => undefined);
+        return digest === artifact.sha256;
+      }));
+      return current.every(Boolean) ? entry.result : undefined;
     },
 
     async exportManufacturingPackage(
@@ -2931,6 +2951,7 @@ export function createEdaManufactureService(
       }).filter(([, enabled]) => enabled).map(([kind]) => kind);
       const projectKey = await resolveSafeExistingPath(workspaceRoot, projectDir);
       lastExports.delete(projectKey);
+      const fingerprint = await fingerprintProject(projectDir);
 
       const safeOutDir = await resolveSafeWritePath(workspaceRoot, options.outDir);
       await mkdir(safeOutDir, { recursive: true });
@@ -3030,6 +3051,7 @@ export function createEdaManufactureService(
       });
 
       const exportedKinds = new Set<string>();
+      const nativeArtifacts: Record<string, { path: string; sha256: string }> = {};
       const clientErrors: string[] = [];
       if (isRecord(cliVal)) {
         if (Array.isArray(cliVal["items"])) {
@@ -3054,7 +3076,9 @@ export function createEdaManufactureService(
               if (exportedFiles.some((file) => process.platform === "win32" ? file.toLowerCase() === path.toLowerCase() : file === path)) {
                 throw new Error(`导出文件名重复 '${safeName}'`);
               }
-              exportedFiles.push(await publishExportFile(safeOutDir, safeName, content));
+              const publishedPath = await publishExportFile(safeOutDir, safeName, content);
+              exportedFiles.push(publishedPath);
+              nativeArtifacts[key] = { path: publishedPath, sha256: createHash("sha256").update(content).digest("hex") };
               exportedKinds.add(key);
             } catch (err: unknown) {
               clientErrors.push(`${key}: ${err instanceof Error ? err.message : String(err)}`);
@@ -3081,14 +3105,17 @@ export function createEdaManufactureService(
         "投产前务必在嘉立创EDA专业版客户端与 Gerber 查看器中人工核对丝印、开窗、阻焊桥、板框槽孔与 SMT 极性方向。"
       );
 
+      const sameProject = fingerprint === await fingerprintProject(projectDir);
+      if (!sameProject) warnings.push("导出期间工程源文件有变化，请在当前工程上重新导出。");
       const result: EdaManufactureExportResult = {
-        ok: missingArtifacts.length === 0,
+        ok: missingArtifacts.length === 0 && sameProject,
         missingArtifacts,
         outDir: safeOutDir,
         exportedFiles,
+        nativeArtifacts,
         warnings
       };
-      if (requested.length > 0) lastExports.set(projectKey, result);
+      if (requested.length > 0 && sameProject) lastExports.set(projectKey, { fingerprint, result });
       return result;
     }
   };

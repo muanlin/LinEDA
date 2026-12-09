@@ -16,7 +16,7 @@ import type {
   ConnectivityIssue,
   DesignSpec,
   Eprj3PlanReport
-} from "../../contracts/services/eda.ts";
+} from "../contracts/eda.ts";
 import {
   footprintPadToPcb,
   mmToMil,
@@ -103,6 +103,20 @@ export function runPrewriteConnectivityGate(spec: DesignSpec): Eprj3PlanReport {
   const compByRef = new Map(spec.components.map((c) => [c.ref, c]));
   const errors: ConnectivityIssue[] = [];
   const warnings: ConnectivityIssue[] = [];
+  if (typeof spec.pcb?.autoPlace === "object" && spec.pcb.autoPlace.proximity?.length) {
+    const placements = new Map(spec.pcb.place.map((item) => [item.ref, item]));
+    for (const constraint of spec.pcb.autoPlace.proximity) {
+      const a = placements.get(constraint.ref);
+      const b = placements.get(constraint.nearRef);
+      const distance = a && b ? Math.hypot(a.xMil - b.xMil, a.yMil - b.yMil) : undefined;
+      if (distance !== undefined && distance <= constraint.maxDistanceMil) continue;
+      errors.push({
+        code: "PRE009", severity: "error", ref: constraint.ref,
+        message: `${constraint.ref} 与 ${constraint.nearRef} 原点距离：实测 ${distance === undefined ? "缺少落点" : `${roundCoord(distance, 2)} mil`}，要求 ≤ ${constraint.maxDistanceMil} mil`,
+        fixHint: "调整相关器件锚点或移动附近器件，再预检布局；核对间距要求的资料来源。"
+      });
+    }
+  }
 
   // 1. 解析全部原理图引脚绝对坐标
   const resolvedPinsRecord: Record<

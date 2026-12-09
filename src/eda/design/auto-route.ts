@@ -13,7 +13,7 @@ import type {
   BoundingBox2D,
   Eprj3PadGeometry,
   Eprj3PcbGeometry
-} from "../../contracts/services/eda.ts";
+} from "../contracts/eda.ts";
 import { roundCoord } from "../eprj3/units.ts";
 
 export interface RoutedTrackSegment {
@@ -1109,12 +1109,11 @@ export function autoRoutePcbGeometry(
       const customRule = netRuleMap.get(netName.toUpperCase());
       let widthCandidates: readonly number[];
       if (customRule) {
-        const hi = Math.max(6.5, roundCoord(customRule.defaultMil, 1));
-        const lo = Math.max(6.5, Math.min(hi, roundCoord(customRule.minMil, 1)));
-        const ladder = [hi, roundCoord((hi + lo) / 2, 1), lo, 14, 10, 8, 6.5].filter(
-          (w, idx, arr) => w >= 6.5 && w <= hi + 0.01 && arr.indexOf(w) === idx
+        const lo = Math.max(6.5, customRule.minMil);
+        const hi = Math.max(lo, customRule.defaultMil);
+        widthCandidates = [...new Set([hi, roundCoord((hi + lo) / 2, 2), lo])].filter(
+          (width) => width >= lo && width <= hi
         );
-        widthCandidates = ladder.length > 0 ? ladder : [hi, 10, 6.5];
       } else {
         widthCandidates = isPower
           ? [36, 30, 24, 20, 14, 10, 8, 6.5]

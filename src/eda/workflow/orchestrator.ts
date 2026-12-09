@@ -13,13 +13,78 @@ import type {
   EdaDeliveryReport,
   EdaDrcRules,
   EdaManufactureService,
+  EdaPcbTrackRuleSpec,
   EdaScreenshotItem,
   EdaVerifyService,
   EdaWorkflowRole,
   EdaWorkflowService,
   Eprj3EngineService
-} from "../../contracts/services/eda.ts";
+} from "../contracts/eda.ts";
 import { formatDesignRules } from "./design-rules.ts";
+
+export async function routeAndReviewDesign(
+  eprj3: Eprj3EngineService,
+  manufacture: EdaManufactureService,
+  projectDir: string,
+  trackRules: readonly EdaPcbTrackRuleSpec[],
+  clearanceMil?: number
+) {
+  const before = await eprj3.queryGeometry(projectDir);
+  if (before.pcbs.length !== 1 || !before.pcbs[0]) {
+    return { ok: false, stage: "board", message: "规则布线工作流需要恰好一张 PCB" };
+  }
+  const knownNets = new Set(before.pcbs[0].components.flatMap((part) =>
+    part.pads.flatMap((pad) => pad.netName ? [pad.netName] : [])
+  ));
+  const unknown = trackRules.flatMap((rule) => rule.nets.filter((net) => !knownNets.has(net)));
+  if (unknown.length) return { ok: false, stage: "rules", unknown };
+  const rules = await manufacture.managePcbRules(projectDir, {
+    action: "configure", trackRules, ...(clearanceMil !== undefined ? { clearanceMil } : {})
+  });
+  if (!rules.ok || !trackRules.every((rule) => rules.appliedTrackRules?.includes(rule.name))) {
+    return { ok: false, stage: "rules", rules, next: "核对客户端实际应用的网络类规则" };
+  }
+  const route = await manufacture.runClientAutoRoute(projectDir, {
+    strategy: "netclass_astar", save: true, clearExisting: false
+  });
+  if (!route.saved && !route.ok) {
+    return { ok: false, stage: "routing", route, next: "查看未布通网络及端点，调整局部布局后再试" };
+  }
+  const pcb = (await eprj3.queryGeometry(projectDir)).pcbs[0];
+  const widths = trackRules.flatMap((rule) => rule.nets.map((net) => {
+    const tracks = pcb?.tracks.filter((track) => track.netName === net) ?? [];
+    const narrowest = tracks.reduce<typeof tracks[number] | undefined>(
+      (best, track) => !best || track.width < best.width ? track : best, undefined
+    );
+    return {
+      net,
+      requiredMil: rule.minMil,
+      actualMil: narrowest?.width,
+      narrowestTrack: narrowest?.recordId,
+      ok: narrowest !== undefined && narrowest.width + 0.0001 >= rule.minMil
+    };
+  }));
+  const parts = new Map(pcb?.components.map((part) => [part.designator, part.origin]));
+  const placement = eprj3.getCachedDesignSpec?.(projectDir)?.pcb?.autoPlace;
+  const proximity = typeof placement === "object" ? (placement.proximity ?? []).map((intent) => {
+    const a = parts.get(intent.ref);
+    const b = parts.get(intent.nearRef);
+    const actualMil = a && b ? Math.hypot(a.x - b.x, a.y - b.y) : undefined;
+    return { ...intent, actualMil, ok: actualMil !== undefined && actualMil <= intent.maxDistanceMil };
+  }) : [];
+  let drc: EdaClientDrcResult | undefined;
+  let drcError: string | undefined;
+  try {
+    drc = await manufacture.runClientPcbDrc?.(projectDir);
+  } catch (err) {
+    drcError = err instanceof Error ? err.message : String(err);
+  }
+  const ok = route.ok && widths.every((item) => item.ok) && proximity.every((item) => item.ok) && drc?.ok === true;
+  return {
+    ok, stage: "review", route, widths, proximity, drc, drcError,
+    next: ok ? "按目标检查铺铜与导出" : "结合未布通网络、实际距离、线宽与 DRC 定位局部修复"
+  };
+}
 
 const KNOWN_LIMITATIONS: readonly string[] = [
   "本地离线 DRC 采用 AABB 近似几何计算，不涵盖圆弧走线、泪滴与板厂特定蚀刻公差。",
@@ -182,6 +247,7 @@ export function createEdaWorkflowService(deps: {
         readonly designSpec?: unknown;
         readonly drcRules?: EdaDrcRules | undefined;
         readonly runClientChecks?: boolean | undefined;
+        readonly requireManufacturingArtifacts?: boolean | undefined;
         readonly screenshotOutDir?: string | undefined;
       }
     ): Promise<EdaDeliveryReport> {
@@ -245,7 +311,13 @@ export function createEdaWorkflowService(deps: {
       }
 
       const lastManufacturingExport = await manufacture?.getLastManufacturingExport?.(projectDir);
+      const requiredArtifacts = options?.requireManufacturingArtifacts ? ["gerber", "bom", "cpl"] : [];
+      const missingManufacturing = requiredArtifacts.filter((kind) => !lastManufacturingExport?.nativeArtifacts?.[kind]);
+      if (missingManufacturing.length) {
+        pendingChecks.push(`当前工程版本缺少已校验的原生制造产物：${missingManufacturing.join(", ")}`);
+      }
       const ok = offlineVerify.ok && screenshotsConfirmed && lastManufacturingExport?.ok !== false &&
+        missingManufacturing.length === 0 &&
         (!options?.runClientChecks || (clientSchDrc?.ok === true && clientPcbDrc?.ok === true));
       const baseReport: Omit<EdaDeliveryReport, "markdown"> = {
         ok,

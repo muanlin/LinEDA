@@ -11,11 +11,11 @@
 import { randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { resolveSafeWritePath } from "../../core/shared/path-guard.ts";
+import { resolveSafeWritePath } from "lincode/workspace";
 import type {
   Eprj3PatchOperation,
   Eprj3PatchResult
-} from "../../contracts/services/eda.ts";
+} from "../contracts/eda.ts";
 import { appendRecordsToDocument, parseV3LogText } from "./log-codec.ts";
 import {
   buildAttrIndex,

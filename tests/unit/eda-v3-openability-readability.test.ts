@@ -17,7 +17,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { DesignSpec, JlcCliService, JlcCliSessionInfo } from "../../src/contracts/services/eda.ts";
+import type { DesignSpec, JlcCliService, JlcCliSessionInfo } from "../../src/eda/contracts/eda.ts";
 import { createEdaLibraryService } from "../../src/eda/cli/library.ts";
 import { autoWireSchematic } from "../../src/eda/design/auto-wire.ts";
 import {

@@ -22,7 +22,7 @@ import type {
   Eprj3WireGeometry,
   PcbPoint,
   SheetPoint
-} from "../../contracts/services/eda.ts";
+} from "../contracts/eda.ts";
 import {
   asPcbMil,
   computeBBox,

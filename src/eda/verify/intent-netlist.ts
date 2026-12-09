@@ -24,7 +24,7 @@ import type {
   Eprj3GeometryReport,
   Eprj3PcbComponentGeometry,
   Eprj3SchComponentGeometry
-} from "../../contracts/services/eda.ts";
+} from "../contracts/eda.ts";
 import { parseEngineeringValue } from "../design/spec-validator.ts";
 import { roundCoord } from "../eprj3/units.ts";
 import type { ExtractedSchNetlist } from "./erc-lint.ts";

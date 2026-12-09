@@ -12,7 +12,7 @@ import type {
   EdaVerifyOptions,
   EdaVerifyReport,
   EdaVerifyService
-} from "../../contracts/services/eda.ts";
+} from "../contracts/eda.ts";
 import { validateDesignSpec } from "../design/spec-validator.ts";
 import { extractProjectGeometry } from "../eprj3/geometry.ts";
 import { loadEprj3Project } from "../eprj3/project-loader.ts";

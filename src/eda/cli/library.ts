@@ -24,7 +24,7 @@ import type {
   EdaLibrarySearchOptions,
   EdaLibraryService,
   JlcCliService
-} from "../../contracts/services/eda.ts";
+} from "../contracts/eda.ts";
 import { roundCoord } from "../eprj3/units.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {

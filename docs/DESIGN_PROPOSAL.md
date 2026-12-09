@@ -1,8 +1,8 @@
 # LinEDA 总体架构与分阶段实施方案
 
-> **实现基线**：LinEDA `1.1.0`。本文保留 Phase 0–6 的设计路线与验收目标。实际入口与当前实现见 [README](../README.md)，客户端能力按实机结果验收。
+> **实现基线**：LinEDA `1.2.0`（应用包形态：基座由 `lincode` 运行时依赖提供，仓库内仅保留 EDA 领域代码与插件）。本文保留 Phase 0–6 的设计路线与验收目标。实际入口与当前实现见 [README](../README.md) 与 [docs/MIGRATION_PROGRESS.md](MIGRATION_PROGRESS.md)，客户端能力按实机结果验收。
 > **基线参考**：
-> - 上游框架：[muanlin/LinCode](https://github.com/muanlin/LinCode)（v1.4.1，插件优先、零第三方运行时依赖、多模态 I/O、TUI & Web UI）
+> - 上游框架：[muanlin/LinCode](https://github.com/muanlin/LinCode)（v1.4.1 初始基线，文档工具同步自 v1.4.4）
 > - 工程格式：嘉立创EDA专业版 `.eprj3` 文件夹工程与 V3 日志记录规范（`easyeda-eprj3-format`）
 > - 客户端桥接：嘉立创EDA专业版 / EasyEDA Pro 桌面客户端 CLI（`lceda-pro` / `easyeda-pro`，要求 `>= V4.1.94`）
 
@@ -68,13 +68,15 @@
 | **05 循环、上下文与轨迹** (`src/context/*`, `src/storage/trajectory-recorder.ts`) | Agent Loop、自动摘要压缩、项目记忆、执行轨迹记录 | 注入硬件设计规范记忆（板框/工艺/电源/规则约束） |
 | **06 工具、策略与审批** (`src/tools/*`, `policy-*`, `approval-*`, `hooks`) | Schema 参数校验、`path-guard` 路径防逃逸、Readonly/Plan/Build 分级审批、Pre/Post Hook | 为 `.eprj3` 写盘、`lceda-pro invoke` 自定义脚本与制造导出配置强制审批级别 |
 | **08 会话与存储** (`src/storage/*`, `session-manager`) | JSONL 持久化、会话分叉（Fork，适合对比多种布局/选型方案） | 支持按方案分叉对比不同 PCB 布局或器件选型 |
-| **09–11 TUI / 子代理 / Web UI** (`cli-tui`, `subagent`, `web`) | 终端交互、多角色子代理并发预算、零构建静态 Web UI + SSE 实时流 | 扩展 Web UI 侧边 EDA 工程/截图/网表/DRC 面板；裁剪与 EDA 无关的示例插件（如 `tool-native-c`、`tool-document` 按需保留或延后） |
+| **09–11 TUI / 子代理 / Web UI** (`cli-tui`, `subagent`, `web`) | 终端交互、多角色子代理并发预算、零构建静态 Web UI + SSE 实时流 | 扩展 Web UI 侧边 EDA 工程/截图/网表/DRC 面板；按需接入文档工具等框架插件 |
 
 ---
 
 ## 3. 总体分层架构与 EDA 契约设计
 
-沿用 LinCode 四层单向依赖约束，将全部 EDA 领域算法收口至可复用领域库 `src/eda/*`，将所有工具、斜杠命令、会话托管与事件联动收口至可插拔业务插件 `src/plugins/eda-*.ts`。
+沿用 LinCode 四层单向依赖约束，将全部 EDA 领域算法收口至可复用领域库 `src/eda/*`，将所有工具、斜杠命令、会话托管与事件联动收口至可插拔业务插件 `src/eda/plugins/*`。
+
+> **形态说明（1.2.0 起）**：下图为设计期的仓库内分层布局。迁移完成后，第 1/2 层与通用底座库、底座插件均由 `lincode` 运行时依赖提供（公开入口 `lincode/sdk`、`lincode/host`、`lincode/workspace`、`lincode/documents`），仓库内不再保留框架副本；EDA 插件经 `lineda/eda/plugins/*` 包子路径由宿主装配。分层约束本身不变。
 
 ```mermaid
 flowchart TD
@@ -402,6 +404,6 @@ flowchart LR
 以下 4 项核心决策已于 Phase 0 评审确认，将作为 Phase 1–6 的实施基线：
 
 1. **LinCode 底座集成方式**：已选定 **方案 A** —— 同源移植 LinCode `v1.4.1` 核心底座至本仓，保持零第三方运行时依赖与完全独立的 `lineda` CLI / `lineda/sdk` / Web UI 扩展能力。
-2. **Phase 1 底座精简范围**：移植微内核、多模型（含多模态）、工具治理/审批/Hook、基础文件/搜索/Shell 工具、MCP 客户端、会话/压缩/轨迹、子代理、TUI 与 Web UI；不移植与 EDA 主线无关的 `tool-native-c`、`tool-document`、`rag-basic`、`sandbox-docker`、`sandbox-remote`（保留 `src/core/shared/{ooxml,zip-archive}.ts` 以支持对话附件读取 `.docx`/`.xlsx` 规格书与 BOM）。
+2. **框架接入范围**：移植微内核、多模型（含多模态）、工具治理/审批/Hook、基础文件/搜索/Shell 工具、MCP 客户端、会话/压缩/轨迹、子代理、TUI 与 Web UI。文档插件 `tool-document` 及其文档工具同步自 [LinCode v1.4.4](https://github.com/muanlin/LinCode/commit/df8e649f402eca4bc063fbff6c9ff43fa6df6743)。EDA 预设通过 `read_document` 读取本地 PDF，`eda_research` 直连得到 PDF 时复用框架内置解析器。
 3. **本机嘉立创EDA专业版验证环境**：本机已安装支持 `lceda-pro` CLI 的嘉立创EDA专业版客户端，Phase 3/5 支持实机联调；同时全部自动化单测与集成测试保持纯离线 Mock 确定性。
 4. **Phase 5 首个实机验收样板电路**：**Type-C 5V 转 3.3V LDO 电源模块**（双层板，涵盖 USB-C 接口、CC 下拉电阻、LDO 稳压、输入/输出去耦电容、电源指示 LED 与排针输出）。

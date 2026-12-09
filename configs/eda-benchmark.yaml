@@ -1,0 +1,99 @@
+# LinEDA - 无人值守硬件基准配置（独立 LinCode 宿主，仅用于隔离目录）
+# defaultMode=build、defaultPermission=allow-all、会话路径 .lineda/benchmark-sessions；
+# EDA 工具名单经追加名单显式声明。
+plugins:
+  - id: model-deepseek
+    config:
+      model: deepseek-flash
+      thinking: low
+      timeoutMs: 120000
+      defaultMaxTokens: 16384
+  - id: storage-jsonl
+    config:
+      dir: ".lineda/benchmark-sessions"
+  - id: mode-manager
+    config:
+      defaultMode: build
+      defaultPermission: allow-all
+  - id: policy-mode
+    config:
+      additionalReadOnlyTools:
+        - eda_project_inspect
+        - eda_geometry_query
+        - eda_project_plan
+        - eda_design_plan
+        - eda_cli_doctor
+        - eda_cli_doc_api
+        - eda_cli_sessions
+        - eda_cli_functions
+        - eda_cli_format_validate
+        - eda_lib_search
+        - eda_lib_resolve
+        - eda_lib_pins
+        - eda_lib_footprint
+        - eda_lib_cbb
+        - eda_verify_all
+        - eda_verify_erc
+        - eda_verify_netlist
+        - eda_verify_drc
+        - eda_client_netlist
+        - eda_client_drc
+        - eda_pcb_ratlines
+        - eda_render_screenshot
+        - eda_delivery_report
+        - eda_design_rules
+        - eda_research
+        - eda_workflow_stage
+        - eda_skill_guide
+        - eda_skill_check
+      additionalBuildTools:
+        - eda_project_build
+        - eda_project_patch
+        - eda_cli_open_preview
+        - eda_cli_invoke
+        - eda_cli_mode
+        - eda_cli_server
+        - eda_sch_replace_component
+        - eda_sch_auto_layout
+        - eda_pcb_stackup
+        - eda_pcb_rules
+        - eda_pcb_auto_layout
+        - eda_pcb_fanout
+        - eda_pcb_pour
+        - eda_pcb_autoroute
+        - eda_route_design
+        - eda_pcb_transaction
+        - eda_pcb_import_exchange
+        - eda_export_mfg
+        - eda_skill_run
+  - id: tools
+    config:
+      toolTimeoutMs: 240000
+  - id: tool-document
+  - id: eda-cli
+    packageName: lineda
+    subpath: ./eda/plugins/cli
+  - id: eda-library
+    packageName: lineda
+    subpath: ./eda/plugins/library
+  - id: eda-eprj3
+    packageName: lineda
+    subpath: ./eda/plugins/eprj3
+  - id: eda-verify
+    packageName: lineda
+    subpath: ./eda/plugins/verify
+  - id: eda-manufacture
+    packageName: lineda
+    subpath: ./eda/plugins/manufacture
+  - id: eda-workflow
+    packageName: lineda
+    subpath: ./eda/plugins/workflow
+  - id: context-basic
+    config:
+      maxMessages: 200
+      maxToolOutputChars: 14000
+  - id: trajectory
+  - id: agent-loop
+    config:
+      maxSteps: 60
+      maxToolCalls: 90

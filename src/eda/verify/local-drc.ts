@@ -25,7 +25,7 @@ import type {
   Eprj3PadGeometry,
   Eprj3PcbGeometry,
   Eprj3PcbTrackGeometry
-} from "../../contracts/services/eda.ts";
+} from "../contracts/eda.ts";
 import {
   buildAttrIndex,
   getAttrString,

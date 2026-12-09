@@ -4,11 +4,11 @@
 
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { DesignSpec } from "../../src/contracts/services/eda.ts";
+import type { DesignSpec } from "../../src/eda/contracts/eda.ts";
 import {
   CommandRegistryKey,
   definePlugin,
@@ -20,17 +20,15 @@ import {
   ToolRegistryKey,
   type SlashCommandIo
 } from "../../src/sdk.ts";
-import { PluginRuntime } from "../../src/runtime/plugin-runtime.ts";
-import { createCommandsPlugin } from "../../src/plugins/commands.ts";
-import { createModeManagerPlugin } from "../../src/plugins/mode-manager.ts";
-import { createModePolicyPlugin } from "../../src/plugins/policy-mode.ts";
-import { createToolsPlugin } from "../../src/plugins/tools.ts";
-import { createEdaEprj3Plugin } from "../../src/plugins/eda-eprj3.ts";
-import { createEdaVerifyPlugin } from "../../src/plugins/eda-verify.ts";
-import { createEdaCliPlugin } from "../../src/plugins/eda-cli.ts";
-import { createEdaManufacturePlugin } from "../../src/plugins/eda-manufacture.ts";
-import { createEdaWorkflowPlugin } from "../../src/plugins/eda-workflow.ts";
+import { startEdaTestRuntime } from "../helpers/eda-runtime.ts";
+import edaEprj3Plugin from "../../src/eda/plugins/eprj3.ts";
+import edaVerifyPlugin from "../../src/eda/plugins/verify.ts";
+import edaCliPlugin from "../../src/eda/plugins/cli.ts";
+import edaManufacturePlugin from "../../src/eda/plugins/manufacture.ts";
+import edaWorkflowPlugin from "../../src/eda/plugins/workflow.ts";
+import type { EdaEventMap } from "../../src/eda/contracts/events.ts";
 import { evaluateRepairConvergence } from "../../src/eda/workflow/orchestrator.ts";
+import { clearOfflineDraftMark } from "../../src/eda/eprj3/offline-draft.ts";
 import type { CliExecOutput, CliProcessRunner } from "../../src/eda/cli/locator.ts";
 
 // 1x1 透明 PNG 的 Base64 数据，用于离线验证多模态 PNG 截图落盘与 ToolArtifact 透传
@@ -190,36 +188,34 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
 
   await t.test("2. eda-manufacture 与 eda-workflow 端到端闭环（含多模态 PNG 产物与透明交付报告）", async () => {
     const workDir = await mkdtemp(join(tmpdir(), "lineda-phase5-"));
-    const runtime = new PluginRuntime(() => ({ info: () => {}, warn: () => {}, error: () => {} }));
     const capturedEvents: number[] = [];
 
-    try {
-      const spyPlugin = definePlugin({
-        id: "test-phase5-spy",
-        version: "0.1.0",
-        apiVersion: PLUGIN_API_VERSION,
-        activate(ctx) {
-          ctx.on("eda:render:captured", (p) => {
-            capturedEvents.push(p.imagePaths.length);
-          });
-        }
-      });
+    const spyPlugin = definePlugin({
+      id: "test-phase5-spy",
+      version: "0.1.0",
+      apiVersion: PLUGIN_API_VERSION,
+      activate(ctx) {
+        ctx.on<EdaEventMap["eda:render:captured"]>("eda:render:captured", (p) => {
+          capturedEvents.push(p.imagePaths.length);
+        });
+      }
+    });
 
-      await runtime.startAll([
-        { plugin: createCommandsPlugin(), config: {} },
-        { plugin: createModeManagerPlugin(), config: { defaultMode: "build" } },
-        { plugin: createModePolicyPlugin(), config: { rootDir: workDir, requireApprovalInBuild: false } },
-        { plugin: createToolsPlugin(), config: {} },
-        { plugin: createEdaEprj3Plugin(), config: { rootDir: workDir } },
-        { plugin: createEdaVerifyPlugin(), config: { rootDir: workDir } },
-        {
-          plugin: createEdaCliPlugin(),
-          config: { rootDir: workDir, cliPath: "mock-lceda-pro", runner: createMockMfgRunner() }
-        },
-        { plugin: createEdaManufacturePlugin(), config: { rootDir: workDir } },
-        { plugin: createEdaWorkflowPlugin(), config: {} },
-        { plugin: spyPlugin, config: {} }
-      ]);
+    const runtime = await startEdaTestRuntime(workDir, [
+      { id: "commands", config: {} },
+      { id: "mode-manager", config: { defaultMode: "build" } },
+      { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false } },
+      { id: "tools", config: {} }
+    ], [
+      { plugin: edaEprj3Plugin, config: { rootDir: workDir } },
+      { plugin: edaVerifyPlugin, config: { rootDir: workDir } },
+      { plugin: edaCliPlugin, config: { rootDir: workDir, cliPath: "mock-lceda-pro", runner: createMockMfgRunner() } },
+      { plugin: edaManufacturePlugin, config: { rootDir: workDir } },
+      { plugin: edaWorkflowPlugin, config: {} },
+      { plugin: spyPlugin, config: {} }
+    ]);
+
+    try {
 
       assert.ok(runtime.hasService(EdaManufactureServiceKey));
       assert.ok(runtime.hasService(EdaWorkflowServiceKey));
@@ -248,6 +244,9 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
         rawArguments: JSON.stringify({ projectDir: "demo", design: SIMPLE_SPEC })
       });
       assert.equal(built.ok, true);
+      // mock 客户端闭环：工程视同已官方实例化（清除离线草稿标记）；
+      // 真机护栏语义（客户端拒绝打开离线草稿）由 eda-publish-resilience 测试覆盖
+      await clearOfflineDraftMark(join(workDir, "demo"));
 
       // 截图工具应产出真实 PNG 文件、透传 image ToolArtifact 并派发 eda:render:captured
       const shotRes = await executor.execute({
@@ -296,12 +295,21 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
       const reportRes = await executor.execute({
         id: "p5-report",
         name: "eda_delivery_report",
-        rawArguments: JSON.stringify({ projectDir: "demo", runClientChecks: true })
+        rawArguments: JSON.stringify({ projectDir: "demo", runClientChecks: true, requireManufacturingArtifacts: true })
       });
       assert.equal(reportRes.ok, true);
       assert.match(reportRes.output, /本地离线引擎已证明/);
       assert.match(reportRes.output, /嘉立创EDA客户端已复核/);
       assert.match(reportRes.output, /必须交由嘉立创EDA客户端与人工复核/);
+      assert.match(reportRes.output, /本次请求的原生产物齐全/);
+
+      await writeFile(join(workDir, "mfg-out", "gerber.zip"), "changed after export");
+      const staleReport = await executor.execute({
+        id: "p5-stale-report",
+        name: "eda_delivery_report",
+        rawArguments: JSON.stringify({ projectDir: "demo", requireManufacturingArtifacts: true })
+      });
+      assert.match(staleReport.output, /当前工程版本缺少已校验的原生制造产物/);
 
       const logs: string[] = [];
       const io: SlashCommandIo = {
@@ -316,7 +324,7 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
       const newRes = await commands.executeWithResult("/eda-new Type-C 5V转3.3V LDO", workDir, io);
       assert.equal(newRes.handled, true);
       assert.equal(newRes.action, "prompt");
-      assert.match(newRes.prompt ?? "", /资深原理图硬件工程师/);
+      assert.match(newRes.prompt ?? "", /eda_workflow_stage.*research/);
     } finally {
       await runtime.shutdown();
       await rm(workDir, { recursive: true, force: true });
