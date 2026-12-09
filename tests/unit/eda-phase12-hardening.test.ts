@@ -265,6 +265,7 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
 
   it("3. session-pool 关闭失败时自动升级 session abort，且 cleanupOrphanHeadlessSessions 仅回收僵尸无头会话", async () => {
     const calls: string[] = [];
+    let canReleaseManaged = false;
     const cli = createJlcCliService({
       workspaceRoot: process.cwd(),
       cliPath: "mock-lceda",
@@ -306,6 +307,9 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
             return { exitCode: 0, stdout: JSON.stringify({ ok: true, value: { status: "closed" } }), stderr: "" };
           }
           if (args[0] === "session" && args[1] === "abort") {
+            if (args.includes("managed-1") && !canReleaseManaged) {
+              return { exitCode: 1, stdout: JSON.stringify({ ok: false }), stderr: "temporary bridge error" };
+            }
             return { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
           }
           return { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
@@ -321,7 +325,11 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
     assert.ok(!calls.some((c) => c.includes("user-win")));
     assert.ok(!calls.some((c) => c.includes("managed-1") && c.includes("abort")));
 
-    await cli.closeSession(s.sessionId);
+    await assert.rejects(() => cli.closeSession(s.sessionId), /仍待清理/);
+    assert.deepEqual(cli.listActiveSessions().map((entry) => entry.sessionId), [s.sessionId]);
+    canReleaseManaged = true;
+    assert.equal(await cli.closeAllSessions(), 1);
+    assert.deepEqual(cli.listActiveSessions(), []);
     assert.ok(calls.some((c) => c === "session abort --session managed-1"));
   });
 
@@ -631,7 +639,7 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
           if (opts?.args) invokedArgs.push({ ...opts.args });
           if (code.includes("startAutoRouting")) sawStartAutoRouting = true;
           if (code.includes("pcb_Document.fanout")) sawFanout = true;
-          if (code.includes("pcb_Document.clearRouting")) sawClearRouting = true;
+          if (code.includes("requireSuccess(\"clearRouting\"")) sawClearRouting = true;
           return {
             ok: true,
             value: {
@@ -755,7 +763,8 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
         includeBom: true,
         includeCpl: true
       });
-      assert.equal(resOk.ok, true);
+      assert.equal(resOk.ok, false, "缺少请求的 CPL 时返回部分导出失败");
+      assert.deepEqual(resOk.missingArtifacts, ["cpl"]);
       assert.ok(capturedScript.includes("openAndActivateDoc(pcbs[0].uuid, 3)"), "必须先激活 PCB 文档");
       assert.equal(existsSync(join(dir, "out-ok", "gerber.zip")), true);
       assert.equal(existsSync(join(dir, "out-ok", "bom.csv")), true);
@@ -1159,6 +1168,7 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
       // 验证超过单次 IPC 8MB 上限的大文件（如 3D STEP / iBOM）经 chunkId 自动分片拉取并完整落盘
       const bigPayload = Buffer.from("ISO-10303-21;CHUNKED-STEP-BODY-END;").toString("base64");
       const chunkCalls: number[] = [];
+      let truncateChunk = false;
       const chunkCli: JlcCliService = {
         ...mockCli,
         invokeSession: async (_sid, code, opts) => {
@@ -1166,7 +1176,7 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
             const off = Number(opts.args["offset"] ?? 0);
             const len = Number(opts.args["length"] ?? 4_000_000);
             chunkCalls.push(off);
-            return { ok: true, value: { slice: bigPayload.slice(off, off + len), totalLength: bigPayload.length } };
+            return { ok: true, value: { slice: bigPayload.slice(off, off + len - Number(truncateChunk)), totalLength: bigPayload.length } };
           }
           return {
             ok: true,
@@ -1187,6 +1197,13 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
       });
       assert.equal(resChunk.ok, true);
       assert.ok(chunkCalls.length >= 1, "chunkId 项目必须通过分片脚本拉取");
+      truncateChunk = true;
+      const truncated = await mfgChunk.exportManufacturingPackage("NativeExpTest", {
+        outDir: "truncated-out", includeGerber: false, includeBom: false, includeCpl: false, includeStep3d: true
+      });
+      assert.equal(truncated.ok, false);
+      assert.deepEqual(truncated.missingArtifacts, ["step3d"]);
+      assert.equal(existsSync(join(dir, "truncated-out", "board_3d.step")), false);
       const chunkText = await readFile(join(dir, "chunk-out", "board_3d.step"), "utf-8");
       assert.equal(chunkText, "ISO-10303-21;CHUNKED-STEP-BODY-END;");
     } finally {

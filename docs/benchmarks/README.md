@@ -18,3 +18,14 @@ cmd.exe /c 'node --env-file=.env src/bootstrap.ts --config "<headless-build-conf
 ```
 
 > 建议每次回归前清理目标工程目录与 `.lineda/cache/lcsc-geometry-cache.json`，并在跑完后核对 `lceda-pro session list` 确认无头会话零泄漏、核对 `mfg/` 与 `renders/` 产物真实落盘。
+
+## 本地 DRC 与实机工作流回归
+
+分别选用 [Type-C 5V→3.3V LDO 样板](../../examples/08-typec-ldo-benchmark/design.spec.json) 与 Buck-Boost L1 的固定 `.eprj3` 工程。比较优化前后时，使用相同的工程快照、Node.js 版本与规则参数，并保留完整的问题清单。
+
+| 检查 | 固定设置 | 记录指标 |
+| :--- | :--- | :--- |
+| 本地 DRC | 分别以 `checkRouted=false` 和 `true` 执行 `eda_verify_drc`，每种模式预热一次后运行五次 | 中位耗时、焊盘/走线/过孔数、按规则码和对象比较问题清单 |
+| 客户端复核与导出 | 同一客户端版本，分别记录冷启动和热启动，保持导出项一致 | 原理图及 PCB DRC 结果、CLI 调用次数、Gerber/BOM/CPL 缺项、剩余无头会话数 |
+
+本地优化使用图元 AABB 缩小候选范围并按铜层、网络分组，实际耗时与结果一致性以固定快照的回归记录为准。D011 依据走线与过孔判断连通，铺铜实际连接、热焊盘和制造产物仍由嘉立创EDA客户端复核。

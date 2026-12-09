@@ -28,7 +28,8 @@ import {
 } from "../design/project-builder.ts";
 import { resolveSymbolPins } from "../design/presets.ts";
 import { appendRecordsToDocument } from "../eprj3/log-codec.ts";
-import { buildAttrIndex, getAttrString, loadEprj3Project } from "../eprj3/project-loader.ts";
+import { buildAttrIndex, getAttrString, loadEprj3Project, type LoadedEprj3Project } from "../eprj3/project-loader.ts";
+import { publishEprj3Build } from "../eprj3/project-write.ts";
 import { computeBBox, roundCoord, sheetPoint, symbolPinToSheet } from "../eprj3/units.ts";
 
 const READY_HELPER = `
@@ -810,12 +811,11 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export interface ClientInstantiationResult {
-  readonly ok: boolean;
-  readonly skeleton?: WrittenSkeletonInfo | undefined;
-  readonly notes: readonly string[];
-  readonly fallbackReason?: string | undefined;
-}
+export type ClientInstantiationResult =
+  | { readonly ok: false; readonly notes: readonly string[]; readonly fallbackReason: string }
+  | { readonly ok: true; readonly notes: readonly string[]; readonly skeleton: WrittenSkeletonInfo; readonly loaded: LoadedEprj3Project };
+
+export class ClientInstantiationError extends Error {}
 
 /** 为 DesignSpec 中所有器件解析官方系统库元信息（命中缓存零耗时，未命中则批量解析） */
 export async function resolveSpecDevicesFromLibrary(
@@ -900,10 +900,21 @@ async function runIsolatedHeadless<T>(
   fn: (session: { readonly sessionId: string }) => Promise<T>
 ): Promise<T> {
   const session = await cli.openHeadlessSession(projectDir);
+  let operationFailure: { readonly error: unknown } | undefined;
   try {
     return await fn(session);
+  } catch (err: unknown) {
+    operationFailure = { error: err };
+    throw err;
   } finally {
-    await cli.closeSession(session.sessionId).catch(() => {});
+    try {
+      await cli.closeSession(session.sessionId);
+    } catch (closeError: unknown) {
+      if (operationFailure) {
+        throw new AggregateError([operationFailure.error, closeError], `客户端实例化失败且会话 '${session.sessionId}' 待清理`);
+      }
+      throw closeError;
+    }
   }
 }
 
@@ -919,7 +930,6 @@ export async function instantiateDesignInClient(params: {
   readonly resolvedByRef?: ReadonlyMap<string, EdaLibraryDeviceGeometry> | undefined;
 }): Promise<ClientInstantiationResult> {
   const { cli, library, workspaceRoot, spec, options } = params;
-  const notes: string[] = [];
 
   // 1. 解析并确认所有器件均绑定嘉立创官方系统库器件
   let resolvedByRef = params.resolvedByRef;
@@ -928,7 +938,7 @@ export async function instantiateDesignInClient(params: {
     if (res.unresolvedRefs.length > 0) {
       return {
         ok: false,
-        notes,
+        notes: [],
         fallbackReason: `器件 ${res.unresolvedRefs.join(", ")} 未绑定有效嘉立创官方库型号/LCSC 编号，无法执行官方客户端实例化`
       };
     }
@@ -938,20 +948,42 @@ export async function instantiateDesignInClient(params: {
     if (missing.length > 0) {
       return {
         ok: false,
-        notes,
+        notes: [],
         fallbackReason: `器件 ${missing.join(", ")} 缺少官方库解析结果`
       };
     }
   }
 
+  const devices = resolvedByRef;
+  const { loaded, result } = await publishEprj3Build(workspaceRoot, options.projectDir, options.overwrite === true,
+    (projectDir) => instantiateInStagedProject(cli, workspaceRoot, spec, projectDir, devices).catch((err: unknown) => {
+      throw new ClientInstantiationError(err instanceof Error ? err.message : String(err), { cause: err });
+    }));
+  return {
+    ok: true,
+    notes: result.notes,
+    skeleton: { ...result.skeleton, projectDir: loaded.projectDir, manifestPath: loaded.manifestPath },
+    loaded
+  };
+}
+
+async function instantiateInStagedProject(
+  cli: JlcCliService,
+  workspaceRoot: string,
+  spec: DesignSpec,
+  projectDir: string,
+  resolvedByRef: ReadonlyMap<string, EdaLibraryDeviceGeometry>
+): Promise<{ readonly skeleton: WrittenSkeletonInfo; readonly notes: readonly string[] }> {
+  const notes: string[] = [];
+
   // 2. 落盘标准骨架工程（含 A4 图框、port、完整层栈/规则/板框，无空壳占位器件）
-  const skeleton = await buildClientSkeletonProject(workspaceRoot, spec, options);
+  const skeleton = await buildClientSkeletonProject(workspaceRoot, spec, { projectDir });
   const defaultSheet = skeleton.sheetNames[0] ?? "P1";
   const compByRef = new Map(spec.components.map((c) => [c.ref, c]));
 
   // 构造符号放置计划
   const schItems = spec.sch.place.map((p) => {
-    const geom = resolvedByRef!.get(p.ref)!;
+    const geom = resolvedByRef.get(p.ref)!;
     return {
       pageName: p.sheet ?? defaultSheet,
       schematicName: skeleton.schematicTitle,
@@ -1876,5 +1908,5 @@ export async function instantiateDesignInClient(params: {
     }
   }
 
-  return { ok: true, skeleton, notes };
+  return { skeleton, notes };
 }

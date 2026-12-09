@@ -1,6 +1,6 @@
 # LinEDA 总体架构与分阶段实施方案
 
-> **状态**：Phase 1（LinCode v1.4.1 底座）已验证通过并吸收行业 AI-EDA 实战经验，进入 **Phase 2（`.eprj3` 离线工程引擎）** 实施
+> **实现基线**：LinEDA `1.1.0`。本文保留 Phase 0–6 的设计路线与验收目标。实际入口与当前实现见 [README](../README.md)，客户端能力按实机结果验收。
 > **基线参考**：
 > - 上游框架：[muanlin/LinCode](https://github.com/muanlin/LinCode)（v1.4.1，插件优先、零第三方运行时依赖、多模态 I/O、TUI & Web UI）
 > - 工程格式：嘉立创EDA专业版 `.eprj3` 文件夹工程与 V3 日志记录规范（`easyeda-eprj3-format`）
@@ -252,6 +252,8 @@ MyBoard/                          # 工程根目录
    - **路径 ③（受控脚本布线）**：由 AI 编写只读焊盘查询 + 创建走线/过孔的受控 JS 脚本，经 `PolicyService` 审批后在客户端会话执行。
    - 无论采用哪条路径，完成后均强制执行统一本地 DRC（routed 模式）+ 网表审计，且若使用 ②/③ 需明确提示用户同步状态以免重建覆写。
 
+工程构建先暂存并回读，再替换 `.eprj3` 清单和工程目录项。`overwrite=false` 时目标已有工程会直接返回冲突，客户端失败后的 `auto` 回退沿用原覆盖权限。Patch 发布前核对原文档内容，失败时尝试恢复已替换的文件。若回滚遇到冲突，错误包含恢复文件所在位置。
+
 ---
 
 ## 5. 嘉立创EDA专业版 CLI 桥接与安全治理（`src/eda/cli/*`）
@@ -352,6 +354,8 @@ flowchart LR
 - **已验证（具工具证据）**：离线 Format / ERC / Layout Lint / Intent / 逐脚网表审计 / 本地 AABB DRC；客户端 `sch_Drc.check` / 客户端网表 / 铺铜重建结果 / 高清 PNG 视觉自检。
 - **未验证（必须交由嘉立创EDA客户端与硬件工程师复核）**：客户端完整 PCB 制造 DRC（阻抗规则、差分规则、生产公差）、铺铜实际孤岛与散热焊盘连接细节、叠层参数与特征阻抗、SI/PI/EMC、热仿真、3D 结构干涉与底层器件精准镜像 DRC。
 
+交付报告默认启用 D011，分别列出原理图和 PCB 的客户端 DRC 结果。离线几何 PNG 为预览，客户端截图按来源单独计数。最近一次制造导出仅代表当次请求，任一请求项缺失时报告列出缺项。分块数据通过长度校验后才发布文件。
+
 ---
 
 ## 7. EDA 插件矩阵、工具与交互面规划
@@ -383,7 +387,7 @@ flowchart LR
 
 | 阶段 | 目标与核心交付物 | 验收门禁 |
 | :--- | :--- | :--- |
-| **Phase 0（当前）** | 基础工程脚手架（`package.json`、`tsconfig*.json`、`scripts/build.mjs`、`src/version.ts`、`src/core/shared/package-root.ts`）、开发/协作/CI 规范与本方案文档 | 方案获用户确认；`typecheck` / `build` / `version.test.ts` 通过 |
+| **Phase 0** | 基础工程脚手架（`package.json`、`tsconfig*.json`、`scripts/build.mjs`、`src/version.ts`、`src/core/shared/package-root.ts`）、开发/协作/CI 规范与本方案文档 | 方案获用户确认；`typecheck` / `build` / `version.test.ts` 通过 |
 | **Phase 1：LinCode 底座接入** | 移植 LinCode 微内核（`src/runtime/*`、`src/contracts/*`、`src/core/shared/*`、`src/sdk.ts`）、配置与 `lineda` CLI、多模型/多模态层、工具治理与审批、会话/上下文/子代理、TUI 与 Web UI 基础骨架；启用 `tests/contracts/architecture-boundaries.test.ts` 与 `plugin-runtime.test.ts` | `lineda --version` 可运行；Mock 配置下 TUI/Web/Headless 跑通；架构边界测试与零 `any` 守卫 100% 通过 |
 | **Phase 2：`.eprj3` 离线引擎** | 实现 `src/eda/eprj3/*`（目录加载、V3 双段日志无损编解码、`SCH_PAGE`/`PCB`/`SYMBOL`/`FOOTPRINT` 模型、双尺度强类型坐标变换）、`src/eda/design/*`（`DesignSpec` 校验与构建器）、`eda-eprj3` 插件 | 基于合成 `.eprj3` 夹具的单测覆盖解析、无损回写、增量 patch、引脚/焊盘坐标提取与单位守卫 |
 | **Phase 3：嘉立创EDA CLI 与器件库** | 实现 `src/eda/cli/*`（二进制探测、`doctor` 版本门禁 `>= 4.1.94`、`--owner` 后台桥接、`PluginScope` 托管无头会话、`invoke` 参数安全封装）、`eda-cli` 与 `eda-library` 插件（含本地缓存） | Mock CLI 进程单测覆盖超时/崩溃/热重载会话零泄漏与路径越界拦截；用户本机 `lceda-pro doctor` 与 LCSC 查件实机联调通过 |

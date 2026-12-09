@@ -279,6 +279,14 @@ test("Phase 2: DesignSpec 校验、写盘前连通性预检、构建、几何提
       assert.equal(u1.origin.x, 680);
       assert.equal(u1.origin.y, 430);
       assert.equal(u1.angle, 90);
+
+      await Promise.all([25, 35].map((widthMil) => engine.patchProject("boards/typec-ldo", [{
+        op: "add_pcb_track", net: "V3V3", layerId: 1, widthMil,
+        startXMil: 700, startYMil: 600, endXMil: 820, endYMil: 600
+      }])));
+      const afterConcurrent = await engine.queryGeometry("boards/typec-ldo");
+      const widths = afterConcurrent.pcbs[0]?.tracks.map((track) => track.width);
+      assert.ok(widths?.some((width) => width === 25) && widths.some((width) => width === 35), "并发增量写入均应生效");
     });
 
     await t.test("5. eda-eprj3 插件接入 PluginRuntime 与 policy-mode（Plan 只读 / Build 放行写入）", async () => {

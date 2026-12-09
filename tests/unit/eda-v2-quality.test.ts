@@ -477,6 +477,23 @@ describe("V2 工程品质全链路回归测试 (Phase 1–4)", () => {
         }
       });
 
+      const protectedBuild = await buildEprj3Project(workDir, spec, { projectDir: "protected" });
+      assert.ok(protectedBuild.manifestPath);
+      const protectedPcb = join(workDir, "protected", "pcb", "PCB1.epcb2");
+      const originalPcb = await readFile(protectedPcb);
+      const originalManifest = await readFile(protectedBuild.manifestPath);
+      const engine = createEprj3EngineService(workDir, { getCli: () => mockCli, getLibrary: () => mockLib });
+      await assert.rejects(() => engine.buildDesign(spec, { projectDir: "protected", mode: "auto" }), /目标工程已存在/);
+      assert.equal(sessionOpens, 0, "保护已有工程时不应打开客户端实例化会话");
+      assert.deepEqual(await readFile(protectedPcb), originalPcb);
+      await assert.rejects(() => instantiateDesignInClient({
+        cli: { ...mockCli, async openHeadlessSession() { throw new Error("模拟客户端启动失败"); } },
+        library: mockLib, workspaceRoot: workDir, spec,
+        options: { projectDir: "protected", overwrite: true }
+      }), /模拟客户端启动失败/);
+      assert.deepEqual(await readFile(protectedBuild.manifestPath), originalManifest);
+      assert.deepEqual(await readFile(protectedPcb), originalPcb);
+
       const res = await instantiateDesignInClient({
         cli: mockCli,
         library: mockLib,

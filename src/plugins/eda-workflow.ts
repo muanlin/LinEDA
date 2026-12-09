@@ -50,7 +50,7 @@ export function createEdaWorkflowPlugin(): PluginDefinition {
               properties: {
                 projectDir: { type: "string", description: "工作区内的 .eprj3 工程目录相对路径" },
                 designSpec: { type: "object", description: "可选：仅在未通过本会话 eda_project_build 构建时提供，否则请省略以自动复用缓存" },
-                runClientChecks: { type: "boolean", description: "是否同时运行客户端原理图 DRC（需客户端就绪）" },
+                runClientChecks: { type: "boolean", description: "是否同时运行客户端原理图与 PCB DRC（需客户端就绪）" },
                 screenshotOutDir: { type: "string", description: "可选：同时导出原理图/PCB PNG 截图的目录" }
               },
               required: ["projectDir"],

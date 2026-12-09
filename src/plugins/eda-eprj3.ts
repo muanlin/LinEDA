@@ -504,7 +504,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
       const buildTool: ToolDefinition = {
         name: "eda_project_build",
         description:
-          "基于 DesignSpec 构建 `.eprj3` 工程（默认 mode='auto'：客户端在线时强制要求全部器件已绑定立创商城 lcsc/官方库并走两阶段官方实例化，杜绝静默生成假封装；成功后自动缓存 DesignSpec 供下游 eda_verify_all 免重复传参）。",
+          "基于 DesignSpec 构建 `.eprj3` 工程。默认 mode='auto'：客户端在线时先核对官方器件并进行两阶段实例化，实例化失败时可按原覆盖权限回退为离线草稿。mode='client' 要求客户端实例化成功。",
         parameters: {
           type: "object",
           properties: {
@@ -554,7 +554,6 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
               ]
             });
           }
-          const cliSvc = ctx.getOptional(JlcCliServiceKey);
           const includeGeometry = args["includeGeometry"] === true || !result.plan.ok;
           const compactPlan = includeGeometry
             ? result.plan
@@ -577,9 +576,9 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
             plan: compactPlan,
             ...(footprintNotes.length ? { footprintNotes } : {})
           };
-          if (mode === "offline" && cliSvc) {
+          if (result.instantiationMode === "offline") {
             payload["offlineWarning"] =
-              "警告：当前以 offline 模式生成的是离线简化符号与合成封装（无真实 3D 模型、丝印与官方焊盘），切勿作为最终生产交付，请使用 mode='auto' 或 'client' 执行嘉立创官方实例化。";
+              "当前工程为离线草稿。投产交付前请使用 mode='client' 完成嘉立创官方实例化并复核结果。";
           }
           return JSON.stringify(payload);
         }
@@ -615,36 +614,45 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
         async execute(args) {
           const ops = parsePatchOperations(args["operations"]);
           const res = await engine.patchProject(String(args["projectDir"] ?? ""), ops);
-          await ctx.emit("eda:project:changed", {
-            projectDir: res.projectDir,
-            projectName: res.summary.projectName,
-            action: "patch",
-            modifiedFiles: res.modifiedFiles
-          });
-          let formatValidation: unknown;
+          if (res.modifiedFiles.length > 0) {
+            await ctx.emit("eda:project:changed", {
+              projectDir: res.projectDir,
+              projectName: res.summary.projectName,
+              action: "patch",
+              modifiedFiles: res.modifiedFiles
+            });
+          }
           const cli = ctx.getOptional(JlcCliServiceKey);
-          if (args["validateWithClient"] !== false && cli?.validateFormatFile) {
-            const checks: unknown[] = [];
-            for (const rel of res.modifiedFiles) {
-              if (!/\.(esch2|epcb2|epan2)$/i.test(rel)) continue;
-              const v = await cli
-                .validateFormatFile(rel, { lenient: true, maxProblems: 10 })
-                .catch(() => undefined);
-              if (v) {
-                checks.push({
+          const formatValidation = [];
+          for (const rel of res.modifiedFiles) {
+            if (!/\.(esch2|epcb2|epan2)$/i.test(rel)) continue;
+            if (args["validateWithClient"] === false) {
+              formatValidation.push({ file: rel, status: "skipped" });
+            } else if (cli?.validateFormatFile) {
+              try {
+                const v = await cli.validateFormatFile(resolve(res.projectDir, rel), { lenient: true, maxProblems: 10 });
+                formatValidation.push({
                   file: rel,
                   ok: v.ok,
+                  status: v.status ?? (v.ok ? "passed" : "failed"),
                   errorCount: v.errorCount,
                   warningCount: v.warningCount,
+                  message: v.message,
                   problems: v.problems.slice(0, 5)
                 });
+              } catch (err: unknown) {
+                formatValidation.push({ file: rel, status: "unavailable", message: err instanceof Error ? err.message : String(err) });
               }
+            } else {
+              formatValidation.push({ file: rel, status: "unavailable", message: "未启用嘉立创原生格式校验" });
             }
-            if (checks.length > 0) formatValidation = checks;
           }
-          return JSON.stringify(
-            formatValidation !== undefined ? { ...res, formatValidation } : res
-          );
+          return JSON.stringify({
+            ...res,
+            ok: res.ok && !formatValidation.some((check) => check.status === "failed"),
+            written: res.modifiedFiles.length > 0,
+            formatValidation
+          });
         }
       };
 

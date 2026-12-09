@@ -46,6 +46,7 @@ export interface V3DocumentBlock {
 }
 
 export interface V3LogFile {
+  readonly rawText: string;
   readonly rawLines: readonly string[];
   readonly documents: readonly V3DocumentBlock[];
   readonly maxTicket: number;
@@ -264,7 +265,7 @@ export function parseV3LogText(text: string): V3LogFile {
     );
   }
 
-  return { rawLines, documents, maxTicket: globalMaxTicket };
+  return { rawText: text, rawLines, documents, maxTicket: globalMaxTicket };
 }
 
 /**
@@ -298,11 +299,14 @@ export function appendRecordsToDocument(
     return line;
   });
 
-  const insertAt = targetDoc.endLineIdx + 1;
-  const merged = [
-    ...logFile.rawLines.slice(0, insertAt),
-    ...serializedNewLines,
-    ...logFile.rawLines.slice(insertAt)
-  ];
-  return `${merged.join("\n")}\n`;
+  if (serializedNewLines.length === 0) return logFile.rawText;
+  const original = logFile.rawText;
+  const newline = original.includes("\r\n") ? "\r\n" : "\n";
+  let offset = 0;
+  for (let line = 0; line <= targetDoc.endLineIdx; line += 1) {
+    const eol = original.indexOf("\n", offset);
+    offset = eol === -1 ? original.length : eol + 1;
+  }
+  const prefix = original.slice(0, offset);
+  return `${prefix}${prefix.endsWith("\n") ? "" : newline}${serializedNewLines.join(newline)}${newline}${original.slice(offset)}`;
 }

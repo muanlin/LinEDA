@@ -100,6 +100,44 @@ function aabbGap(a: BoundingBox2D, b: BoundingBox2D): number {
   return Math.hypot(dx, dy);
 }
 
+function trackBox(track: Eprj3PcbTrackGeometry): BoundingBox2D {
+  const radius = Math.max(0, track.width / 2);
+  return {
+    minX: Math.min(track.start.x, track.end.x) - radius,
+    minY: Math.min(track.start.y, track.end.y) - radius,
+    maxX: Math.max(track.start.x, track.end.x) + radius,
+    maxY: Math.max(track.start.y, track.end.y) + radius
+  };
+}
+
+/** Narrow candidates by bounding boxes and preserve original finding order. */
+function indexBoxes<T>(items: readonly T[], getBox: (item: T) => BoundingBox2D) {
+  const entries = items.map((item, order) => ({ item, order, box: getBox(item) }));
+  entries.sort((a, b) => a.box.minX - b.box.minX);
+  let maxX = -Infinity;
+  const rightEdges = entries.map(({ box }) => (maxX = Math.max(maxX, box.maxX)));
+  return (box: BoundingBox2D, gap: number, after = -1): T[] => {
+    let lo = 0;
+    let hi = entries.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (rightEdges[mid]! < box.minX - gap) lo = mid + 1;
+      else hi = mid;
+    }
+    const candidates: typeof entries = [];
+    for (let i = lo; i < entries.length; i += 1) {
+      const entry = entries[i]!;
+      const other = entry.box;
+      if (other.minX > box.maxX + gap) break;
+      if (entry.order > after && other.maxX >= box.minX - gap &&
+          other.minY <= box.maxY + gap && other.maxY >= box.minY - gap) {
+        candidates.push(entry);
+      }
+    }
+    return candidates.sort((a, b) => a.order - b.order).map(({ item }) => item);
+  };
+}
+
 function pointToAabbDist(px: number, py: number, box: BoundingBox2D): number {
   const dx = Math.max(0, Math.max(box.minX - px, px - box.maxX));
   const dy = Math.max(0, Math.max(box.minY - py, py - box.maxY));
@@ -225,6 +263,131 @@ class CopperUnionFind {
   }
 }
 
+interface FlatPad {
+  readonly compRef: string;
+  readonly pad: Eprj3PadGeometry;
+  readonly box: BoundingBox2D;
+  readonly key: string;
+  readonly copperId: string;
+}
+
+function flattenPads(pcb: Eprj3PcbGeometry): FlatPad[] {
+  return pcb.components.flatMap((comp) => comp.pads.map((pad) => ({
+    compRef: comp.designator,
+    pad,
+    box: padBBox(pad, comp.angle),
+    key: `${comp.designator}.${pad.number}`,
+    copperId: JSON.stringify([comp.recordId, pad.padId])
+  })));
+}
+
+/** Read back only the copper-connectivity check after applying a route. */
+export function checkPcbCopperConnectivity(pcb: Eprj3PcbGeometry, flatPads = flattenPads(pcb)): readonly EdaVerifyFinding[] {
+  const findings: EdaVerifyFinding[] = [];
+  const uf = new CopperUnionFind();
+  const padsByNet = new Map<string, FlatPad[]>();
+  for (const fp of flatPads) {
+    if (!fp.pad.netName) continue;
+    const list = padsByNet.get(fp.pad.netName) ?? [];
+    list.push(fp);
+    padsByNet.set(fp.pad.netName, list);
+  }
+
+  const tracksByNet = Map.groupBy(pcb.tracks, (track) => track.netName);
+  const viasByNet = Map.groupBy(pcb.vias, (via) => via.netName);
+
+  // 绑定同网铜元素（焊盘 ↔ 走线 ↔ 过孔 ↔ 走线）
+  for (const [netName, pads] of padsByNet.entries()) {
+    if (pads.length < 2) continue;
+    const netTracks = tracksByNet.get(netName) ?? [];
+    const netVias = viasByNet.get(netName) ?? [];
+    const nearbyPads = indexBoxes(pads, (pad) => pad.box);
+
+    for (const [i, pad] of pads.entries()) {
+      for (const other of nearbyPads(pad.box, 0, i)) {
+        if (layersInteract(pad.pad.layerId, other.pad.layerId)) {
+          uf.union(`PAD:${pad.copperId}`, `PAD:${other.copperId}`);
+        }
+      }
+    }
+
+    // 走线 ↔ 焊盘
+    for (const trk of netTracks) {
+      const tk = `TRK:${trk.recordId}`;
+      for (const fp of nearbyPads(trackBox(trk), 1)) {
+        if (!layersInteract(trk.layerId, fp.pad.layerId)) continue;
+        const d = segmentToAabbDist(trk.start.x, trk.start.y, trk.end.x, trk.end.y, fp.box);
+        if (d <= trk.width / 2 + 1) {
+          uf.union(tk, `PAD:${fp.copperId}`);
+        }
+      }
+      // 走线 ↔ 过孔（跨层桥接）
+      for (const via of netVias) {
+        const d = pointToSegmentDist(
+          via.center.x,
+          via.center.y,
+          trk.start.x,
+          trk.start.y,
+          trk.end.x,
+          trk.end.y
+        );
+        if (d <= via.viaDiameter / 2 + trk.width / 2 + 1) {
+          uf.union(tk, `VIA:${via.recordId}`);
+        }
+      }
+    }
+    // 走线 ↔ 走线（同层相交/接触）
+    for (const tracks of Map.groupBy(netTracks, (track) => track.layerId).values()) {
+      const nearbyTracks = indexBoxes(tracks, trackBox);
+      for (const [i, a] of tracks.entries()) {
+        for (const b of nearbyTracks(trackBox(a), 1, i)) {
+          const d = segmentToSegmentDist(
+            a.start.x,
+            a.start.y,
+            a.end.x,
+            a.end.y,
+            b.start.x,
+            b.start.y,
+            b.end.x,
+            b.end.y
+          );
+          if (d <= (a.width + b.width) / 2 + 1) {
+            uf.union(`TRK:${a.recordId}`, `TRK:${b.recordId}`);
+          }
+        }
+      }
+    }
+    // 过孔直接打在焊盘上
+    for (const via of netVias) {
+      for (const fp of pads) {
+        if (pointToAabbDist(via.center.x, via.center.y, fp.box) <= via.viaDiameter / 2 + 1) {
+          uf.union(`VIA:${via.recordId}`, `PAD:${fp.copperId}`);
+        }
+      }
+    }
+
+    const root0 = uf.find(`PAD:${pads[0]!.copperId}`);
+    const unroutedPads = pads.filter((p) => uf.find(`PAD:${p.copperId}`) !== root0);
+    if (unroutedPads.length > 0) {
+      findings.push({
+        gate: "drc",
+        code: "D011",
+        severity: "error",
+        message: `网络 '${netName}' 存在未布通飞线：${unroutedPads.map((p) => p.key).join(", ")} 未与 '${pads[0]!.key}' 形成铜层连通`,
+        location: {
+          file: pcb.relPath,
+          x: unroutedPads[0]!.pad.pcbAt.x,
+          y: unroutedPads[0]!.pad.pcbAt.y,
+          unit: "pcb_mil"
+        },
+        objects: [netName, pads[0]!.key, ...unroutedPads.map((p) => p.key)],
+        fixHint: `请为网络 '${netName}' 补全走线或过孔连接上述焊盘（若为地网络且计划铺铜，请在客户端铺铜并复核）`
+      });
+    }
+  }
+  return findings;
+}
+
 function checkPcbDrc(
   pcb: Eprj3PcbGeometry,
   rules: ResolvedDrcRules,
@@ -233,23 +396,11 @@ function checkPcbDrc(
   const findings: EdaVerifyFinding[] = [];
   const outlineBox = pcb.outline?.bbox;
 
-  interface FlatPad {
-    readonly compRef: string;
-    readonly pad: Eprj3PadGeometry;
-    readonly box: BoundingBox2D;
-    readonly key: string;
-  }
-  const flatPads: FlatPad[] = [];
-  for (const comp of pcb.components) {
-    for (const pad of comp.pads) {
-      flatPads.push({
-        compRef: comp.designator,
-        pad,
-        box: padBBox(pad, comp.angle),
-        key: `${comp.designator}.${pad.number}`
-      });
-    }
-  }
+  const flatPads = flattenPads(pcb);
+  const nearbyPads = indexBoxes(flatPads, (pad) => pad.box);
+  const tracksByLayer = Map.groupBy(pcb.tracks.map((track, index) => ({ track, index })), ({ track }) => track.layerId);
+  const nearbyTracksByLayer = new Map([...tracksByLayer].map(([layer, tracks]) =>
+    [layer, indexBoxes(tracks, ({ track }) => trackBox(track))] as const));
 
   // D013 & D014: 器件重叠与出板框（AABB 近似）
   for (let i = 0; i < pcb.components.length; i += 1) {
@@ -310,8 +461,7 @@ function checkPcbDrc(
         });
       }
     }
-    for (let j = i + 1; j < flatPads.length; j += 1) {
-      const b = flatPads[j]!;
+    for (const b of nearbyPads(a.box, Math.max(0.1, rules.minClearanceMil), i)) {
       if (!layersInteract(a.pad.layerId, b.pad.layerId)) continue;
       if (a.pad.netName && b.pad.netName && a.pad.netName === b.pad.netName) continue;
       // 同封装的细间距 IC/USB-C 焊盘若不重叠则不按常规 6mil 误报；只有重叠（gap <= 0）或跨器件间距不足才报 D004
@@ -338,6 +488,7 @@ function checkPcbDrc(
   // D001 / D002 / D003 / D012: 走线检查
   for (let i = 0; i < pcb.tracks.length; i += 1) {
     const trk = pcb.tracks[i]!;
+    const trkBox = trackBox(trk);
     if (trk.width < rules.minTrackWidthMil) {
       findings.push({
         gate: "drc",
@@ -353,13 +504,6 @@ function checkPcbDrc(
     }
 
     if (outlineBox) {
-      const hw = trk.width / 2;
-      const trkBox: BoundingBox2D = {
-        minX: Math.min(trk.start.x, trk.end.x) - hw,
-        minY: Math.min(trk.start.y, trk.end.y) - hw,
-        maxX: Math.max(trk.start.x, trk.end.x) + hw,
-        maxY: Math.max(trk.start.y, trk.end.y) + hw
-      };
       const edgeGap = boardEdgeClearanceOfBox(trkBox, outlineBox);
       if (edgeGap < rules.minBoardEdgeClearanceMil) {
         findings.push({
@@ -377,7 +521,7 @@ function checkPcbDrc(
     }
 
     // D002: 走线↔异网焊盘
-    for (const fp of flatPads) {
+    for (const fp of nearbyPads(trkBox, Math.max(0, rules.minClearanceMil))) {
       if (!layersInteract(trk.layerId, fp.pad.layerId)) continue;
       if (trk.netName && fp.pad.netName && trk.netName === fp.pad.netName) continue;
       const centerDist = segmentToAabbDist(trk.start.x, trk.start.y, trk.end.x, trk.end.y, fp.box);
@@ -398,9 +542,8 @@ function checkPcbDrc(
     }
 
     // D002 (走线↔异网走线) & D012 (同网同层锐角 < 45°)
-    for (let j = i + 1; j < pcb.tracks.length; j += 1) {
-      const other = pcb.tracks[j]!;
-      if (trk.layerId !== other.layerId) continue;
+    for (const { track: other, index } of nearbyTracksByLayer.get(trk.layerId)?.(trkBox, Math.max(0.5, rules.minClearanceMil)) ?? []) {
+      if (index <= i) continue;
 
       if (!trk.netName || !other.netName || trk.netName !== other.netName) {
         const d = segmentToSegmentDist(
@@ -538,98 +681,7 @@ function checkPcbDrc(
     }
   }
 
-  // D011: 可选 routed 模式未布通飞线检测
-  if (rules.checkRouted) {
-    const uf = new CopperUnionFind();
-    const padsByNet = new Map<string, FlatPad[]>();
-    for (const fp of flatPads) {
-      if (!fp.pad.netName) continue;
-      const list = padsByNet.get(fp.pad.netName) ?? [];
-      list.push(fp);
-      padsByNet.set(fp.pad.netName, list);
-    }
-
-    // 绑定同网铜元素（焊盘 ↔ 走线 ↔ 过孔 ↔ 走线）
-    for (const [netName, pads] of padsByNet.entries()) {
-      if (pads.length < 2) continue;
-      const netTracks = pcb.tracks.filter((t) => t.netName === netName);
-      const netVias = pcb.vias.filter((v) => v.netName === netName);
-
-      // 走线 ↔ 焊盘
-      for (const trk of netTracks) {
-        const tk = `TRK:${trk.recordId}`;
-        for (const fp of pads) {
-          if (!layersInteract(trk.layerId, fp.pad.layerId)) continue;
-          const d = segmentToAabbDist(trk.start.x, trk.start.y, trk.end.x, trk.end.y, fp.box);
-          if (d <= trk.width / 2 + 1) {
-            uf.union(tk, `PAD:${fp.key}`);
-          }
-        }
-        // 走线 ↔ 过孔（跨层桥接）
-        for (const via of netVias) {
-          const d = pointToSegmentDist(
-            via.center.x,
-            via.center.y,
-            trk.start.x,
-            trk.start.y,
-            trk.end.x,
-            trk.end.y
-          );
-          if (d <= via.viaDiameter / 2 + trk.width / 2 + 1) {
-            uf.union(tk, `VIA:${via.recordId}`);
-          }
-        }
-      }
-      // 走线 ↔ 走线（同层相交/接触）
-      for (let i = 0; i < netTracks.length; i += 1) {
-        const a = netTracks[i]!;
-        for (let j = i + 1; j < netTracks.length; j += 1) {
-          const b = netTracks[j]!;
-          if (a.layerId !== b.layerId) continue;
-          const d = segmentToSegmentDist(
-            a.start.x,
-            a.start.y,
-            a.end.x,
-            a.end.y,
-            b.start.x,
-            b.start.y,
-            b.end.x,
-            b.end.y
-          );
-          if (d <= (a.width + b.width) / 2 + 1) {
-            uf.union(`TRK:${a.recordId}`, `TRK:${b.recordId}`);
-          }
-        }
-      }
-      // 过孔直接打在焊盘上
-      for (const via of netVias) {
-        for (const fp of pads) {
-          if (pointToAabbDist(via.center.x, via.center.y, fp.box) <= via.viaDiameter / 2 + 1) {
-            uf.union(`VIA:${via.recordId}`, `PAD:${fp.key}`);
-          }
-        }
-      }
-
-      const root0 = uf.find(`PAD:${pads[0]!.key}`);
-      const unroutedPads = pads.filter((p) => uf.find(`PAD:${p.key}`) !== root0);
-      if (unroutedPads.length > 0) {
-        findings.push({
-          gate: "drc",
-          code: "D011",
-          severity: "error",
-          message: `网络 '${netName}' 存在未布通飞线：${unroutedPads.map((p) => p.key).join(", ")} 未与 '${pads[0]!.key}' 形成铜层连通`,
-          location: {
-            file: pcb.relPath,
-            x: unroutedPads[0]!.pad.pcbAt.x,
-            y: unroutedPads[0]!.pad.pcbAt.y,
-            unit: "pcb_mil"
-          },
-          objects: [netName, pads[0]!.key, ...unroutedPads.map((p) => p.key)],
-          fixHint: `请为网络 '${netName}' 补全走线或过孔连接上述焊盘（若为地网络且计划铺铜，请在客户端铺铜并复核）`
-        });
-      }
-    }
-  }
+  if (rules.checkRouted) findings.push(...checkPcbCopperConnectivity(pcb, flatPads));
 
   // D016: 多引脚 IC 的散热露铜焊盘 (EP) 必须配置 GND 散热过孔（双层及以上板）
   const pcbLayers =

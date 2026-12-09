@@ -9,7 +9,8 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { resolveSafeWritePath } from "../../core/shared/path-guard.ts";
 import type {
   Eprj3PatchOperation,
@@ -25,6 +26,7 @@ import {
   type LoadedSheetFile
 } from "./project-loader.ts";
 import { roundCoord } from "./units.ts";
+import { withProjectWrite } from "./project-write.ts";
 
 function makeRecordId(prefix: string): string {
   return `${prefix}_${randomBytes(6).toString("hex")}`;
@@ -87,6 +89,15 @@ interface PendingAppend {
 
 /** 对已有 `.eprj3` 工程执行记录级无损增量 Patch，写入后立即回读验收 */
 export async function applyEprj3Patch(
+  workspaceRoot: string,
+  projectDirInput: string,
+  operations: readonly Eprj3PatchOperation[]
+): Promise<Eprj3PatchResult> {
+  const projectDir = await resolveSafeWritePath(workspaceRoot, projectDirInput);
+  return withProjectWrite(projectDir, () => patchProjectFiles(workspaceRoot, projectDir, operations));
+}
+
+async function patchProjectFiles(
   workspaceRoot: string,
   projectDirInput: string,
   operations: readonly Eprj3PatchOperation[]
@@ -278,25 +289,65 @@ export async function applyEprj3Patch(
     }
   }
 
-  const modifiedFiles: string[] = [];
+  const changes = [];
   for (const [relPath, bucket] of appendsByRelPath) {
-    if (bucket.records.length === 0) continue;
     const safeOut = await resolveSafeWritePath(workspaceRoot, bucket.absPath);
     const nextText = appendRecordsToDocument(bucket.logFile, bucket.docIndex, bucket.records);
-    // 写入前自校验语法可无损重解析
     parseV3LogText(nextText);
-    await writeFile(safeOut, nextText, "utf-8");
-    modifiedFiles.push(relPath);
+    changes.push({ relPath, safeOut, nextText, original: bucket.logFile.rawText, count: bucket.records.length });
   }
 
-  // 写入后强制回读整份工程，确保变更真实落盘且无结构损坏
-  const reloaded = await loadEprj3Project(workspaceRoot, project.projectDir);
-  return {
-    ok: true,
-    projectDir: reloaded.projectDir,
-    modifiedFiles,
-    appliedCount: operations.length,
-    warnings,
-    summary: summarizeLoadedProject(reloaded)
-  };
+  if (changes.length === 0) {
+    return { ok: true, projectDir: project.projectDir, modifiedFiles: [], appliedCount: 0, warnings, summary: summarizeLoadedProject(project) };
+  }
+
+  const stage = await mkdtemp(await resolveSafeWritePath(workspaceRoot, join(project.projectDir, ".lineda-patch-")));
+  const staged = changes.map((change, index) => ({
+    ...change,
+    candidate: join(stage, `${index}.new`),
+    backup: join(stage, `${index}.original`)
+  }));
+  const published: typeof staged = [];
+  let preserveStage = false;
+  try {
+    for (const change of staged) {
+      await writeFile(change.candidate, change.nextText, { encoding: "utf-8", flag: "wx" });
+      await writeFile(change.backup, change.original, { encoding: "utf-8", flag: "wx" });
+    }
+    for (const change of staged) {
+      if (await readFile(change.safeOut, "utf-8") !== change.original) {
+        throw new Error(`Patch 冲突：'${change.relPath}' 已被其他进程修改，请重新读取工程`);
+      }
+      await rename(change.candidate, change.safeOut);
+      published.push(change);
+    }
+    const reloaded = await loadEprj3Project(workspaceRoot, project.projectDir);
+    return {
+      ok: true,
+      projectDir: reloaded.projectDir,
+      modifiedFiles: changes.map((change) => change.relPath),
+      appliedCount: changes.reduce((count, change) => count + change.count, 0),
+      warnings,
+      summary: summarizeLoadedProject(reloaded)
+    };
+  } catch (err: unknown) {
+    const failures: unknown[] = [];
+    for (const change of published.reverse()) {
+      try {
+        if (await readFile(change.safeOut, "utf-8") !== change.nextText) {
+          throw new Error(`回滚冲突：'${change.relPath}' 在 Patch 后已被修改`);
+        }
+        await rename(change.backup, change.safeOut);
+      } catch (rollbackError: unknown) {
+        failures.push(rollbackError);
+      }
+    }
+    if (failures.length > 0) {
+      preserveStage = true;
+      throw new AggregateError([err, ...failures], `Patch 回滚未完成，原文件备份保存在 '${stage}'`);
+    }
+    throw err;
+  } finally {
+    if (!preserveStage) await rm(stage, { recursive: true, force: true }).catch(() => {});
+  }
 }

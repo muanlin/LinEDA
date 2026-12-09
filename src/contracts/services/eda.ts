@@ -545,6 +545,7 @@ export interface JlcCliFormatValidateProblem {
 
 export interface JlcCliFormatValidateResult {
   readonly ok: boolean;
+  readonly status?: "passed" | "failed" | "unavailable" | undefined;
   readonly filePath: string;
   readonly errorCount: number;
   readonly warningCount: number;
@@ -766,6 +767,7 @@ export interface EdaVerifyReport {
   readonly findings: readonly EdaVerifyFinding[];
   /** 本地离线引擎已确定性证明的检查项 */
   readonly verifiedLocally: readonly string[];
+  readonly pendingLocally?: readonly string[] | undefined;
   /** 本地无证据、必须交由嘉立创EDA客户端或人工复核的检查项 */
   readonly mustVerifyInClient: readonly string[];
 }
@@ -799,6 +801,7 @@ export interface EdaClientDrcViolation {
 
 export interface EdaClientDrcResult {
   readonly ok: boolean;
+  readonly status?: "passed" | "failed" | "unavailable" | undefined;
   readonly errorCount: number;
   readonly warningCount: number;
   readonly violations: readonly EdaClientDrcViolation[];
@@ -1012,6 +1015,7 @@ export interface EdaScreenshotOptions {
 
 export interface EdaScreenshotItem {
   readonly kind: "sch" | "pcb" | "pcb_2d" | "pcb_3d";
+  readonly source?: "client" | "offline" | undefined;
   readonly title: string;
   readonly filePath: string;
   readonly anchorSummary: string;
@@ -1048,6 +1052,7 @@ export interface EdaManufactureExportOptions {
 
 export interface EdaManufactureExportResult {
   readonly ok: boolean;
+  readonly missingArtifacts?: readonly string[] | undefined;
   readonly outDir: string;
   readonly exportedFiles: readonly string[];
   readonly warnings: readonly string[];
@@ -1154,6 +1159,8 @@ export interface EdaPcbTransactionResult {
   readonly groupId?: string | undefined;
   readonly appliedCount: number;
   readonly rolledBack: boolean;
+  readonly committed?: boolean | undefined;
+  readonly saved?: boolean | undefined;
   readonly errors: readonly string[];
   readonly message: string;
 }
@@ -1238,6 +1245,8 @@ export interface EdaManufactureService {
     projectDir: string,
     options: EdaManufactureExportOptions
   ): Promise<EdaManufactureExportResult>;
+  /** 本次服务运行中该工程最后一次制造导出的结果。 */
+  getLastManufacturingExport?(projectDir: string): Promise<EdaManufactureExportResult | undefined>;
 }
 
 export const EdaManufactureServiceKey = defineServiceKey<EdaManufactureService>("eda.manufacture");
@@ -1261,7 +1270,10 @@ export interface EdaDeliveryReport {
   readonly summary: Eprj3ProjectSummary;
   readonly offlineVerify: EdaVerifyReport;
   readonly clientSchDrc?: EdaClientDrcResult | undefined;
+  readonly clientPcbDrc?: EdaClientDrcResult | undefined;
   readonly screenshots?: readonly EdaScreenshotItem[] | undefined;
+  readonly lastManufacturingExport?: EdaManufactureExportResult | undefined;
+  readonly pendingChecks?: readonly string[] | undefined;
   readonly verifiedLocally: readonly string[];
   readonly verifiedInClient: readonly string[];
   readonly mustVerifyInClient: readonly string[];

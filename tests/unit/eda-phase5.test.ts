@@ -60,7 +60,7 @@ function createMockMfgRunner(): CliProcessRunner {
           stderr: ""
         };
       }
-      if (cmd === "session" && args[1] === "close") {
+      if (cmd === "session" && (args[1] === "close" || args[1] === "abort")) {
         return { exitCode: 0, stdout: JSON.stringify({ ok: true, value: true }), stderr: "" };
       }
       if (cmd === "invoke") {
@@ -98,7 +98,7 @@ function createMockMfgRunner(): CliProcessRunner {
         if (code.includes("autoRouting")) {
           return {
             exitCode: 0,
-            stdout: JSON.stringify({ ok: true, value: { routed: true, saved: true } }),
+            stdout: JSON.stringify({ ok: true, value: { routed: true, saved: true, ratlinesRemaining: 0 } }),
             stderr: ""
           };
         }
@@ -275,10 +275,10 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
       const routeRes = await executor.execute({
         id: "p5-route",
         name: "eda_pcb_autoroute",
-        rawArguments: JSON.stringify({ projectDir: "demo" })
+        rawArguments: JSON.stringify({ projectDir: "demo", strategy: "client" })
       });
       assert.equal(routeRes.ok, true);
-      assert.match(routeRes.output, /overwrite=true/);
+      assert.match(routeRes.output, /"saved":\s*true/);
 
       const mfgRes = await executor.execute({
         id: "p5-mfg",

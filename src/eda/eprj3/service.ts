@@ -22,6 +22,7 @@ import type {
 } from "../../contracts/services/eda.ts";
 import { resolveSafeWritePath } from "../../core/shared/path-guard.ts";
 import {
+  ClientInstantiationError,
   instantiateDesignInClient,
   resolveSpecDevicesFromLibrary
 } from "../cli/instantiator.ts";
@@ -145,60 +146,31 @@ export function createEprj3EngineService(
             };
           }
           try {
-            const inst = await instantiateDesignInClient({
-              cli,
-              library,
-              workspaceRoot,
-              spec: materialized,
-              options,
-              resolvedByRef
-            });
-            if (inst.ok) {
-              const loaded = await loadEprj3Project(workspaceRoot, options.projectDir);
-              const summary = summarizeLoadedProject(loaded);
-              designSpecCache.set(cacheKeyFor(loaded.projectDir), materialized);
-              return {
-                ok: true,
-                written: true,
-                projectDir: loaded.projectDir,
-                manifestPath: loaded.manifestPath,
-                plan,
-                summary,
-                instantiationMode: "client",
-                clientNotes: inst.notes
-              };
-            }
-            if (mode === "client") {
-              throw new Error(inst.fallbackReason ?? "嘉立创EDA客户端实例化未成功");
-            }
-            const offline = await buildEprj3Project(workspaceRoot, enriched, {
-              ...options,
-              overwrite: true
-            });
-            if (offline.written) {
-              designSpecCache.set(cacheKeyFor(offline.projectDir), materialized);
-            }
+            const inst = await instantiateDesignInClient({ cli, library, workspaceRoot, spec: materialized, options, resolvedByRef });
+            if (!inst.ok) throw new ClientInstantiationError(inst.fallbackReason);
+            const { loaded } = inst;
+            designSpecCache.set(cacheKeyFor(loaded.projectDir), materialized);
             return {
-              ...offline,
-              clientNotes: [
-                `已自动回退离线矢量构建: ${inst.fallbackReason ?? "客户端实例化未完成"}`
-              ]
+              ok: true,
+              written: true,
+              projectDir: loaded.projectDir,
+              manifestPath: loaded.manifestPath,
+              plan,
+              summary: summarizeLoadedProject(loaded),
+              instantiationMode: "client",
+              clientNotes: inst.notes
             };
           } catch (err: unknown) {
-            if (mode === "client") {
+            if (mode === "client" || !(err instanceof ClientInstantiationError)) {
               throw err;
             }
-            const msg = err instanceof Error ? err.message : String(err);
-            const offline = await buildEprj3Project(workspaceRoot, enriched, {
-              ...options,
-              overwrite: true
-            });
+            const offline = await buildEprj3Project(workspaceRoot, enriched, options);
             if (offline.written) {
               designSpecCache.set(cacheKeyFor(offline.projectDir), materialized);
             }
             return {
               ...offline,
-              clientNotes: [`客户端两阶段实例化异常，已自动回退离线矢量构建: ${msg}`]
+              clientNotes: [`客户端两阶段实例化异常，已回退为离线草稿: ${err.message}`]
             };
           }
         } else if (mode === "client") {

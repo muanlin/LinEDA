@@ -51,23 +51,28 @@ export function runNetlistAudit(
   const findings: EdaVerifyFinding[] = [];
 
   const schRefs = new Set<string>();
+  const schPins = new Set<string>();
   for (const sheet of geometry.sheets) {
     for (const c of sheet.components) {
       if (c.kind === "component") {
         schRefs.add(c.designator);
+        for (const pin of c.pins) schPins.add(`${c.designator}.${pin.number}`);
       }
     }
   }
 
   const pcb = geometry.pcbs[0];
   const pcbRefs = new Set<string>();
-  const pcbPinToNet = new Map<string, string>();
+  const pcbPinToNets = new Map<string, Set<string>>();
   if (pcb) {
     for (const comp of pcb.components) {
       pcbRefs.add(comp.designator);
       for (const pad of comp.pads) {
         if (pad.netName) {
-          pcbPinToNet.set(`${comp.designator}.${pad.number}`, pad.netName);
+          const pinKey = `${comp.designator}.${pad.number}`;
+          const nets = pcbPinToNets.get(pinKey) ?? new Set<string>();
+          nets.add(pad.netName);
+          pcbPinToNets.set(pinKey, nets);
         }
       }
     }
@@ -103,18 +108,19 @@ export function runNetlistAudit(
     }
 
     // N002: 原理图 ↔ PCB 逐脚网络比对
-    const allPinKeys = new Set<string>([...schNetlist.pinToNet.keys(), ...pcbPinToNet.keys()]);
+    const allPinKeys = new Set<string>([...schNetlist.pinToNet.keys(), ...pcbPinToNets.keys()]);
     for (const refPin of allPinKeys) {
       const schNet = schNetlist.pinToNet.get(refPin);
-      const pcbNet = pcbPinToNet.get(refPin);
-      if (schNet && pcbNet && schNet !== pcbNet) {
+      const pcbNets = pcbPinToNets.get(refPin);
+      const pcbNet = pcbNets ? [...pcbNets].join(" / ") : undefined;
+      if (pcbNet && pcbNets && (schNet ? pcbNets.size !== 1 || !pcbNets.has(schNet) : schPins.has(refPin))) {
         findings.push({
           gate: "netlist",
           code: "N002",
           severity: "error",
-          message: `逐脚网表不一致：'${refPin}' 在原理图属 '${schNet}'，在 PCB 属 '${pcbNet}'`,
+          message: `逐脚网表不一致：'${refPin}' 在原理图属 '${schNet ?? "未连接"}'，在 PCB 属 '${pcbNet}'`,
           location: { file: pcb.relPath },
-          objects: [refPin, schNet, pcbNet],
+          objects: [refPin, ...(schNet ? [schNet] : []), pcbNet],
           fixHint: `请同步修正 '${refPin}' 的 PAD_NET 或原理图连线使两端网络完全一致`
         });
       } else if (schNet && !pcbNet && pcbRefs.has(refPin.split(".")[0]!)) {
@@ -147,13 +153,13 @@ export function runNetlistAudit(
           });
         }
         if (pcb) {
-          const pcbActual = pcbPinToNet.get(ep);
-          if (pcbActual !== netName) {
+          const pcbActual = pcbPinToNets.get(ep);
+          if (pcbActual?.size !== 1 || !pcbActual.has(netName)) {
             findings.push({
               gate: "netlist",
               code: "N003",
               severity: "error",
-              message: `设计网表不一致：DesignSpec 要求 '${ep}' 属于 '${netName}'，但 PCB 实际为 '${pcbActual ?? "(无网络)"}'`,
+              message: `设计网表不一致：DesignSpec 要求 '${ep}' 属于 '${netName}'，但 PCB 实际为 '${pcbActual ? [...pcbActual].join(" / ") : "(无网络)"}'`,
               location: { file: pcb.relPath },
               objects: [ep, netName],
               fixHint: `请同步更新 PCB 焊盘 '${ep}' 的 PAD_NET 为 '${netName}'`
@@ -166,12 +172,13 @@ export function runNetlistAudit(
     for (const comp of spec.components) {
       for (const ncPin of comp.ncPins ?? []) {
         const ep = `${comp.ref}.${ncPin}`;
-        if (schNetlist.pinToNet.has(ep) || pcbPinToNet.has(ep)) {
+        const pcbNets = pcbPinToNets.get(ep);
+        if (schNetlist.pinToNet.has(ep) || pcbNets) {
           findings.push({
             gate: "netlist",
             code: "N004",
             severity: "error",
-            message: `NC 引脚 '${ep}' 在实际网表中被错误连接到网络 '${schNetlist.pinToNet.get(ep) ?? pcbPinToNet.get(ep)}'`,
+            message: `NC 引脚 '${ep}' 在实际网表中被错误连接到网络 '${schNetlist.pinToNet.get(ep) ?? [...(pcbNets ?? [])].join(" / ")}'`,
             objects: [ep],
             fixHint: `请断开 '${ep}' 上的导线/焊盘网络或取消其 NC 标记`
           });

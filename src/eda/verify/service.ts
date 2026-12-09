@@ -118,7 +118,17 @@ export function createEdaVerifyService(workspaceRoot: string): EdaVerifyService 
         }
       }
 
-      const verifiedLocally = gatesExecuted.map((g) => GATE_LOCAL_CLAIMS[g]);
+      const verifiedLocally = gatesExecuted.filter((gate) => countsByGate[gate].errors === 0).map((gate) => {
+        if (gate === "netlist" && !spec) return "Netlist Audit (N001–N002)：原理图 ↔ PCB 双向网表比对";
+        if (gate === "intent" && !spec) return "Design Intent：根据工程中实际识别的器件执行规则检查";
+        if (gate === "drc" && options.drcRules?.checkRouted === true) {
+          return `${GATE_LOCAL_CLAIMS[gate]}，含走线及过孔布通检查（D011）`;
+        }
+        return GATE_LOCAL_CLAIMS[gate];
+      });
+      const pendingLocally: string[] = [];
+      if (gateSet.has("netlist") && !spec) pendingLocally.push("缺少 DesignSpec，设计网表与显式 NC 隔离核对（N003–N004）待执行");
+      if (gateSet.has("drc") && options.drcRules?.checkRouted !== true) pendingLocally.push("走线及过孔布通检查（D011）待执行");
 
       return {
         ok: errorCount === 0,
@@ -131,6 +141,7 @@ export function createEdaVerifyService(workspaceRoot: string): EdaVerifyService 
         countsByGate,
         findings,
         verifiedLocally,
+        pendingLocally,
         mustVerifyInClient: MUST_VERIFY_IN_CLIENT
       };
     }

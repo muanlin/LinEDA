@@ -25,6 +25,7 @@ import { createEdaEprj3Plugin } from "../../src/plugins/eda-eprj3.ts";
 import { createEdaVerifyPlugin } from "../../src/plugins/eda-verify.ts";
 import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
 import { createEdaVerifyService } from "../../src/eda/verify/service.ts";
+import { runNetlistAudit } from "../../src/eda/verify/intent-netlist.ts";
 
 /** 构建干净通过全部 5 级离线门禁的 Type-C 5V->3.3V LDO 基准样板 */
 function buildCleanTypeCLdoSpec(): DesignSpec {
@@ -131,6 +132,15 @@ test("Phase 4: 五级离线校验引擎正反例与 eda-verify 插件集成", as
       assert.ok(report.verifiedLocally.length >= 6);
       assert.ok(report.mustVerifyInClient.some((m) => m.includes("真实 PCB DRC")));
       assert.ok(report.mustVerifyInClient.some((m) => m.includes("铺铜")));
+      const withoutSpec = await verify.verifyProject("clean-ldo", { gates: ["netlist"] });
+      assert.ok(withoutSpec.pendingLocally?.some((message) => message.includes("缺少 DesignSpec")));
+      assert.ok(withoutSpec.verifiedLocally.every((message) => !message.includes("DesignSpec")));
+
+      const geometry = await eprj3.queryGeometry("clean-ldo");
+      const pin = geometry.sheets.flatMap((sheet) => sheet.components).find((component) => component.designator === "R1")?.pins[0];
+      assert.ok(pin);
+      const reverseAudit = runNetlistAudit(geometry, { nets: new Map(), pinToNet: new Map() });
+      assert.ok(reverseAudit.some((issue) => issue.code === "N002" && issue.objects?.includes(`R1.${pin.number}`)));
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

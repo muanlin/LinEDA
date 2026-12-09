@@ -371,7 +371,7 @@ test("P0-3 & P0-4 & P1-1: 器件库缓存自动注入、客户端 DRC 先打开�
       if (cmd === "open") {
         return { exitCode: 0, stdout: JSON.stringify({ ok: true, value: { sessionId: "s-1" } }), stderr: "" };
       }
-      if (cmd === "session" && args[1] === "close") {
+      if (cmd === "session" && (args[1] === "close" || args[1] === "abort")) {
         return { exitCode: 0, stdout: JSON.stringify({ ok: true, value: true }), stderr: "" };
       }
       if (cmd === "invoke") {

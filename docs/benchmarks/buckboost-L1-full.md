@@ -39,7 +39,7 @@
 3. 设计完整 `DesignSpec`，调用 `eda_design_plan` 预检通过后，调用 `eda_project_build` 生成 `.eprj3` 工程；
 4. 调用 `eda_verify_all` 运行离线六级校验，修复全部 Error 直至 `0 errors`；
 5. 调用 `eda_pcb_rules`、`eda_pcb_autoroute`、`eda_pcb_pour` 完成规则配置、布线与铺铜；
-6. 调用 `eda_client_drc` 运行嘉立创客户端原生原理图 DRC 与 PCB 详细 DRC，如有 Error 必须分析定位并修复重试；
+6. 调用 `eda_client_drc(doc="all")` 运行嘉立创客户端原理图及 PCB 详细 DRC，如有 Error 必须分析定位并修复重试；
 7. 调用 `eda_render_screenshot` 导出原理图与 PCB 截图（保存到工程内 `renders` 目录），结合多模态视觉检查布局、丝印、走线与铺铜质量；
-8. 调用 `eda_export_mfg` 导出 Gerber / BOM / 坐标文件到工程内 `mfg` 目录；
+8. 调用 `eda_export_mfg` 导出 Gerber / BOM / 坐标文件到工程内 `mfg` 目录，核对 `ok=true` 且 `missingArtifacts` 为空；
 9. 调用 `eda_delivery_report` 生成最终透明交付报告，并在回复中清晰给出：选型摘要、FB 电压计算过程、离线与客户端校验结果、视觉自检发现、导出文件清单，以及「本地已证明 vs 客户端必须人工复核」边界说明。

@@ -129,6 +129,10 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
   let liveWatchEnabled = options.liveWatch === true;
   let cachedCliPath: string | null | undefined;
   const activeSessions = new Map<string, JlcCliSessionInfo>();
+  const destructionPending = new Set<string>();
+  const closingSessions = new Map<string, Promise<void>>();
+  const openingHeadless = new Set<Promise<JlcCliSessionInfo>>();
+  let drainingSessions: Promise<number> | undefined;
 
   const execCli = async (
     bin: string,
@@ -222,27 +226,45 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
       ["session", "abort", "--session", sessionId],
       { timeoutMs: 15_000 }
     ).catch(() => null);
-    if (abortOut && abortOut.exitCode === 0) {
+    if (abortOut?.exitCode === 0 && parseCliJsonEnvelope(abortOut.stdout)?.ok === true) {
       return true;
     }
-    return false;
+    const listed = await execCli(bin, ["session", "list"], { timeoutMs: 15_000 }).catch(() => null);
+    const inventory = listed?.exitCode === 0 ? parseCliJsonEnvelope(listed.stdout) : null;
+    const inventoryValue = inventory?.ok ? inventory.value : undefined;
+    const entries = Array.isArray(inventoryValue) ? inventoryValue : isRecord(inventoryValue) ? inventoryValue["sessions"] : undefined;
+    if (!Array.isArray(entries)) return false;
+    const sessions = parseRemoteSessions(entries);
+    return sessions.length === entries.length && !sessions.some((entry) => entry.sessionId === sessionId);
   };
 
   const closeSessionInternal = async (
     sessionId: string,
     reason: "normal" | "dispose" | "error"
   ): Promise<void> => {
+    const pending = closingSessions.get(sessionId);
+    if (pending) return pending;
     const existing = activeSessions.get(sessionId);
-    activeSessions.delete(sessionId);
-    // 附着于用户桌面可见窗口（Live Watch）时仅解绑本地句柄，绝不销毁用户正在观看的桌面窗口
-    if (!existing?.attachedVisible) {
-      const bin = await resolveBin();
-      if (bin) {
-        await destroyRemoteSession(bin, sessionId);
+    if (!existing) return;
+    const close = async () => {
+      // 附着的可见窗口只解绑本地句柄。
+      if (!existing.attachedVisible) {
+        destructionPending.add(sessionId);
+        const bin = await resolveBin();
+        if (!bin || !await destroyRemoteSession(bin, sessionId)) {
+          throw new Error(`无头会话 '${sessionId}' 仍待清理，已保留登记供重试`);
+        }
       }
-    }
-    if (existing && options.onSessionClosed) {
-      await options.onSessionClosed(sessionId, reason);
+      activeSessions.delete(sessionId);
+      destructionPending.delete(sessionId);
+      await options.onSessionClosed?.(sessionId, reason);
+    };
+    const attempt = close();
+    closingSessions.set(sessionId, attempt);
+    try {
+      await attempt;
+    } finally {
+      closingSessions.delete(sessionId);
     }
   };
 
@@ -326,33 +348,38 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
     },
 
     async openHeadlessSession(projectDir?: string): Promise<JlcCliSessionInfo> {
-      const { bin } = await ensureReadyCli();
-      const args: string[] = ["open", "--headless", "true"];
-      let resolvedProjectDir: string | undefined;
-      if (projectDir !== undefined && projectDir.trim() !== "") {
-        const eprj3Abs = await resolveEprj3FilePath(options.workspaceRoot, projectDir);
-        resolvedProjectDir = eprj3Abs;
-        args.push("--path", eprj3Abs);
+      if (drainingSessions) throw new Error("正在释放 CLI 会话，请在清理完成后再打开无头会话");
+      const opening = (async () => {
+        const { bin } = await ensureReadyCli();
+        const args: string[] = ["open", "--headless", "true"];
+        let resolvedProjectDir: string | undefined;
+        if (projectDir !== undefined && projectDir.trim() !== "") {
+          resolvedProjectDir = await resolveEprj3FilePath(options.workspaceRoot, projectDir);
+          args.push("--path", resolvedProjectDir);
+        }
+        const out = await execCli(bin, args, { timeoutMs: 60_000 });
+        const env = parseCliJsonEnvelope(out.stdout);
+        if (!env || !env.ok || !isRecord(env.value) || typeof env.value["sessionId"] !== "string") {
+          throw new Error(`打开无头会话失败: ${env?.error?.message ?? out.errorMessage ?? out.stderr ?? "缺少 sessionId"}`);
+        }
+        const info: JlcCliSessionInfo = {
+          sessionId: env.value["sessionId"],
+          ...(resolvedProjectDir ? { projectDir: resolvedProjectDir } : {}),
+          headless: true,
+          openedAt: Date.now()
+        };
+        activeSessions.set(info.sessionId, info);
+        return info;
+      })();
+      openingHeadless.add(opening);
+      let info: JlcCliSessionInfo;
+      try {
+        info = await opening;
+      } finally {
+        openingHeadless.delete(opening);
       }
-
-      const out = await execCli(bin, args, { timeoutMs: 60_000 });
-      const env = parseCliJsonEnvelope(out.stdout);
-      if (!env || !env.ok || !isRecord(env.value) || typeof env.value["sessionId"] !== "string") {
-        throw new Error(
-          `打开无头会话失败: ${env?.error?.message ?? out.errorMessage ?? out.stderr ?? "缺少 sessionId"}`
-        );
-      }
-
-      const info: JlcCliSessionInfo = {
-        sessionId: env.value["sessionId"],
-        ...(resolvedProjectDir ? { projectDir: resolvedProjectDir } : {}),
-        headless: true,
-        openedAt: Date.now()
-      };
-      activeSessions.set(info.sessionId, info);
-      if (options.onSessionOpened) {
-        await options.onSessionOpened(info);
-      }
+      if (drainingSessions) throw new Error(`无头会话 '${info.sessionId}' 已进入清理流程`);
+      if (options.onSessionOpened) await options.onSessionOpened(info);
       return info;
     },
 
@@ -419,7 +446,7 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
           error: { code: "CLI_NOT_FOUND", message: "未找到嘉立创EDA CLI 可执行文件" }
         };
       }
-      if (!activeSessions.has(sessionId)) {
+      if (!activeSessions.has(sessionId) || destructionPending.has(sessionId)) {
         return {
           ok: false,
           error: { code: "INVALID_SESSION", message: `未知或已关闭的无头会话 '${sessionId}'` }
@@ -478,14 +505,21 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
       const session = useVisible
         ? await service.attachOrOpenVisibleSession(projectDir)
         : await service.openHeadlessSession(projectDir);
-      let failed = false;
+      let operationFailure: { readonly error: unknown } | undefined;
       try {
         return await fn(session);
       } catch (err: unknown) {
-        failed = true;
+        operationFailure = { error: err };
         throw err;
       } finally {
-        await closeSessionInternal(session.sessionId, failed ? "error" : "normal");
+        try {
+          await closeSessionInternal(session.sessionId, operationFailure ? "error" : "normal");
+        } catch (closeError: unknown) {
+          if (operationFailure) {
+            throw new AggregateError([operationFailure.error, closeError], `无头会话 '${session.sessionId}' 操作失败且仍待清理`);
+          }
+          throw closeError;
+        }
       }
     },
 
@@ -533,11 +567,23 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
     },
 
     async closeAllSessions(): Promise<number> {
-      const ids = [...activeSessions.keys()];
-      for (const id of ids) {
-        await closeSessionInternal(id, "dispose");
+      if (drainingSessions) return drainingSessions;
+      drainingSessions = (async () => {
+        await Promise.allSettled(openingHeadless);
+        const ids = [...activeSessions.keys()];
+        const results = await Promise.allSettled(ids.map((id) => closeSessionInternal(id, "dispose")));
+        const failures = results.flatMap((result) => result.status === "rejected" ? [result.reason as unknown] : []);
+        if (failures.length > 0) {
+          const pending = ids.filter((id) => activeSessions.has(id));
+          throw new AggregateError(failures, `已释放 ${ids.length - pending.length} 个会话，待清理：${pending.join(", ") || "无"}`);
+        }
+        return ids.length;
+      })();
+      try {
+        return await drainingSessions;
+      } finally {
+        drainingSessions = undefined;
       }
-      return ids.length;
     },
 
     async openVisiblePreview(projectDir: string): Promise<{
@@ -758,6 +804,7 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
       if (!bin) {
         return {
           ok: false,
+          status: "unavailable",
           filePath: absPath,
           errorCount: 1,
           warningCount: 0,
@@ -779,6 +826,21 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
       const out = await execCli(bin, cliArgs, { timeoutMs: 30_000 });
       const env = parseCliJsonEnvelope(out.stdout);
       const val = env && isRecord(env.value) ? env.value : undefined;
+      const summaryObj = val && isRecord(val["summary"]) ? val["summary"] : undefined;
+      const recognized = typeof val?.["ok"] === "boolean" || typeof val?.["errorCount"] === "number" ||
+        typeof summaryObj?.["error"] === "number" || typeof summaryObj?.["errors"] === "number" ||
+        Array.isArray(val?.["problems"]) || Array.isArray(val?.["issues"]);
+      if (!env || !recognized) {
+        return {
+          ok: false,
+          status: "unavailable",
+          filePath: absPath,
+          errorCount: 0,
+          warningCount: 0,
+          problems: [],
+          message: env?.error?.message || out.errorMessage || out.stderr || "官方 format validate 未返回校验结果"
+        };
+      }
       const rawProblems = Array.isArray(val?.["problems"])
         ? val["problems"]
         : Array.isArray(val?.["issues"])
@@ -822,7 +884,6 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
           ...(hint ? { hint } : {})
         });
       }
-      const summaryObj = val && isRecord(val["summary"]) ? val["summary"] : undefined;
       const errorCount =
         typeof summaryObj?.["error"] === "number"
           ? summaryObj["error"]
@@ -839,12 +900,10 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
             : typeof val?.["warningCount"] === "number"
               ? val["warningCount"]
               : problems.filter((p) => p.severity === "warning").length;
-      const ok =
-        typeof val?.["ok"] === "boolean"
-          ? val["ok"] && errorCount === 0
-          : Boolean(env?.ok) && errorCount === 0;
+      const ok = out.exitCode === 0 && env.ok && val?.["ok"] !== false && errorCount === 0;
       return {
         ok,
+        status: ok ? "passed" : "failed",
         filePath: absPath,
         errorCount,
         warningCount,

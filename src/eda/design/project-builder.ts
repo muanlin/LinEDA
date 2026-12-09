@@ -9,8 +9,7 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type {
   BoundingBox2D,
@@ -24,7 +23,8 @@ import type {
 } from "../../contracts/services/eda.ts";
 import { resolveSafeWritePath } from "../../core/shared/path-guard.ts";
 import { serializeV3LogRecord } from "../eprj3/log-codec.ts";
-import { loadEprj3Project, summarizeLoadedProject } from "../eprj3/project-loader.ts";
+import { summarizeLoadedProject } from "../eprj3/project-loader.ts";
+import { publishEprj3Build } from "../eprj3/project-write.ts";
 import { mmToMil, roundCoord } from "../eprj3/units.ts";
 import { autoPlacePcb } from "./auto-place.ts";
 import { autoWireSchematic } from "./auto-wire.ts";
@@ -1181,30 +1181,13 @@ async function writeProjectFiles(
 ): Promise<WrittenSkeletonInfo> {
   const projectDir = await resolveSafeWritePath(workspaceRoot, options.projectDir);
   const manifestRel = `${spec.projectName}.eprj3`;
-  const manifestAbs = await resolveSafeWritePath(workspaceRoot, `${options.projectDir}/${manifestRel}`);
-  if (existsSync(manifestAbs) && options.overwrite !== true) {
-    throw new Error(
-      `目标工程已存在 '${manifestRel}'：为防止清空已有手工布局与走线，请优先使用 eda_project_patch 增量修改，或显式传 overwrite=true`
-    );
-  }
+  const manifestAbs = await resolveSafeWritePath(workspaceRoot, join(projectDir, manifestRel));
 
   const schematicTitle = sanitizeProjectSegment(spec.schematicTitle, "Schematic1");
   const pcbTitle = sanitizeProjectSegment(spec.pcbTitle, "PCB1");
   const rawSheets = spec.sheets && spec.sheets.length > 0 ? spec.sheets : ["P1"];
   const sheetNames = rawSheets.map((s, idx) => sanitizeProjectSegment(s, `P${idx + 1}`));
 
-  // 覆写重建时彻底清理旧 .eprj3 清单与 sch/pcb/panel 目录，杜绝客户端合并出重复 boards/schematics/pcbs 节点与 UUID 冲突
-  if (options.overwrite === true && existsSync(projectDir)) {
-    const existingEntries = await readdir(projectDir, { withFileTypes: true }).catch(() => []);
-    for (const ent of existingEntries) {
-      if (ent.isFile() && ent.name.endsWith(".eprj3")) {
-        await rm(join(projectDir, ent.name), { force: true });
-      }
-    }
-    await rm(await resolveSafeWritePath(projectDir, "sch"), { recursive: true, force: true });
-    await rm(await resolveSafeWritePath(projectDir, "pcb"), { recursive: true, force: true });
-    await rm(await resolveSafeWritePath(projectDir, "panel"), { recursive: true, force: true });
-  }
   const salt = skeletonOnly ? randomBytes(8).toString("hex") : "";
   const ownerUuid = deterministicUuid(`owner:lineda:${salt}`, 32);
   const clientId = deriveClientId(ownerUuid);
@@ -1327,7 +1310,7 @@ async function writeProjectFiles(
 
   // 安全落盘全部文件
   await mkdir(projectDir, { recursive: true });
-  await writeFile(manifestAbs, `${JSON.stringify(manifestObj, null, 2)}\n`, "utf-8");
+  await writeFile(manifestAbs, `${JSON.stringify(manifestObj, null, 2)}\n`, { encoding: "utf-8", flag: "wx" });
 
   const ecfgAbs = await resolveSafeWritePath(projectDir, `sch/${schematicTitle}/${schematicTitle}.ecfg`);
   await mkdir(dirname(ecfgAbs), { recursive: true });
@@ -1385,16 +1368,9 @@ export async function buildEprj3Project(
     };
   }
 
-  await writeProjectFiles(workspaceRoot, spec, options, false);
-
-  // 写入后强制回读核验
-  const loaded = await loadEprj3Project(workspaceRoot, options.projectDir);
+  const { loaded } = await publishEprj3Build(workspaceRoot, projectDir, options.overwrite === true,
+    (stagedProject) => writeProjectFiles(workspaceRoot, spec, { projectDir: stagedProject }, false));
   const summary = summarizeLoadedProject(loaded);
-  if (summary.sheets.length === 0) {
-    throw new Error(
-      `工程写盘回读异常：未发现任何原理图图页（请检查 schematicTitle='${spec.schematicTitle ?? "Schematic1"}' 与目录结构）`
-    );
-  }
 
   return {
     ok: true,

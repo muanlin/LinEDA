@@ -2,7 +2,7 @@
 
 基于 **LinCode**「牢固的基础框架 + 可插拔的业务插件」理念构建的本地 TypeScript **AI EDA Agent**，面向 **嘉立创EDA专业版 CLI（`lceda-pro` / `easyeda-pro`）** 与 **`.eprj3` 文件夹工程格式**，覆盖原理图设计、PCB 布局布线、多级电气与规则校验、多模态视觉自检与制造文件导出全流程。
 
-> **当前阶段**：Phase 0–6 全部规划能力已落地并通过全量自动化验证（LinCode v1.4.1 微内核底座 + `.eprj3` 离线工程引擎 + 嘉立创EDA CLI 无头桥接与器件库 + 五级离线规则校验 + 客户端制造交付与视觉闭环工作流 + Web UI EDA 专属面板 + Type-C 5V→3.3V LDO 样板基准）。
+> **当前版本：1.1.0**。已提供 `.eprj3` 离线引擎、嘉立创EDA CLI 桥接、六项离线校验、制造导出与 Web EDA 面板。可用样板见 [基准目录](docs/benchmarks/README.md)，客户端和制造交付结果按每次运行的证据验收。
 
 ## 核心设计理念
 
@@ -24,7 +24,7 @@
 | [bin/lineda.ts](bin/lineda.ts) / [configs](configs) | `lineda` CLI 入口与多套开箱配置（Mock/DeepSeek/Anthropic/GLM/Xfyun） | 已完成（Phase 1） |
 | [src/eda/eprj3](src/eda/eprj3) / [src/eda/design](src/eda/design) / [src/plugins/eda-eprj3.ts](src/plugins/eda-eprj3.ts) | `.eprj3` V3 日志无损引擎、双尺度坐标、写盘前连通性门禁、增量 Patch 与 5 个 EDA 工具 | 已完成（Phase 2） |
 | [src/eda/cli](src/eda/cli) / [src/plugins/eda-cli.ts](src/plugins/eda-cli.ts) / [src/plugins/eda-library.ts](src/plugins/eda-library.ts) | 嘉立创 CLI 探测与无头托管会话、官方器件库搜索与真实引脚/封装几何缓存 | 已完成（Phase 3） |
-| [src/eda/verify](src/eda/verify) / [src/plugins/eda-verify.ts](src/plugins/eda-verify.ts) | 五级离线规则引擎（Format/ERC/Lint/Intent/Netlist/AABB DRC）与双栏透明边界报告 | 已完成（Phase 4） |
+| [src/eda/verify](src/eda/verify) / [src/plugins/eda-verify.ts](src/plugins/eda-verify.ts) | 六项离线校验（Format/ERC/Lint/Intent/Netlist/AABB DRC），交付时启用走线及过孔布通检查 | 已实现（Phase 4） |
 | [src/eda/manufacture](src/eda/manufacture) / [src/eda/workflow](src/eda/workflow) / [src/plugins/eda-manufacture.ts](src/plugins/eda-manufacture.ts) / [src/plugins/eda-workflow.ts](src/plugins/eda-workflow.ts) | 客户端网表/双端 DRC（含 PCB `checkDetailed`）、设计规则管理器（`eda_pcb_rules`）、增强铺铜（直连/发散）、规则驱动双层布线、多模态 PNG 截图、制造导出与权威硬件设计规范（`eda_design_rules`） | 已完成（Phase 5） |
 | [src/eda/skill](src/eda/skill) / [src/plugins/eda-jlc-skill.ts](src/plugins/eda-jlc-skill.ts) / [vendor/easyeda-eprj3-skill](vendor/easyeda-eprj3-skill) | 嘉立创官方 `easyeda-eprj3-skill` 原版同步与插件化适配（`eda_skill_guide` / `eda_skill_check` / `eda_skill_run` / `/eda-skill`） | 已完成 |
 | [src/plugins/eda-web-panel.ts](src/plugins/eda-web-panel.ts) / [examples/08-typec-ldo-benchmark/design.spec.json](examples/08-typec-ldo-benchmark/design.spec.json) | Web UI EDA 控制面板（工程/BOM/校验/截图）与 Type-C 5V→3.3V LDO 样板基准 | 已完成（Phase 6） |
@@ -44,6 +44,17 @@ npm.cmd test
 npm.cmd run dev:tui
 npm.cmd run dev:web
 ```
+
+`dev:tui` 和 `dev:web` 启动通用 Mock 工作台。开发 EDA 工具与面板时使用下列 EDA 预设。
+
+```powershell
+node src/bootstrap.ts --config configs/eda-mock-tui.yaml
+node src/bootstrap.ts --config configs/eda-web.yaml
+```
+
+构建先在暂存目录生成和回读工程，再发布到目标目录。已有工程只能显式 `overwrite=true` 重建，局部改动使用 `eda_project_patch`。`eda_delivery_report` 显示已执行的离线检查、客户端复核状态和最近一次制造导出的缺项。投产前仍需在客户端核对真实 DRC、铺铜和制造资料。
+
+规则驱动布线写入、原生清线重布和 PCB 批量事务需要客户端提供命令组的开启、提交与回滚 API。工具会在 API 不可用时返回明确的失败信息。
 
 ## 文档导航
 

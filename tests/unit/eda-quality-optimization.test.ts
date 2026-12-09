@@ -10,6 +10,7 @@
  */
 
 import assert from "node:assert/strict";
+import { runInNewContext } from "node:vm";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -38,6 +39,24 @@ import { createEdaVerifyPlugin } from "../../src/plugins/eda-verify.ts";
 import { createModeManagerPlugin } from "../../src/plugins/mode-manager.ts";
 import { createModePolicyPlugin } from "../../src/plugins/policy-mode.ts";
 import { createToolsPlugin } from "../../src/plugins/tools.ts";
+
+function parseRoutePayload(code: string): {
+  readonly tracks: readonly { readonly net: string; readonly widthMil: number }[];
+  readonly vias: readonly unknown[];
+  readonly save: boolean;
+} {
+  const match = /^const \{ tracks, vias, save, clearExisting \} = (.+);$/m.exec(code);
+  assert.ok(match?.[1], "布线数据通过客户端脚本文件传输");
+  const payload: unknown = JSON.parse(match[1]);
+  assert.ok(typeof payload === "object" && payload !== null && "tracks" in payload && "vias" in payload && "save" in payload);
+  assert.ok(Array.isArray(payload.tracks) && Array.isArray(payload.vias) && typeof payload.save === "boolean");
+  const tracks = payload.tracks.map((track: unknown) => {
+    assert.ok(typeof track === "object" && track !== null && "net" in track && "widthMil" in track);
+    assert.ok(typeof track.net === "string" && typeof track.widthMil === "number");
+    return { net: track.net, widthMil: track.widthMil };
+  });
+  return { tracks, vias: payload.vias, save: payload.save };
+}
 
 function buildBuckTestSpec(): DesignSpec {
   return {
@@ -308,13 +327,12 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
         invokeSession: async (_sid, code, opts) => {
           if (code.includes("autoRouting")) {
             calledClientAutoRouting = true;
-            return { ok: true, value: { routed: true, usedEngine: "ultra_fast", beforeLines: 0, afterLines: 10 } };
+            return { ok: true, value: { routed: true, saved: true, usedEngine: "ultra_fast", beforeLines: 0, afterLines: 10, ratlinesRemaining: 0 } };
           }
           if (code.includes("pcb_PrimitiveLine.create")) {
             calledNativeLineCreate = true;
-            const tracks = Array.isArray(opts?.args?.["tracks"]) ? opts.args["tracks"].length : 0;
-            const vias = Array.isArray(opts?.args?.["vias"]) ? opts.args["vias"].length : 0;
-            return { ok: true, value: { tracks, vias, errors: [] } };
+            const payload = parseRoutePayload(code);
+            return { ok: true, value: { tracks: payload.tracks.length, vias: payload.vias.length, saved: payload.save, errors: [] } };
           }
           return { ok: true, value: {} };
         },
@@ -332,7 +350,8 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
       const mfg = createEdaManufactureService(workDir, mockCli, engine);
       // 1) 默认策略必须优先走自研 netclass_astar 规则驱动双层 A*，不盲调客户端内置自动布线
       const resDefault = await mfg.runClientAutoRoute("buck-route");
-      assert.equal(resDefault.ok, true);
+      assert.equal(resDefault.ok, false, "客户端声明已保存，磁盘回读缺少走线时必须失败");
+      assert.match(resDefault.message, /回读的走线或过孔数量/);
       assert.equal(resDefault.strategy, "netclass_astar");
       assert.equal(calledNativeLineCreate, true, "默认策略必须调用 pcb_PrimitiveLine.create 原生写入规则布线");
       assert.equal(calledClientAutoRouting, false, "默认策略不应先调用客户端自带自动布线");
@@ -342,6 +361,32 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
       assert.equal(resClient.ok, true);
       assert.equal(resClient.strategy, "client_ultrafast");
       assert.equal(calledClientAutoRouting, true);
+
+      const changes: string[] = [];
+      const record = (operation: string) => async () => { changes.push(operation); };
+      const dryRun = createEdaManufactureService(workDir, {
+        ...mockCli,
+        async invokeSession(_sid, code) {
+          const value: unknown = await runInNewContext(`(async () => {\n${code}\n})()`, {
+            setTimeout: (callback: () => void) => callback(),
+            eda: {
+              dmt_Project: { waitForReady: async () => {} },
+              dmt_Pcb: { getAllPcbsInfo: async () => [{ uuid: "board" }] },
+              dmt_EditorControl: { openDocument: async () => "board-tab" },
+              pcb_Document: {
+                beginCommandGroup: record("begin"), clearRouting: record("clear"),
+                commitCommandGroup: record("commit"), rollbackCommandGroup: record("rollback"), save: record("save")
+              },
+              pcb_PrimitiveLine: { create: async () => {} },
+              pcb_PrimitiveVia: { create: async () => {} }
+            }
+          });
+          return { ok: true, value };
+        }
+      }, engine);
+      const preview = await dryRun.runClientAutoRoute("buck-route", { clearExisting: true, save: false });
+      assert.equal(preview.saved, false);
+      assert.deepEqual(changes, ["begin", "clear", "rollback"]);
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }
@@ -707,11 +752,10 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
             return { ok: true, value: { rebuilt: true, layers: [1, 2], net: "GND", pours: [] } };
           }
           if (code.includes("pcb_PrimitiveLine.create")) {
-            const tracks = Array.isArray(opts?.args?.["tracks"])
-              ? (opts.args["tracks"] as { net: string; widthMil: number }[])
-              : [];
+            const payload = parseRoutePayload(code);
+            const tracks = payload.tracks;
             routedTracksPayload.push(...tracks);
-            return { ok: true, value: { tracks: tracks.length, vias: 0, errors: [] } };
+            return { ok: true, value: { tracks: tracks.length, vias: payload.vias.length, saved: payload.save, errors: [] } };
           }
           return { ok: true, value: {} };
         },
@@ -741,7 +785,7 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
 
       // 2) 默认自动布线（netclass_astar 优先）应自动采纳刚刚配置的 32 mil 功率线宽规则
       const routeRes = await mfg.runClientAutoRoute("rules-buck");
-      assert.equal(routeRes.ok, true);
+      assert.equal(routeRes.ok, false, "磁盘仍未记录模拟客户端返回的铜线");
       const voutWidths = routedTracksPayload.filter((t) => t.net === "VOUT_5V" || t.net === "VIN_12V").map((t) => t.widthMil);
       assert.ok(
         voutWidths.some((w) => w === 32),

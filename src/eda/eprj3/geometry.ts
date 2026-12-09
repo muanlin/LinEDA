@@ -379,6 +379,7 @@ function parseBoardOutline(pcb: LoadedPcbFile): Eprj3PcbBoardOutline | undefined
 
 function buildPadNetIndex(pcb: LoadedPcbFile): ReadonlyMap<string, string> {
   const padNetMap = new Map<string, string>();
+  const conflictingNumbers = new Set<string>();
   for (const rec of pcb.mainDoc.activeList) {
     if (rec.type !== "PAD_NET") continue;
     const net = rec.body["padNet"];
@@ -387,12 +388,19 @@ function buildPadNetIndex(pcb: LoadedPcbFile): ReadonlyMap<string, string> {
     try {
       const parsed: unknown = JSON.parse(rec.id);
       if (Array.isArray(parsed) && parsed.length >= 3 && typeof parsed[1] === "string" && typeof parsed[2] === "string") {
-        padNetMap.set(`${parsed[1]}:${parsed[2]}`, net);
+        const pinKey = JSON.stringify([parsed[1], parsed[2]]);
+        if (typeof parsed[3] === "string") {
+          padNetMap.set(JSON.stringify([parsed[1], parsed[2], parsed[3]]), net);
+        }
+        const previous = padNetMap.get(pinKey);
+        if (previous !== undefined && previous !== net) conflictingNumbers.add(pinKey);
+        padNetMap.set(pinKey, net);
       }
     } catch {
       // 忽略非标准 PAD_NET id
     }
   }
+  for (const key of conflictingNumbers) padNetMap.delete(key);
   return padNetMap;
 }
 
@@ -434,7 +442,8 @@ function extractFootprintPads(
         : 0;
     const padLayer = asFiniteNumber(rec.body["layerId"], layerId);
     const pcbAt = footprintPadToPcb(origin, local, angle, layerId);
-    const netName = padNetIndex.get(`${compId}:${padNum}`);
+    const netName = padNetIndex.get(JSON.stringify([compId, padNum, rec.id])) ??
+      padNetIndex.get(JSON.stringify([compId, padNum]));
 
     const totalRad = ((((angle + padAngleDeg) % 360) + 360) % 360 * Math.PI) / 180;
     const absCos = Math.abs(Math.cos(totalRad));

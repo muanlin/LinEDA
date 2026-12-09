@@ -13,6 +13,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { runInNewContext } from "node:vm";
 import type {
   DesignSpec,
   EdaLibraryDeviceGeometry,
@@ -508,6 +509,15 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       assert.equal(pcbDrc.ok, false);
       assert.equal(pcbDrc.errorCount, 1);
       assert.equal(pcbDrc.violations[0]?.rule, "Clearance");
+      for (const value of [null, { state: "failed", failedItems: 2, violations: [] }]) {
+        const check = createEdaManufactureService(dir, {
+          ...mockCli,
+          async invokeSession() { return { ok: true, value }; }
+        }, eprj3);
+        const response = await check.runClientPcbDrc!("FourLayerBoard");
+        assert.equal(response.ok, false);
+        assert.equal(response.status, value === null ? "unavailable" : "failed");
+      }
 
       const dfm = await mfg.runClientDfm!("FourLayerBoard");
       assert.equal(dfm.ok, true);
@@ -670,6 +680,7 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
 
       let sawStartAutoRoutingDefault = false;
       let validateCalls = 0;
+      let modifiedParts = 0;
 
       const mockCli: JlcCliService = {
         async doctor() {
@@ -705,11 +716,30 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
           if (code.includes("eda.pcb_Document.startAutoLayout")) {
             return { ok: true, value: { ok: true, saved: true, jobId: "layout-job-9" } };
           }
-          if (code.includes("beginCommandGroup")) {
-            if (a["action"] === "execute" && a["name"] === "fail_tx") {
-              return { ok: true, value: { ok: false, action: "execute", groupId: "tx-2", appliedCount: 0, rolledBack: true, errors: ["missing ref"] } };
+          if (code.includes("undoLastCommandGroup")) {
+            const eda = {
+              dmt_Project: { waitForReady: async () => {} },
+              dmt_Pcb: { getAllPcbsInfo: async () => [{ uuid: "pcb-1" }] },
+              dmt_EditorControl: { openDocument: async () => "tab-1" },
+              pcb_PrimitiveComponent: {
+                getAll: async () => [{ getState_PrimitiveId: () => "r1", getState_Designator: () => "R1" }],
+                modify: async () => { modifiedParts += 1; }
+              },
+              pcb_Document: {
+                beginCommandGroup: async () => a["name"] === "fail_begin" ? false : { groupId: "tx-1" },
+                commitCommandGroup: async () => a["name"] !== "fail_commit",
+                rollbackCommandGroup: async () => a["name"] !== "fail_rollback",
+                save: async () => a["name"] !== "fail_save"
+              }
+            };
+            try {
+              const value: unknown = await runInNewContext(`(async () => {\n${code}\n})()`, {
+                eda, __CLI__: { args: a }, setTimeout: (callback: () => void) => callback()
+              });
+              return { ok: true, value };
+            } catch (err: unknown) {
+              return { ok: false, error: { code: "MOCK_SCRIPT", message: String(err) } };
             }
-            return { ok: true, value: { ok: true, action: a["action"], groupId: "tx-1", appliedCount: 1, rolledBack: false, errors: [] } };
           }
           if (code.includes("importAutoRouteSesFile")) {
             assert.equal(a["format"], "ses");
@@ -720,6 +750,7 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
         },
         async validateFormatFile(filePath) {
           validateCalls += 1;
+          assert.equal(filePath, join(dir, "FullNativeProj", "pcb", "PCB1.epcb2"));
           return { ok: true, filePath, errorCount: 0, warningCount: 0, problems: [], message: "ok" };
         },
         async closeSession() {},
@@ -767,6 +798,11 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       });
       assert.equal(txOk.ok, true);
       assert.equal(txOk.rolledBack, false);
+      assert.equal(txOk.saved, true);
+      await assert.rejects(() => mfg.runPcbTransaction!("FullNativeProj", {
+        action: "execute", name: "fail_begin", operations: [{ op: "move_component", ref: "R1", xMil: 500 }]
+      }), /beginCommandGroup 返回失败/);
+      assert.equal(modifiedParts, 1, "无法开启命令组时不应修改 PCB");
 
       const txFail = await mfg.runPcbTransaction!("FullNativeProj", {
         action: "execute",
@@ -775,6 +811,18 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       });
       assert.equal(txFail.ok, false);
       assert.equal(txFail.rolledBack, true);
+      const noRollback = await mfg.runPcbTransaction!("FullNativeProj", {
+        action: "execute", name: "fail_rollback", operations: [{ op: "move_component", ref: "missing", xMil: 500 }]
+      });
+      assert.equal(noRollback.ok, false);
+      assert.equal(noRollback.rolledBack, false);
+      assert.match(noRollback.message, /状态待核对/);
+      const failedSave = await mfg.runPcbTransaction!("FullNativeProj", {
+        action: "execute", name: "fail_save", operations: [{ op: "move_component", ref: "R1", xMil: 500 }]
+      });
+      assert.equal(failedSave.ok, false);
+      assert.equal(failedSave.committed, true);
+      assert.equal(failedSave.saved, false);
 
       // Item 3: 原理图/PCB 官方自动布局与分组变换
       const grps = await mfg.runSchAutoLayout!("FullNativeProj", { action: "list_groups" });
