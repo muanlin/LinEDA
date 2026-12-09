@@ -77,9 +77,13 @@ interface FlatPad {
   readonly net: string;
 }
 
-function padAabb(pad: Eprj3PadGeometry): BoundingBox2D {
-  const hw = pad.width / 2;
-  const hh = pad.height / 2;
+function padAabb(pad: Eprj3PadGeometry, compAngleDeg = 0): BoundingBox2D {
+  const totalAngleDeg = compAngleDeg + (pad.padAngleDeg ?? 0);
+  const rad = ((((totalAngleDeg % 360) + 360) % 360) * Math.PI) / 180;
+  const absCos = Math.abs(Math.cos(rad));
+  const absSin = Math.abs(Math.sin(rad));
+  const hw = (pad.width * absCos + pad.height * absSin) / 2;
+  const hh = (pad.width * absSin + pad.height * absCos) / 2;
   return {
     minX: pad.pcbAt.x - hw,
     minY: pad.pcbAt.y - hh,
@@ -310,7 +314,7 @@ export function autoRoutePcbGeometry(
         key: `${comp.designator}.${pad.number}`,
         compRef: comp.designator,
         pad,
-        box: padAabb(pad),
+        box: padAabb(pad, comp.angle),
         net
       };
       allPads.push(fp);

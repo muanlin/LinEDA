@@ -7,6 +7,7 @@
  *   可选配置 requireApprovalInBuild 以在 Build 模式下叠加人类审批。
  */
 
+import { relative, resolve, sep } from "node:path";
 import { PLUGIN_API_VERSION, type PluginDefinition } from "../contracts/plugin.ts";
 import {
   ApprovalPortKey,
@@ -32,6 +33,8 @@ export interface ModePolicyConfig {
   buildTools: string[];
   requireApprovalInBuild: boolean;
   allowExternalToolsInBuild: boolean;
+  /** 受保护的宿主源码/配置路径前缀（相对 rootDir），命中时禁止通过 write_file/edit_file/delete_path 修改 */
+  protectedSourceDirs: string[];
 }
 
 const DEFAULT_READ_ONLY_TOOLS = [
@@ -154,7 +157,8 @@ export function createModePolicyPlugin(): PluginDefinition<ModePolicyConfig> {
         readOnlyTools: parseStringList(r["readOnlyTools"], DEFAULT_READ_ONLY_TOOLS),
         buildTools: parseStringList(r["buildTools"], DEFAULT_BUILD_TOOLS),
         requireApprovalInBuild: r["requireApprovalInBuild"] === true,
-        allowExternalToolsInBuild: r["allowExternalToolsInBuild"] !== false
+        allowExternalToolsInBuild: r["allowExternalToolsInBuild"] !== false,
+        protectedSourceDirs: parseStringList(r["protectedSourceDirs"], [])
       };
     },
 
@@ -181,6 +185,23 @@ export function createModePolicyPlugin(): PluginDefinition<ModePolicyConfig> {
       const sessionCreatedPaths = new Set<string>();
       const readOnlySet = new Set(config.readOnlyTools);
       const buildSet = new Set(config.buildTools);
+      const protectedAbsTargets = config.protectedSourceDirs
+        .map((p) => p.trim())
+        .filter((p) => p !== "")
+        .map((p) => resolve(config.rootDir, p));
+
+      const findProtectedSourceMatch = (rawPath: string): string | undefined => {
+        if (protectedAbsTargets.length === 0) return undefined;
+        const abs = resolve(config.rootDir, rawPath);
+        const absNorm = process.platform === "win32" ? abs.toLowerCase() : abs;
+        for (const target of protectedAbsTargets) {
+          const tNorm = process.platform === "win32" ? target.toLowerCase() : target;
+          if (absNorm === tNorm || absNorm.startsWith(`${tNorm}${sep}`)) {
+            return relative(config.rootDir, target) || target;
+          }
+        }
+        return undefined;
+      };
 
       ctx.on<readonly string[]>("task:created-paths:updated", (paths) => {
         sessionCreatedPaths.clear();
@@ -387,6 +408,32 @@ export function createModePolicyPlugin(): PluginDefinition<ModePolicyConfig> {
               };
             }
 
+            if (
+              protectedAbsTargets.length > 0 &&
+              (toolName === "write_file" || toolName === "edit_file" || toolName === "delete_path")
+            ) {
+              const targetPaths: string[] = [];
+              if (typeof args["path"] === "string" && args["path"].trim() !== "") {
+                targetPaths.push(args["path"].trim());
+              }
+              if (Array.isArray(args["paths"])) {
+                for (const p of args["paths"]) {
+                  if (typeof p === "string" && p.trim() !== "") {
+                    targetPaths.push(p.trim());
+                  }
+                }
+              }
+              for (const tp of targetPaths) {
+                const hit = findProtectedSourceMatch(tp);
+                if (hit !== undefined) {
+                  return {
+                    decision: "deny",
+                    reason: `策略拒绝: 受保护的宿主源码/配置路径 '${hit}' 禁止在 EDA 硬件设计模式下通过 '${toolName}' 修改（请仅使用 EDA 专用工具并在工程目录内操作）`
+                  };
+                }
+              }
+            }
+
             if (toolName === "run_command") {
               const cmd = typeof args["command"] === "string" ? args["command"] : "";
               for (const pattern of DANGEROUS_COMMAND_PATTERNS) {
@@ -437,6 +484,32 @@ export function createModePolicyPlugin(): PluginDefinition<ModePolicyConfig> {
                 createdPaths
               });
               return evaluateDeletePolicy({ toolName, args, evaluation, permMode, signal });
+            }
+
+            if (
+              protectedAbsTargets.length > 0 &&
+              (toolName === "write_file" || toolName === "edit_file" || toolName === "delete_path")
+            ) {
+              const targetPaths: string[] = [];
+              if (typeof args["path"] === "string" && args["path"].trim() !== "") {
+                targetPaths.push(args["path"].trim());
+              }
+              if (Array.isArray(args["paths"])) {
+                for (const p of args["paths"]) {
+                  if (typeof p === "string" && p.trim() !== "") {
+                    targetPaths.push(p.trim());
+                  }
+                }
+              }
+              for (const tp of targetPaths) {
+                const hit = findProtectedSourceMatch(tp);
+                if (hit !== undefined) {
+                  return {
+                    decision: "deny",
+                    reason: `策略拒绝: 受保护的宿主源码/配置路径 '${hit}' 禁止在 EDA 硬件设计模式下通过 '${toolName}' 修改（请仅使用 EDA 专用工具并在工程目录内操作）`
+                  };
+                }
+              }
             }
 
             if (toolName === "run_command") {

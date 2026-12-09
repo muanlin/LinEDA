@@ -52,7 +52,7 @@ const MAX_PARALLEL_READONLY_TOOLS = 6;
 const DOOM_LOOP_REPEAT_THRESHOLD = 3;
 
 function isTransientModelError(msg: string): boolean {
-  return /超时|timeout|ETIMEDOUT|ECONNRESET|EPIPE|fetch failed|HTTP 429|HTTP 502|HTTP 503|HTTP 504|rate limit/i.test(
+  return /超时|timeout|ETIMEDOUT|ECONNRESET|EPIPE|fetch failed|terminated|premature close|socket hang up|UND_ERR_SOCKET|other side closed|HTTP 429|HTTP 502|HTTP 503|HTTP 504|rate limit/i.test(
     msg
   );
 }

@@ -863,7 +863,10 @@ export function runErcAndLint(
       const n0 = pinToNet.get(`${comp.designator}.${p0.number}`);
       const n1 = pinToNet.get(`${comp.designator}.${p1.number}`);
 
-      if (/^L(?:\d|[A-Z_]*\d)/i.test(comp.designator) && isVertical) {
+      const isInductorDesignator =
+        /^L(?:\d|[A-Z_]*\d)/i.test(comp.designator) &&
+        !/^(?:LED|LDR|LD\d|LS\d|LCD|LDO)/i.test(comp.designator);
+      if (isInductorDesignator && isVertical) {
         lintFindings.push({
           gate: "lint",
           code: "L010",

@@ -118,11 +118,22 @@ function createMockMfgRunner(): CliProcessRunner {
           };
         }
         if (code.includes("getGerberFile")) {
+          const utf16BomCsv = Buffer.concat([
+            Buffer.from([0xff, 0xfe]),
+            Buffer.from("Designator\tValue\nR1\t5.1k\n", "utf16le")
+          ]).toString("base64");
           return {
             exitCode: 0,
             stdout: JSON.stringify({
               ok: true,
-              value: { files: ["gerber.zip", "bom.csv", "cpl.csv"] }
+              value: {
+                items: [
+                  { key: "gerber", filename: "gerber.zip", base64: Buffer.from("PK\x03\x04mock-gerber").toString("base64") },
+                  { key: "bom", filename: "bom.csv", base64: utf16BomCsv },
+                  { key: "cpl", filename: "cpl.csv", base64: Buffer.from("Designator,MidX,MidY\nR1,10,10\n", "utf-8").toString("base64") }
+                ],
+                errors: []
+              }
             }),
             stderr: ""
           };
@@ -276,6 +287,9 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
       });
       assert.equal(mfgRes.ok, true);
       assert.equal(existsSync(join(workDir, "mfg-out", "bom_offline_audit.csv")), true);
+      assert.equal(existsSync(join(workDir, "mfg-out", "gerber.zip")), true);
+      assert.equal(existsSync(join(workDir, "mfg-out", "bom.csv")), true);
+      assert.equal(existsSync(join(workDir, "mfg-out", "cpl.csv")), true);
 
       // Plan 模式下依然放行透明交付报告工具与 /eda-deliver 命令
       mode.setMode("plan");

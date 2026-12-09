@@ -202,6 +202,26 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
     return { bin: report.cliPath, report };
   };
 
+  const destroyRemoteSession = async (bin: string, sessionId: string): Promise<boolean> => {
+    await execCli(
+      bin,
+      ["session", "close", "--session", sessionId, "--destroy", "true"],
+      { timeoutMs: 15_000 }
+    ).catch(() => null);
+    // 实测嘉立创EDA V4.1.126：`session close --destroy true` 虽返回 ok=true，
+    // 但仅将无头会话标记为 status="closed" 仍保留在 session list 中；
+    // 必须追加 `session abort`（约 1ms）才能彻底从桥接移除，避免多会话双向同步互相覆盖 .eprj3。
+    const abortOut = await execCli(
+      bin,
+      ["session", "abort", "--session", sessionId],
+      { timeoutMs: 15_000 }
+    ).catch(() => null);
+    if (abortOut && abortOut.exitCode === 0) {
+      return true;
+    }
+    return false;
+  };
+
   const closeSessionInternal = async (
     sessionId: string,
     reason: "normal" | "dispose" | "error"
@@ -212,9 +232,7 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
     if (!existing?.attachedVisible) {
       const bin = await resolveBin();
       if (bin) {
-        await execCli(bin, ["session", "close", "--session", sessionId, "--destroy", "true"], {
-          timeoutMs: 20_000
-        }).catch(() => {});
+        await destroyRemoteSession(bin, sessionId);
       }
     }
     if (existing && options.onSessionClosed) {
@@ -480,6 +498,24 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
         return [];
       }
       return parseRemoteSessions(env.value);
+    },
+
+    async cleanupOrphanHeadlessSessions(): Promise<number> {
+      const bin = await resolveBin();
+      if (!bin) {
+        return 0;
+      }
+      const remote = await service.listRemoteSessions();
+      let cleaned = 0;
+      for (const s of remote) {
+        if (s.origin !== "cli" || s.headless !== true) continue;
+        if (activeSessions.has(s.sessionId)) continue;
+        const ok = await destroyRemoteSession(bin, s.sessionId);
+        if (ok) {
+          cleaned += 1;
+        }
+      }
+      return cleaned;
     },
 
     isLiveWatchEnabled(): boolean {

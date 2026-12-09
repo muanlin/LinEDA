@@ -8,6 +8,7 @@
  * - `eda_lib_footprint`：获取官方封装真实焊盘表与包围盒（可直接注入 DesignSpec.customPads）。
  */
 
+import { resolve } from "node:path";
 import {
   definePlugin,
   EdaLibraryServiceKey,
@@ -41,8 +42,12 @@ function bboxSizeMm(bbox?: BoundingBox2D): readonly [number, number] | undefined
   return [wMm, hMm];
 }
 
-export function createEdaLibraryPlugin(): PluginDefinition {
-  return definePlugin({
+export interface EdaLibraryPluginConfig {
+  readonly cacheFilePath?: string | false | undefined;
+}
+
+export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfig> {
+  return definePlugin<EdaLibraryPluginConfig>({
     id: "eda-library",
     version: "0.1.0",
     apiVersion: PLUGIN_API_VERSION,
@@ -50,9 +55,31 @@ export function createEdaLibraryPlugin(): PluginDefinition {
     provides: [EdaLibraryServiceKey],
     optionalRequires: [ToolRegistryKey],
 
-    activate(ctx) {
+    validateConfig(raw: unknown): EdaLibraryPluginConfig {
+      if (raw === undefined || raw === null) return {};
+      if (typeof raw !== "object" || Array.isArray(raw)) {
+        throw new Error("eda-library 配置必须是对象");
+      }
+      const rec = raw as Record<string, unknown>;
+      const cf = rec["cacheFilePath"];
+      if (cf !== undefined && cf !== false && typeof cf !== "string") {
+        throw new Error("eda-library.cacheFilePath 必须是字符串或 false");
+      }
+      return { ...(cf !== undefined ? { cacheFilePath: cf } : {}) };
+    },
+
+    activate(ctx, config) {
       const cli = ctx.get(JlcCliServiceKey);
-      const library = createEdaLibraryService(cli);
+      const isNodeTest = process.env["NODE_TEST_CONTEXT"] !== undefined;
+      const cacheFilePath =
+        config.cacheFilePath === false
+          ? undefined
+          : typeof config.cacheFilePath === "string" && config.cacheFilePath.trim() !== ""
+            ? resolve(config.cacheFilePath.trim())
+            : isNodeTest
+              ? undefined
+              : resolve(process.cwd(), ".lineda", "cache", "lcsc-geometry-cache.json");
+      const library = createEdaLibraryService(cli, { ...(cacheFilePath ? { cacheFilePath } : {}) });
       ctx.provide(EdaLibraryServiceKey, library);
 
       ctx.onDispose(() => {

@@ -77,7 +77,9 @@ function layersInteract(layerA: number, layerB: number): boolean {
 }
 
 function padBBox(pad: Eprj3PadGeometry, compAngleDeg: number): BoundingBox2D {
-  const rad = (((compAngleDeg % 360) + 360) % 360 * Math.PI) / 180;
+  // 焊盘自身局部旋转角 padAngleDeg（如官方 QFN/SOP 侧边焊盘为 90/270）必须与器件旋转角叠加后再折算 AABB
+  const totalAngleDeg = compAngleDeg + (pad.padAngleDeg ?? 0);
+  const rad = ((((totalAngleDeg % 360) + 360) % 360) * Math.PI) / 180;
   const absCos = Math.abs(Math.cos(rad));
   const absSin = Math.abs(Math.sin(rad));
   const effW = pad.width * absCos + pad.height * absSin;
@@ -325,7 +327,9 @@ function checkPcbDrc(
           objects: [a.key, b.key],
           measured: roundCoord(gap, 2),
           threshold: rules.minClearanceMil,
-          fixHint: `请拉开器件 '${a.compRef}' 与 '${b.compRef}' 间距至少 ${roundCoord(rules.minClearanceMil - gap + 2, 1)} mil`
+          fixHint: isSameComp
+            ? `同器件 '${a.compRef}' 内部焊盘几何重叠，请核查官方封装焊盘尺寸/旋转角或改用规范立创标准封装`
+            : `请拉开器件 '${a.compRef}' 与 '${b.compRef}' 间距至少 ${roundCoord(rules.minClearanceMil - gap + 2, 1)} mil`
         });
       }
     }

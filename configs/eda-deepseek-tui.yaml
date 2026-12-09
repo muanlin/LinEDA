@@ -19,6 +19,14 @@ plugins:
   - id: policy-mode
     config:
       requireApprovalInBuild: true
+      protectedSourceDirs:
+        - src
+        - bin
+        - scripts
+        - tests
+        - configs
+        - package.json
+        - tsconfig.json
   - id: tools
     config:
       toolTimeoutMs: 240000

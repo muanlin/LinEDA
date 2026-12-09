@@ -118,6 +118,8 @@ export interface Eprj3PadGeometry {
   readonly pcbAt: PcbPoint;
   readonly width: PcbMil;
   readonly height: PcbMil;
+  /** 焊盘自身局部旋转角（度，官方 QFN/SOP 侧边焊盘常为 90/270），须与器件旋转角叠加折算 AABB */
+  readonly padAngleDeg?: number | undefined;
   readonly holeDiameter?: PcbMil | undefined;
   readonly netName?: string | undefined;
 }
@@ -199,6 +201,7 @@ export interface DesignPadSpec {
   readonly y: number;
   readonly width: number;
   readonly height: number;
+  readonly padAngleDeg?: number | undefined;
   readonly layerId?: number | undefined;
   readonly holeDiameter?: number | undefined;
   readonly shape?: "RECT" | "OVAL" | "ELLIPSE" | "POLYGON" | undefined;
@@ -506,6 +509,8 @@ export interface JlcCliService {
   ): Promise<T>;
   listActiveSessions(): readonly JlcCliSessionInfo[];
   listRemoteSessions(): Promise<readonly JlcCliRemoteSession[]>;
+  /** 回收远端残留的未托管无头 CLI 会话（origin=cli 且 headless=true），防止渲染器泄漏 */
+  cleanupOrphanHeadlessSessions?(): Promise<number>;
   isLiveWatchEnabled(): boolean;
   setLiveWatch(enabled: boolean): void;
   closeAllSessions(): Promise<number>;
@@ -718,6 +723,8 @@ export interface EdaCopperPourRequest {
   readonly spokeAngleDeg?: 90 | 45 | undefined;
   /** 铺铜对异网铜皮/焊盘的安全间距（mil，默认 10） */
   readonly clearanceMil?: number | undefined;
+  /** 铺铜前是否先清理目标层上同网络的既有旧铺铜，防止重复调用叠加多层铜皮导致客户端 DRC 假短路（默认 true） */
+  readonly replaceExisting?: boolean | undefined;
 }
 
 export interface EdaCopperPourResult {
@@ -725,6 +732,7 @@ export interface EdaCopperPourResult {
   readonly net: string;
   readonly layers: readonly number[];
   readonly rebuilt: boolean;
+  readonly removedPreviousCount?: number | undefined;
   readonly fillMethod?: "solid" | "45grid" | "90grid" | undefined;
   readonly padConnection?: EdaCopperConnectMode | undefined;
   readonly multiLayerPadConnection?: EdaCopperConnectMode | undefined;
@@ -781,9 +789,11 @@ export interface EdaPcbRulesResult {
 export interface EdaAutoRouteResult {
   readonly ok: boolean;
   readonly saved: boolean;
-  readonly strategy?: "netclass_astar" | "client" | "auto" | undefined;
+  readonly strategy?: "netclass_astar" | "client" | "client_ultrafast" | "auto" | undefined;
   readonly tracksAdded?: number | undefined;
   readonly viasAdded?: number | undefined;
+  readonly fanoutApplied?: boolean | undefined;
+  readonly ratlinesRemaining?: number | undefined;
   readonly routedNets?: readonly string[] | undefined;
   readonly unroutedNets?: readonly string[] | undefined;
   readonly warnings: readonly string[];
@@ -831,7 +841,9 @@ export interface EdaManufactureService {
     projectDir: string,
     options?: {
       readonly save?: boolean | undefined;
-      readonly strategy?: "netclass_astar" | "client" | "auto" | undefined;
+      readonly strategy?: "netclass_astar" | "client" | "client_ultrafast" | "auto" | undefined;
+      readonly clearExisting?: boolean | undefined;
+      readonly fanoutFinePitch?: boolean | undefined;
     }
   ): Promise<EdaAutoRouteResult>;
   captureScreenshots(projectDir: string, options: EdaScreenshotOptions): Promise<EdaScreenshotResult>;

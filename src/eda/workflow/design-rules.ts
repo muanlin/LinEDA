@@ -10,7 +10,8 @@ export type EdaDesignRuleDomain = "schematic" | "power" | "signal" | "pour_and_r
 
 export const SCHEMATIC_DESIGN_RULES: readonly string[] = [
   "信号流向「左输入 → 中核心 → 右输出」，电源流向「高电位朝上、GND 朝下」，分压电阻严格「上拉在上、下拉在下」；",
-  "所有器件先用 eda_lib_search + eda_lib_resolve 核验真实立创 C 编号、封装名、引脚号与 footprintSizeMm，严禁猜脚位或用假封装；",
+  "所有器件先用 eda_lib_search + eda_lib_resolve 核验真实立创 C 编号与引脚表；写 DesignSpec 时只需填 { ref, value, lcsc, device } 即可由持久化缓存自动注入真实引脚/焊盘，切勿手抄 50+ 组 customPins/customPads；",
+  "原理图必须先通过客户端器件标准化核验、一致性保存与 sch_Drc 0 errors 才可进入 PCB；单页网络优先走导线/官方 NetFlag，跨页端口由客户端原生 createNetPort 生成，严禁离线伪造 Device 属性；",
   "电容耐压遵循 MLCC 直流偏置降额（陶瓷电容耐压 >= 1.5–2× 工作电压，5V 轨选 >=10V/16V，12V 轨选 >=25V）；",
   "复位/使能/引导（EN/NRST/BOOT/CC）与芯片未用数字输入不得悬空；USB-C Sink 必配独立 5.1kΩ CC1/CC2 下拉与靠近接口的 ESD；",
   "同步 vs 异步开关电源须核对 datasheet/description（如 TPS54202/TPS54302 同步降压无需外置续流肖特基），FB 分压按真实 Vref 核算。"
@@ -33,7 +34,7 @@ export const SIGNAL_PCB_DESIGN_RULES: readonly string[] = [
 ];
 
 export const POUR_AND_RULE_MANAGER_RULES: readonly string[] = [
-  "布线前优先用 eda_pcb_rules(action='configure') 在嘉立创EDA设计规则管理器中按网络类设定线宽与间距规则（Power 建议 defaultMil=24–36 主干加粗、minMil=8–10 允许 SOT-23/QFN 细间距引脚缩颈避免 DRC 报线宽不足；Signal 8–10mil；Clearance >=6.5mil），规则会自动同步至 eda_pcb_autoroute；",
+  "布线前优先用 eda_pcb_rules(action='configure') 在嘉立创EDA设计规则管理器中按网络类设定线宽与间距规则（Power 建议 defaultMil=24–36 主干加粗、minMil=8–10 允许 SOT-23/QFN 细间距引脚缩颈避免 DRC 报线宽不足；Signal 8–10mil；Clearance >=6.5mil），规则会自动同步至 eda_pcb_autoroute（支持 clearExisting=true 清旧线、fanoutFinePitch=true 细间距扇出与 client_ultrafast 极速引擎，局部改线可用 eda_geometry_query(detail='routing', net=...) 查走线 ID）；",
   "铺铜连接方式（eda_pcb_pour 的 padConnection / multiLayerPadConnection）须按工艺与电流权衡：",
   "  - 发散/花焊盘（spoke，默认桥宽 10–12 mil）：适用于常规 SMD/THT 焊盘，防止焊接时散热过快导致虚焊、冷焊或立碑；",
   "  - 全连接/直连（direct）：适用于 >=2A 大电流电源/地铺铜、大电流通孔/过孔与 EP 散热焊盘，降低寄生电阻与热阻；",
@@ -60,6 +61,7 @@ export function formatDesignRules(domain: EdaDesignRuleDomain): string {
 /** 面向主 Agent 系统提示词的极简高密度工程约束（严格控制 Token 体积） */
 export const COMPACT_EDA_DESIGN_CONSTRAINTS =
   "【硬件工程硬约束】" +
+  "标准化与省Token：DesignSpec 器件仅填真实立创 lcsc 编号即自动按持久化缓存回源注入引脚/焊盘（勿手贴 customPins/customPads），原理图须先过客户端器件标准化/保存/DRC 0 errors 才进 PCB；" +
   "电源类：左入右出板边端子、热回路(Cin/IC/SW/BOOT/L1)最小化、SW 够载流不过大、FB 凯尔文采样远离 SW>=40mil、1oz 线宽参考(信号8-10/1A>=16/2A>=28mil)、MLCC 耐压>=1.5-2×工作电压、分压上拉在上/下拉在下；" +
   "信号类：每电源脚就近 100nF 去耦、USB 90Ω 等长差分不跨地分割、ESD 过焊盘不留 Stub、晶振紧靠 MCU 且下方禁走高速线、高速换层配伴随 GND 过孔；" +
-  "规则与铺铜：布线前可用 eda_pcb_rules 配置网络类线宽/间距与铺铜连接方式，铺铜 eda_pcb_pour 按需选 padConnection='spoke'(常规SMD防立碑)/'direct'(大电流散热直连) 与 multiLayerPadConnection='direct'，默认 preserveSilos=false 清死铜。";
+  "规则与布线铺铜：布线前用 eda_pcb_rules 配网类规则，重布设 clearExisting=true，QFN/细间距可用 fanoutFinePitch=true 或 strategy='client_ultrafast'，局部查线用 eda_geometry_query(detail='routing')，铺铜按需选 padConnection='spoke'/'direct' 与 multiLayerPadConnection='direct'（preserveSilos=false）。";

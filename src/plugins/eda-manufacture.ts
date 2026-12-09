@@ -303,7 +303,11 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               clearanceMil: { type: "number", description: "铺铜对异网安全间距（mil，默认 10，大功率建议 12–15）" },
               preserveSilos: { type: "boolean", description: "是否保留孤岛/死铜（默认 false，建议清除孤岛）" },
               priority: { type: "number", description: "同层铺铜优先级（0 最先，默认 5）" },
-              lineWidthMil: { type: "number", description: "覆铜边框/网格线宽（mil，默认 10）" }
+              lineWidthMil: { type: "number", description: "覆铜边框/网格线宽（mil，默认 10）" },
+              replaceExisting: {
+                type: "boolean",
+                description: "铺铜前是否先删除目标层上同网络的既有旧铺铜（默认 true，防止重复调用叠加铺铜导致旧铜皮与新走线产生 0 mil DRC 违例）"
+              }
             },
             required: ["projectDir", "net", "layers"],
             additionalProperties: false
@@ -355,7 +359,10 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               ...(typeof args["clearanceMil"] === "number" ? { clearanceMil: args["clearanceMil"] } : {}),
               ...(typeof args["preserveSilos"] === "boolean" ? { preserveSilos: args["preserveSilos"] } : {}),
               ...(typeof args["priority"] === "number" ? { priority: args["priority"] } : {}),
-              ...(typeof args["lineWidthMil"] === "number" ? { lineWidthMil: args["lineWidthMil"] } : {})
+              ...(typeof args["lineWidthMil"] === "number" ? { lineWidthMil: args["lineWidthMil"] } : {}),
+              ...(typeof args["replaceExisting"] === "boolean"
+                ? { replaceExisting: args["replaceExisting"] }
+                : {})
             });
             return JSON.stringify(res);
           }
@@ -364,16 +371,24 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
         tools.register({
           name: "eda_pcb_autoroute",
           description:
-            "执行 PCB 规则驱动双层布线并原生写入嘉立创客户端保存（默认 strategy='netclass_astar'：按网络类别自动功率加粗 36→20mil、敏感反馈远离 SW、自动 EP 散热过孔、全 90° 零锐角，不再盲目首选客户端细线自动布线；亦支持 strategy='auto'|'client'；完成后务必跑 eda_verify_drc checkRouted=true 复核）。",
+            "执行 PCB 规则驱动双层布线并原生写入嘉立创客户端保存（支持 clearExisting=true 清空旧线防重复叠加、fanoutFinePitch=true 调用客户端原生细间距扇出，以及 strategy='client_ultrafast' 驱动嘉立创 V4.1 极速自动布线作业引擎；默认 strategy='netclass_astar' 按网络类功率加粗 + 敏感信号避让 SW）。",
           parameters: {
             type: "object",
             properties: {
               projectDir: { type: "string", description: "工作区内的 .eprj3 工程目录相对路径" },
               strategy: {
                 type: "string",
-                enum: ["netclass_astar", "auto", "client"],
+                enum: ["netclass_astar", "client_ultrafast", "auto", "client"],
                 description:
-                  "布线策略：netclass_astar（默认，规则驱动双层正交布线并原生写入）、auto（本地优先并在未产出时回退客户端）、client（显式调用客户端自带自动布线）"
+                  "布线策略：netclass_astar（默认，规则驱动双层正交布线并原生写入）、client_ultrafast（嘉立创 V4.1 极速自动布线异步作业引擎 + 网络类映射）、auto（本地优先并在未产出时回退客户端极速引擎）、client（客户端常规自动布线）"
+              },
+              clearExisting: {
+                type: "boolean",
+                description: "布线前是否先调用客户端 pcb_Document.clearRouting 清空已有旧走线（重布时强烈建议设为 true，防止重复叠加走线）"
+              },
+              fanoutFinePitch: {
+                type: "boolean",
+                description: "是否在客户端布线前对多脚细间距 IC（如 QFN/TSSOP/BGA）执行原生 pcb_Document.fanout 批量扇出（默认 false，配合 client_ultrafast/client 推荐开启）"
               },
               save: { type: "boolean", description: "布线后是否自动保存（默认 true）" }
             },
@@ -384,12 +399,19 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
             const save = typeof args["save"] === "boolean" ? args["save"] : true;
             const stratRaw = args["strategy"];
             const strategy =
-              stratRaw === "netclass_astar" || stratRaw === "auto" || stratRaw === "client"
+              stratRaw === "netclass_astar" ||
+              stratRaw === "client_ultrafast" ||
+              stratRaw === "auto" ||
+              stratRaw === "client"
                 ? stratRaw
                 : undefined;
             const res = await mfg.runClientAutoRoute(reqStr(args, "projectDir"), {
               save,
-              ...(strategy ? { strategy } : {})
+              ...(strategy ? { strategy } : {}),
+              ...(typeof args["clearExisting"] === "boolean" ? { clearExisting: args["clearExisting"] } : {}),
+              ...(typeof args["fanoutFinePitch"] === "boolean"
+                ? { fanoutFinePitch: args["fanoutFinePitch"] }
+                : {})
             });
             return JSON.stringify(res);
           }

@@ -1,0 +1,926 @@
+/**
+ * LinEDA - Phase 1 & Phase 2 实机问题加固专项测试
+ *
+ * 覆盖：
+ * 1. schematicTitle 路径字符清洗 + skeletonOnly 禁止离线伪造 NetPort（根治 $1I2/$1I3 器件异常与保存失败）
+ * 2. instantiator 原生 createNetPort + 原理图器件标准化/保存/DRC 阻断门禁（不通过严禁进 PCB）
+ * 3. session-pool 关闭失败自动升级 session abort + cleanupOrphanHeadlessSessions 僵尸回收
+ * 4. padAngleDeg 旋转焊盘几何提取、离线 DRC 零误报与同器件 D004 精准提示
+ * 5. policy-mode protectedSourceDirs 阻止 EDA 模式下越界改写宿主源码/脚本
+ * 6. LCSC 几何磁盘持久化缓存、贴片阻容搜索降噪、eda_design_plan 缺缓存自动回源与 eda_geometry_query(detail='routing')
+ * 7. eda_pcb_autoroute 的 clearExisting / fanoutFinePitch / client_ultrafast 极速引擎桥接
+ */
+
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import type {
+  DesignSpec,
+  EdaLibraryDeviceGeometry,
+  EdaLibraryDeviceItem,
+  EdaLibraryService,
+  Eprj3PcbGeometry,
+  JlcCliService
+} from "../../src/contracts/services/eda.ts";
+import { ModeServiceKey, PolicyServiceKey, ToolExecutorKey } from "../../src/sdk.ts";
+import { PluginRuntime } from "../../src/runtime/plugin-runtime.ts";
+import { createJlcCliService } from "../../src/eda/cli/session-pool.ts";
+import { createEdaLibraryService, rankAndFilterLibraryItems } from "../../src/eda/cli/library.ts";
+import { instantiateDesignInClient } from "../../src/eda/cli/instantiator.ts";
+import {
+  buildClientSkeletonProject,
+  buildEprj3Project,
+  sanitizeProjectSegment
+} from "../../src/eda/design/project-builder.ts";
+import { loadEprj3Project } from "../../src/eda/eprj3/project-loader.ts";
+import { asPcbMil, pcbPoint, sheetPoint } from "../../src/eda/eprj3/units.ts";
+import { runLocalDrcGate } from "../../src/eda/verify/local-drc.ts";
+import { runErcAndLint } from "../../src/eda/verify/erc-lint.ts";
+import { createEdaManufactureService } from "../../src/eda/manufacture/service.ts";
+import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
+import { createEdaEprj3Plugin } from "../../src/plugins/eda-eprj3.ts";
+import { createModeManagerPlugin } from "../../src/plugins/mode-manager.ts";
+import { createModePolicyPlugin } from "../../src/plugins/policy-mode.ts";
+import { createToolsPlugin } from "../../src/plugins/tools.ts";
+
+describe("Phase 1 & Phase 2 实机问题加固测试", () => {
+  it("1. sanitizeProjectSegment 清洗斜杠与非法字符，且 skeletonOnly 不写出伪造 NetPort 记录", async () => {
+    assert.equal(
+      sanitizeProjectSegment("4-Switch Sync Buck-Boost 3.0-12V to 5.0V/2A (TPS63070)", "Schematic1"),
+      "4-Switch Sync Buck-Boost 3.0-12V to 5.0V_2A (TPS63070)"
+    );
+    assert.equal(sanitizeProjectSegment("///", "Fallback"), "Fallback");
+
+    const dir = await mkdtemp(join(tmpdir(), "lineda-p1-skel-"));
+    try {
+      const spec: DesignSpec = {
+        projectName: "SanitizeTest",
+        schematicTitle: "Buck-Boost 5.0V/2A",
+        board: { widthMm: 40, heightMm: 30, layers: 2 },
+        components: [
+          { ref: "R1", value: "10k", symbol: "RES", footprint: "R0603", lcsc: "C25804" }
+        ],
+        nets: { FB_NODE: ["R1.1"], GND: ["R1.2"] },
+        sch: {
+          place: [{ ref: "R1", x: 300, y: 400 }],
+          flags: [
+            { kind: "port", net: "FB_NODE", x: 260, y: 400 },
+            { kind: "ground", net: "GND", x: 340, y: 400 }
+          ],
+          wires: [
+            { net: "FB_NODE", points: [[260, 400], [280, 400]] },
+            { net: "GND", points: [[320, 400], [340, 400]] }
+          ]
+        },
+        pcb: { place: [{ ref: "R1", xMil: 500, yMil: 500 }] }
+      };
+
+      const skel = await buildClientSkeletonProject(dir, spec, {
+        projectDir: "SanitizeTest",
+        overwrite: true
+      });
+      assert.equal(skel.schematicTitle, "Buck-Boost 5.0V_2A");
+
+      const p1Path = join(skel.projectDir, "sch", "Buck-Boost 5.0V_2A", "P1.esch2");
+      const p1Raw = await readFile(p1Path, "utf-8");
+      // 骨架仅含 1 个 A4 图框 COMPONENT，严禁写出伪造 Device UUID 的 NetPort / Global Net Name
+      assert.ok(!p1Raw.includes("Global Net Name"), "skeletonOnly 不应写出离线伪造 NetPort/Flag");
+      assert.ok(!p1Raw.includes("Port-FB_NODE"), "skeletonOnly 不应内嵌伪造 Port 符号");
+
+      const loaded = await loadEprj3Project(dir, "SanitizeTest");
+      assert.equal(loaded.sheets.length, 1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("2. instantiator 通过官方 createNetPort 放置端口，并在原理图保存失败/未标准化/DRC 报错时阻断 PCB 导入", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lineda-p1-gate-"));
+    try {
+      const mockGeom: EdaLibraryDeviceGeometry = {
+        device: {
+          uuid: "dev-r1",
+          libraryUuid: "sys",
+          name: "0603WAF1002T5E",
+          supplierId: "C25804",
+          symbolName: "RES",
+          footprintName: "R0603"
+        },
+        pins: [
+          { number: "1", name: "1", x: -20, y: 0, rotation: 180, length: 10 },
+          { number: "2", name: "2", x: 20, y: 0, rotation: 0, length: 10 }
+        ],
+        pads: [
+          { number: "1", x: -30, y: 0, width: 32, height: 36 },
+          { number: "2", x: 30, y: 0, width: 32, height: 36 }
+        ],
+        fromCache: true
+      };
+
+      const spec: DesignSpec = {
+        projectName: "GateBlockTest",
+        board: { widthMm: 40, heightMm: 30, layers: 2 },
+        components: [{ ref: "R1", value: "10k", symbol: "RES", footprint: "R0603", lcsc: "C25804" }],
+        nets: { FB_NODE: ["R1.1"], GND: ["R1.2"] },
+        sch: {
+          place: [{ ref: "R1", x: 300, y: 400 }],
+          flags: [
+            { kind: "port", net: "FB_NODE", x: 260, y: 400 },
+            { kind: "ground", net: "GND", x: 340, y: 400 }
+          ],
+          wires: [
+            { net: "FB_NODE", points: [[260, 400], [280, 400]] },
+            { net: "GND", points: [[320, 400], [340, 400]] }
+          ]
+        },
+        pcb: { place: [{ ref: "R1", xMil: 500, yMil: 500 }] }
+      };
+
+      let sawCreateNetPort = false;
+      let sawImportChanges = false;
+      let sid = 0;
+
+      const makeMockCli = (stdResult: Record<string, unknown>): JlcCliService => ({
+        doctor: async () => ({
+          ok: true,
+          connected: true,
+          cliPath: "mock",
+          minRequiredVersion: "4.1.94",
+          versionSatisfied: true,
+          message: "ok"
+        }),
+        openHeadlessSession: async () => ({
+          sessionId: `s${++sid}`,
+          headless: true,
+          openedAt: Date.now()
+        }),
+        attachOrOpenVisibleSession: async () => ({
+          sessionId: `v${++sid}`,
+          headless: false,
+          openedAt: Date.now()
+        }),
+        invokeSession: async (_sessionId, code) => {
+          if (code.includes("sch_SourcePrimitiveComponent.add(")) {
+            return { ok: true, value: { symbols: [{ ref: "R1", ok: true }] } };
+          }
+          if (code.includes("addNetFlag")) {
+            return { ok: true, value: { flags: [{ net: "GND", ok: true }] } };
+          }
+          if (code.includes("createNetPort")) {
+            sawCreateNetPort = true;
+            return { ok: true, value: { ports: [{ net: "FB_NODE", ok: true, id: "port1" }] } };
+          }
+          if (code.includes("sch_SourcePrimitiveWire.add")) {
+            return { ok: true, value: { wires: [{ net: "FB_NODE", ok: true }, { net: "GND", ok: true }] } };
+          }
+          if (code.includes("waitForAllDocsConsistent")) {
+            return { ok: true, value: stdResult };
+          }
+          if (code.includes("pcb_Document.importChanges")) {
+            sawImportChanges = true;
+            return { ok: true, value: { imported: true, schematicParts: 1, created: 1, missing: [] } };
+          }
+          return { ok: true, value: {} };
+        },
+        closeSession: async () => {},
+        withHeadlessSession: async (_d, fn) =>
+          fn({ sessionId: `w${++sid}`, headless: true, openedAt: Date.now() }),
+        listActiveSessions: () => [],
+        listRemoteSessions: async () => [],
+        isLiveWatchEnabled: () => false,
+        setLiveWatch: () => {},
+        closeAllSessions: async () => 0,
+        openVisiblePreview: async () => ({ ok: true, message: "ok" }),
+        queryApiDoc: async (c) => ({ ok: true, className: c, content: "" })
+      });
+
+      const mockLib: EdaLibraryService = {
+        searchDevices: async () => [],
+        resolveDeviceGeometry: async () => mockGeom,
+        getCachedGeometry: () => mockGeom,
+        clearCache: () => {}
+      };
+
+      // Case A: 原理图保存失败 -> 必须抛错并阻断 importChanges
+      await assert.rejects(
+        () =>
+          instantiateDesignInClient({
+            cli: makeMockCli({ saved: false, saveError: "以下元件的器件属性有误: $1I2" }),
+            library: mockLib,
+            workspaceRoot: dir,
+            spec,
+            options: { projectDir: "GateBlockTest", overwrite: true }
+          }),
+        /原理图客户端保存失败，已阻断进入 PCB 阶段/
+      );
+      assert.equal(sawCreateNetPort, true, "Session 1 必须调用官方 createNetPort");
+      assert.equal(sawImportChanges, false, "原理图门禁未通过时绝不可调用 importChanges");
+
+      // Case B: 存在未标准化元件 -> 必须阻断
+      await assert.rejects(
+        () =>
+          instantiateDesignInClient({
+            cli: makeMockCli({ saved: true, unstandardized: ["U1"], drcErrors: [] }),
+            library: mockLib,
+            workspaceRoot: dir,
+            spec,
+            options: { projectDir: "GateBlockTest", overwrite: true }
+          }),
+        /未完成器件标准化的原理图元件 \[U1\]/
+      );
+      assert.equal(sawImportChanges, false);
+
+      // Case C: 存在客户端原理图 DRC Error -> 必须阻断
+      await assert.rejects(
+        () =>
+          instantiateDesignInClient({
+            cli: makeMockCli({ saved: true, unstandardized: [], drcErrors: ["UNCONNECTED(R1.1)"] }),
+            library: mockLib,
+            workspaceRoot: dir,
+            spec,
+            options: { projectDir: "GateBlockTest", overwrite: true }
+          }),
+        /客户端原理图 DRC 存在 1 项错误，已阻断进入 PCB 阶段/
+      );
+      assert.equal(sawImportChanges, false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("3. session-pool 关闭失败时自动升级 session abort，且 cleanupOrphanHeadlessSessions 仅回收僵尸无头会话", async () => {
+    const calls: string[] = [];
+    const cli = createJlcCliService({
+      workspaceRoot: process.cwd(),
+      cliPath: "mock-lceda",
+      runner: {
+        spawnDetached: () => {},
+        exec: async (_bin, args) => {
+          calls.push(args.join(" "));
+          if (args[0] === "doctor") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ ok: true, value: { connected: true, bridgeVersion: "4.1.126" } }),
+              stderr: ""
+            };
+          }
+          if (args[0] === "open") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ ok: true, value: { sessionId: "managed-1" } }),
+              stderr: ""
+            };
+          }
+          if (args[0] === "session" && args[1] === "list") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                ok: true,
+                value: [
+                  { sessionId: "user-win", origin: "user", headless: false, title: "用户窗口" },
+                  { sessionId: "managed-1", origin: "cli", headless: true },
+                  { sessionId: "orphan-1", origin: "cli", headless: true },
+                  { sessionId: "orphan-2", origin: "cli", headless: true }
+                ]
+              }),
+              stderr: ""
+            };
+          }
+          if (args[0] === "session" && args[1] === "close") {
+            // 模拟 V4.1.126：close 虽返回 ok=true 但仅标为 closed，需后续 abort 彻底移除
+            return { exitCode: 0, stdout: JSON.stringify({ ok: true, value: { status: "closed" } }), stderr: "" };
+          }
+          if (args[0] === "session" && args[1] === "abort") {
+            return { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+          }
+          return { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+        }
+      }
+    });
+
+    const s = await cli.openHeadlessSession();
+    const cleaned = await cli.cleanupOrphanHeadlessSessions!();
+    assert.equal(cleaned, 2, "仅回收 2 个未托管无头僵尸会话，保留 user-win 与 managed-1");
+    assert.ok(calls.some((c) => c === "session abort --session orphan-1"));
+    assert.ok(calls.some((c) => c === "session abort --session orphan-2"));
+    assert.ok(!calls.some((c) => c.includes("user-win")));
+    assert.ok(!calls.some((c) => c.includes("managed-1") && c.includes("abort")));
+
+    await cli.closeSession(s.sessionId);
+    assert.ok(calls.some((c) => c === "session abort --session managed-1"));
+  });
+
+  it("4. padAngleDeg 正确折算 0.5mm 细间距 QFN 侧边焊盘，消除假性 D004 误报并修正同器件提示", async () => {
+    // 复现 TPS63070 VQFN-15：两个相邻侧边焊盘中心距 19.685 mil (0.5mm)，width=9.843, height=23.622, padAngle=270
+    // 旋转 270° 后实际 X 向 23.622 mil、Y 向 9.843 mil，净间距 = 19.685 - 9.843 = 9.842 mil (> 6 mil)
+    const qfnPcb: Eprj3PcbGeometry = {
+      pcbName: "PCB1",
+      relPath: "pcb/PCB1.epcb2",
+      outline: {
+        recordId: "outline1",
+        widthMil: asPcbMil(2000),
+        heightMil: asPcbMil(1400),
+        bbox: { minX: 0, minY: 0, maxX: 2000, maxY: 1400 },
+        polygon: []
+      },
+      components: [
+        {
+          recordId: "c1",
+          designator: "U1",
+          value: "TPS63070",
+          footprintName: "VQFN-15",
+          footprintUuid: "fp1",
+          layerId: 1,
+          isBottomLayer: false,
+          locked: false,
+          origin: pcbPoint(500, 500),
+          angle: 0,
+          bbox: { minX: 420, minY: 440, maxX: 580, maxY: 560 },
+          pads: [
+            {
+              padId: "p5",
+              number: "5",
+              layerId: 1,
+              local: pcbPoint(55, -20),
+              pcbAt: pcbPoint(555, 480),
+              width: asPcbMil(9.843),
+              height: asPcbMil(23.622),
+              padAngleDeg: 270,
+              netName: "FB"
+            },
+            {
+              padId: "p6",
+              number: "6",
+              layerId: 1,
+              local: pcbPoint(55, -0.315),
+              pcbAt: pcbPoint(555, 499.685),
+              width: asPcbMil(9.843),
+              height: asPcbMil(23.622),
+              padAngleDeg: 270,
+              netName: "GND"
+            }
+          ]
+        }
+      ],
+      tracks: [],
+      vias: [],
+      hasBottomLayerComponents: false,
+      warnings: []
+    };
+
+    const findingsOk = runLocalDrcGate({ projectName: "QfnTest", projectDir: ".", sheets: [], pcbs: [qfnPcb] });
+    const d004Ok = findingsOk.filter((f) => f.code === "D004");
+    assert.equal(d004Ok.length, 0, "旋转后的 0.5mm QFN 相邻焊盘实际间距 9.84mil，不应误报 D004");
+
+    // 验证当同器件焊盘确实重叠时，fixHint 不再荒谬地提示“拉开 U1 与 U1”
+    const badPcb: Eprj3PcbGeometry = {
+      ...qfnPcb,
+      components: [
+        {
+          ...qfnPcb.components[0]!,
+          pads: [
+            { ...qfnPcb.components[0]!.pads[0]!, padAngleDeg: 0 },
+            { ...qfnPcb.components[0]!.pads[1]!, padAngleDeg: 0 }
+          ]
+        }
+      ]
+    };
+    const findingsBad = runLocalDrcGate({ projectName: "QfnBad", projectDir: ".", sheets: [], pcbs: [badPcb] });
+    const d004Bad = findingsBad.find((f) => f.code === "D004");
+    assert.ok(d004Bad, "确实重叠的同器件焊盘仍应报 D004");
+    assert.ok(!d004Bad.fixHint.includes("拉开器件 'U1' 与 'U1'"));
+    assert.ok(d004Bad.fixHint.includes("同器件 'U1' 内部焊盘几何重叠"));
+  });
+
+  it("5. policy-mode protectedSourceDirs 在 EDA Build 模式下硬拦截修改宿主源码/脚本", async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), "lineda-p1-guard-"));
+    try {
+      const runtime = new PluginRuntime(() => ({ info: () => {}, warn: () => {}, error: () => {} }));
+      await runtime.startAll([
+        {
+          plugin: createModeManagerPlugin(),
+          config: { defaultMode: "build", defaultPermission: "allow-all" }
+        },
+        {
+          plugin: createModePolicyPlugin(),
+          config: {
+            rootDir,
+            requireApprovalInBuild: false,
+            protectedSourceDirs: ["src", "scripts", "package.json"]
+          }
+        }
+      ]);
+      const policy = runtime.getService(PolicyServiceKey);
+      const mode = runtime.getService(ModeServiceKey);
+      assert.equal(mode.getMode(), "build");
+
+      const denySrc = await policy.evaluate("edit_file", { path: "src/eda/verify/local-drc.ts" });
+      assert.equal(denySrc.decision, "deny");
+      assert.ok(denySrc.reason?.includes("受保护的宿主源码/配置路径"));
+
+      const denyScript = await policy.evaluate("write_file", { path: "scripts/pcb-reroute.ts" });
+      assert.equal(denyScript.decision, "deny");
+
+      const denyPkg = await policy.evaluate("edit_file", { path: "package.json" });
+      assert.equal(denyPkg.decision, "deny");
+
+      const allowProject = await policy.evaluate("write_file", { path: "boards/notes.md" });
+      assert.equal(allowProject.decision, "allow");
+
+      await runtime.shutdown();
+    } finally {
+      await rm(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it("6. 持久化 LCSC 几何缓存跨实例复用 + 贴片阻容搜索降噪 + eda_design_plan 自动回源 + eda_geometry_query(routing)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lineda-p2-cache-"));
+    try {
+      // (a) 贴片阻容搜索排序：1206 MLCC 必须排在 470uF 电解电容 (U?) 前面
+      const noisy: EdaLibraryDeviceItem[] = [
+        {
+          uuid: "elec-1",
+          libraryUuid: "sys",
+          name: "16V470UF",
+          supplierId: "C9900014916",
+          designatorPrefix: "U?",
+          symbolUuid: "s1",
+          symbolName: "16V470UF",
+          footprintUuid: "f1",
+          footprintName: "CAP-SMD_BD8.0-L8.3-W8.3-LS9.3-FD"
+        },
+        {
+          uuid: "mlcc-1",
+          libraryUuid: "sys",
+          name: "CL31A226KAHNNNE",
+          supplierId: "C12891",
+          designatorPrefix: "C?",
+          symbolUuid: "s2",
+          symbolName: "CL31A226KAHNNNE",
+          footprintUuid: "f2",
+          footprintName: "C1206",
+          description: "容值:22uF;额定电压:16V;封装:1206;"
+        }
+      ];
+      const ranked = rankAndFilterLibraryItems(noisy, {
+        query: "22uF 16V 1206",
+        requireLcsc: true,
+        limit: 4
+      });
+      assert.equal(ranked[0]?.supplierId, "C12891");
+
+      // (b) 磁盘持久化缓存跨实例零 CLI 调用复用
+      const cacheFile = join(dir, ".lineda", "cache", "lcsc-geometry-cache.json");
+      let resolveInvokeCount = 0;
+      const mockCli: JlcCliService = {
+        doctor: async () => ({
+          ok: true,
+          connected: true,
+          cliPath: "mock",
+          minRequiredVersion: "4.1.94",
+          versionSatisfied: true,
+          message: "ok"
+        }),
+        openHeadlessSession: async () => ({ sessionId: "s1", headless: true, openedAt: Date.now() }),
+        attachOrOpenVisibleSession: async () => ({ sessionId: "v1", headless: false, openedAt: Date.now() }),
+        invokeSession: async () => {
+          resolveInvokeCount += 1;
+          return {
+            ok: true,
+            value: {
+              device: {
+                uuid: "dev-tps",
+                libraryUuid: "sys",
+                name: "TPS63070RNMR",
+                supplierId: "C109322",
+                symbolName: "TPS63070RNMR",
+                footprintName: "VQFN-15"
+              },
+              symbol: {
+                pins: [
+                  { number: "1", name: "VIN", x: -40, y: 10 },
+                  { number: "2", name: "GND", x: -40, y: -10 }
+                ]
+              },
+              footprint: {
+                pads: [
+                  { number: "1", x: -20, y: 0, width: 10, height: 24, padAngle: 270 },
+                  { number: "2", x: 20, y: 0, width: 10, height: 24, padAngle: 270 }
+                ]
+              }
+            }
+          };
+        },
+        closeSession: async () => {},
+        withHeadlessSession: async (_d, fn) => fn({ sessionId: "s1", headless: true, openedAt: Date.now() }),
+        listActiveSessions: () => [],
+        listRemoteSessions: async () => [],
+        isLiveWatchEnabled: () => false,
+        setLiveWatch: () => {},
+        closeAllSessions: async () => 0,
+        openVisiblePreview: async () => ({ ok: true, message: "ok" }),
+        queryApiDoc: async (c) => ({ ok: true, className: c, content: "" })
+      };
+
+      const lib1 = createEdaLibraryService(mockCli, { cacheFilePath: cacheFile });
+      const g1 = await lib1.resolveDeviceGeometry({ lcsc: "C109322" });
+      assert.equal(resolveInvokeCount, 1);
+      assert.equal(g1.pads[0]?.padAngleDeg, 270);
+
+      // 模拟断点续跑新进程：新建 lib2，应直接命中磁盘缓存，resolveInvokeCount 不增加
+      const lib2 = createEdaLibraryService(mockCli, { cacheFilePath: cacheFile });
+      const g2 = lib2.getCachedGeometry?.({ lcsc: "C109322" });
+      assert.ok(g2);
+      assert.equal(g2.fromCache, true);
+      assert.equal(g2.device.name, "TPS63070RNMR");
+      assert.equal(resolveInvokeCount, 1);
+
+      // (c) eda_geometry_query(detail='routing', net='VIN') 返回精确走线/过孔 ID
+      const buildRes = await buildEprj3Project(
+        dir,
+        {
+          projectName: "RoutingQueryTest",
+          board: { widthMm: 30, heightMm: 20, layers: 2 },
+          components: [{ ref: "R1", value: "10k", symbol: "RES", footprint: "R0603" }],
+          nets: { VIN: ["R1.1"], GND: ["R1.2"] },
+          sch: {
+            place: [{ ref: "R1", x: 200, y: 300 }],
+            flags: [
+              { kind: "power", net: "VIN", x: 160, y: 300 },
+              { kind: "ground", net: "GND", x: 240, y: 300 }
+            ],
+            wires: [
+              { net: "VIN", points: [[160, 300], [180, 300]] },
+              { net: "GND", points: [[220, 300], [240, 300]] }
+            ]
+          },
+          pcb: {
+            place: [{ ref: "R1", xMil: 500, yMil: 400 }],
+            tracks: [
+              { net: "VIN", layer: "top", widthMil: 20, points: [[470, 400], [300, 400]] },
+              { net: "GND", layer: "bottom", widthMil: 12, points: [[530, 400], [650, 400]] }
+            ],
+            vias: [{ net: "VIN", xMil: 300, yMil: 400, holeMil: 12, diameterMil: 24 }]
+          }
+        },
+        { projectDir: "RoutingQueryTest", overwrite: true }
+      );
+      assert.equal(buildRes.ok, true);
+
+      const runtime = new PluginRuntime(() => ({ info: () => {}, warn: () => {}, error: () => {} }));
+      await runtime.startAll([
+        { plugin: createModeManagerPlugin(), config: { defaultMode: "build", defaultPermission: "allow-all" } },
+        { plugin: createModePolicyPlugin(), config: { rootDir: dir, requireApprovalInBuild: false } },
+        { plugin: createToolsPlugin(), config: {} },
+        { plugin: createEdaEprj3Plugin(), config: { rootDir: dir } }
+      ]);
+      const exec = runtime.getService(ToolExecutorKey);
+      const qOut = await exec.execute({
+        id: "t1",
+        name: "eda_geometry_query",
+        rawArguments: JSON.stringify({ projectDir: "RoutingQueryTest", detail: "routing", net: "VIN" })
+      });
+      const parsed = JSON.parse(qOut.output) as {
+        pcbs: { trackCount: number; viaCount: number; tracks: { id: string; net: string }[] }[];
+      };
+      assert.equal(parsed.pcbs[0]?.trackCount, 1);
+      assert.equal(parsed.pcbs[0]?.viaCount, 1);
+      assert.equal(parsed.pcbs[0]?.tracks[0]?.net, "VIN");
+      assert.ok((parsed.pcbs[0]?.tracks[0]?.id.length ?? 0) > 0);
+      await runtime.shutdown();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("7. eda_pcb_autoroute 支持 clearExisting、fanoutFinePitch 与 client_ultrafast 极速引擎桥接", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lineda-p2-route-"));
+    try {
+      const invokedArgs: Record<string, unknown>[] = [];
+      let sawStartAutoRouting = false;
+      let sawFanout = false;
+      let sawClearRouting = false;
+
+      const mockCli: JlcCliService = {
+        doctor: async () => ({
+          ok: true,
+          connected: true,
+          cliPath: "mock",
+          minRequiredVersion: "4.1.94",
+          versionSatisfied: true,
+          message: "ok"
+        }),
+        openHeadlessSession: async () => ({ sessionId: "r1", headless: true, openedAt: Date.now() }),
+        attachOrOpenVisibleSession: async () => ({ sessionId: "v1", headless: false, openedAt: Date.now() }),
+        invokeSession: async (_sid, code, opts) => {
+          if (opts?.args) invokedArgs.push({ ...opts.args });
+          if (code.includes("startAutoRouting")) sawStartAutoRouting = true;
+          if (code.includes("pcb_Document.fanout")) sawFanout = true;
+          if (code.includes("pcb_Document.clearRouting")) sawClearRouting = true;
+          return {
+            ok: true,
+            value: {
+              routed: true,
+              saved: true,
+              usedEngine: "ultra_fast",
+              fanoutApplied: true,
+              ratlinesRemaining: 0,
+              beforeLines: 0,
+              afterLines: 42
+            }
+          };
+        },
+        closeSession: async () => {},
+        withHeadlessSession: async (_d, fn) => fn({ sessionId: "r1", headless: true, openedAt: Date.now() }),
+        listActiveSessions: () => [],
+        listRemoteSessions: async () => [],
+        isLiveWatchEnabled: () => false,
+        setLiveWatch: () => {},
+        closeAllSessions: async () => 0,
+        openVisiblePreview: async () => ({ ok: true, message: "ok" }),
+        queryApiDoc: async (c) => ({ ok: true, className: c, content: "" })
+      };
+
+      const eprj3 = createEprj3EngineService(dir);
+      const mfg = createEdaManufactureService(dir, mockCli, eprj3);
+      await writeFile(join(dir, "dummy.txt"), "ok");
+
+      const res = await mfg.runClientAutoRoute("dummy-proj", {
+        strategy: "client_ultrafast",
+        clearExisting: true,
+        fanoutFinePitch: true,
+        save: true
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.strategy, "client_ultrafast");
+      assert.equal(res.fanoutApplied, true);
+      assert.equal(res.ratlinesRemaining, 0);
+      assert.equal(res.tracksAdded, 42);
+      assert.equal(sawStartAutoRouting, true);
+      assert.equal(sawFanout, true);
+      assert.equal(sawClearRouting, true);
+      assert.equal(invokedArgs[0]?.["clearExisting"], true);
+      assert.equal(invokedArgs[0]?.["fanoutFinePitch"], true);
+      assert.equal(invokedArgs[0]?.["useUltraFast"], true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("8. eda_export_mfg 打开 PCB 后将 File base64 真实落盘并转码 UTF-16LE CSV，禁止虚假报告未落盘文件", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lineda-v3-mfg-"));
+    try {
+      const spec: DesignSpec = {
+        projectName: "MfgExportTest",
+        board: { widthMm: 30, heightMm: 20, layers: 2 },
+        components: [{ ref: "R1", value: "10k", symbol: "RES", footprint: "R0603" }],
+        nets: { SIG: ["R1.1"], GND: ["R1.2"] },
+        sch: {
+          place: [{ ref: "R1", x: 100, y: 200 }],
+          wires: [],
+          flags: []
+        },
+        pcb: {
+          place: [{ ref: "R1", xMil: 500, yMil: 400 }],
+          tracks: [],
+          vias: []
+        }
+      };
+      await buildEprj3Project(dir, spec, { projectDir: "MfgExportTest", overwrite: true });
+
+      let capturedScript = "";
+      const utf16Bom = Buffer.concat([
+        Buffer.from([0xff, 0xfe]),
+        Buffer.from("Designator\tComment\nR1\t10k\n", "utf16le")
+      ]).toString("base64");
+
+      const makeCli = (mode: "ok" | "all-fail"): JlcCliService => ({
+        doctor: async () => ({
+          ok: true,
+          connected: true,
+          cliPath: "mock",
+          minRequiredVersion: "4.1.94",
+          versionSatisfied: true,
+          message: "ok"
+        }),
+        openHeadlessSession: async () => ({ sessionId: "m1", headless: true, openedAt: Date.now() }),
+        attachOrOpenVisibleSession: async () => ({ sessionId: "v1", headless: false, openedAt: Date.now() }),
+        invokeSession: async (_sid, code) => {
+          capturedScript = code;
+          if (mode === "all-fail") {
+            return { ok: true, value: { items: [], errors: ["gerber: fail", "bom: fail", "cpl: fail"] } };
+          }
+          return {
+            ok: true,
+            value: {
+              items: [
+                { key: "gerber", filename: "gerber.zip", base64: Buffer.from("PK\x03\x04zipdata").toString("base64") },
+                { key: "bom", filename: "bom.csv", base64: utf16Bom }
+              ],
+              errors: ["cpl: 客户端返回空文件数据"]
+            }
+          };
+        },
+        closeSession: async () => {},
+        withHeadlessSession: async (_d, fn) => fn({ sessionId: "m1", headless: true, openedAt: Date.now() }),
+        listActiveSessions: () => [],
+        listRemoteSessions: async () => [],
+        isLiveWatchEnabled: () => false,
+        setLiveWatch: () => {},
+        closeAllSessions: async () => 0,
+        openVisiblePreview: async () => ({ ok: true, message: "ok" }),
+        queryApiDoc: async (c) => ({ ok: true, className: c, content: "" })
+      });
+
+      const eprj3 = createEprj3EngineService(dir);
+      const mfgOk = createEdaManufactureService(dir, makeCli("ok"), eprj3);
+      const resOk = await mfgOk.exportManufacturingPackage("MfgExportTest", {
+        outDir: "out-ok",
+        includeGerber: true,
+        includeBom: true,
+        includeCpl: true
+      });
+      assert.equal(resOk.ok, true);
+      assert.ok(capturedScript.includes("openAndActivateDoc(pcbs[0].uuid, 3)"), "必须先激活 PCB 文档");
+      assert.equal(existsSync(join(dir, "out-ok", "gerber.zip")), true);
+      assert.equal(existsSync(join(dir, "out-ok", "bom.csv")), true);
+      assert.equal(existsSync(join(dir, "out-ok", "cpl.csv")), false, "失败的 CPL 绝不可虚假出现在磁盘或 exportedFiles");
+      assert.ok(!resOk.exportedFiles.some((f) => f.endsWith("cpl.csv")));
+      assert.ok(resOk.warnings.some((w) => w.includes("cpl: 客户端返回空文件数据")));
+      const decodedBom = await readFile(join(dir, "out-ok", "bom.csv"), "utf-8");
+      assert.ok(decodedBom.includes("Designator\tComment\nR1\t10k"), "UTF-16LE CSV 应已自动转码为 UTF-8");
+
+      const mfgFail = createEdaManufactureService(dir, makeCli("all-fail"), eprj3);
+      const resFail = await mfgFail.exportManufacturingPackage("MfgExportTest", {
+        outDir: "out-fail",
+        includeGerber: true,
+        includeBom: true,
+        includeCpl: true
+      });
+      assert.equal(resFail.ok, false, "客户端单项全部失败且 0 文件落盘时必须返回 ok=false");
+      assert.ok(!resFail.exportedFiles.some((f) => f.endsWith("gerber.zip")));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("9. eda_pcb_pour 默认清理同层旧铺铜防止叠加，netlist/sch_drc 显式激活原理图文档并等待一致", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lineda-v3-pour-"));
+    try {
+      const scripts: Record<string, string> = {};
+      const pourArgs: Record<string, unknown>[] = [];
+      const mockCli: JlcCliService = {
+        doctor: async () => ({
+          ok: true,
+          connected: true,
+          cliPath: "mock",
+          minRequiredVersion: "4.1.94",
+          versionSatisfied: true,
+          message: "ok"
+        }),
+        openHeadlessSession: async () => ({ sessionId: "p1", headless: true, openedAt: Date.now() }),
+        attachOrOpenVisibleSession: async () => ({ sessionId: "v1", headless: false, openedAt: Date.now() }),
+        invokeSession: async (_sid, code, opts) => {
+          if (code.includes("pcb_PrimitivePour.create")) {
+            scripts["pour"] = code;
+            if (opts?.args) pourArgs.push({ ...opts.args });
+            return { ok: true, value: { rebuilt: true, removedPreviousCount: 2 } };
+          }
+          if (code.includes("getNetlistFile")) {
+            scripts["netlist"] = code;
+            return { ok: true, value: { raw: JSON.stringify({ components: {} }) } };
+          }
+          if (code.includes("sch_Drc.check")) {
+            scripts["drc"] = code;
+            return { ok: true, value: { passed: true, violations: [] } };
+          }
+          return { ok: true, value: {} };
+        },
+        closeSession: async () => {},
+        withHeadlessSession: async (_d, fn) => fn({ sessionId: "p1", headless: true, openedAt: Date.now() }),
+        listActiveSessions: () => [],
+        listRemoteSessions: async () => [],
+        isLiveWatchEnabled: () => false,
+        setLiveWatch: () => {},
+        closeAllSessions: async () => 0,
+        openVisiblePreview: async () => ({ ok: true, message: "ok" }),
+        queryApiDoc: async (c) => ({ ok: true, className: c, content: "" })
+      };
+
+      const eprj3 = createEprj3EngineService(dir);
+      const mfg = createEdaManufactureService(dir, mockCli, eprj3);
+
+      const pourRes = await mfg.createAndRebuildPour("proj", {
+        net: "GND",
+        layers: [1, 2],
+        outlineMil: [0, 0, 1000, 1000]
+      });
+      assert.equal(pourRes.ok, true);
+      assert.equal(pourRes.removedPreviousCount, 2);
+      assert.match(pourRes.message, /已清理 2 块同层旧铺铜/);
+      assert.equal(pourArgs[0]?.["replaceExisting"], true);
+      assert.ok(scripts["pour"]?.includes("pcb_PrimitivePour.delete(pid)"));
+
+      await mfg.exportClientNetlist("proj");
+      assert.ok(scripts["netlist"]?.includes("openAndActivateDoc(p.uuid, 1)"));
+      assert.ok(scripts["netlist"]?.includes("waitForAllDocsConsistent"));
+      assert.ok(scripts["netlist"]?.includes('getNetlistFile("sch", "EasyEDA")'));
+
+      await mfg.runClientSchDrc("proj");
+      assert.ok(scripts["drc"]?.includes("openAndActivateDoc(p.uuid, 1)"));
+      assert.ok(scripts["drc"]?.includes("waitForAllDocsConsistent"));
+      assert.ok(scripts["drc"]?.includes("openAndActivateDoc(pcbs[0].uuid, 3)"));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("10. Layout Lint L010 排除 LED1/LDO1 等非电感位号误报，同时仍拦截竖直摆放的功率电感 L1", async () => {
+    const geom = {
+      projectName: "L010Test",
+      projectDir: "/tmp/l010",
+      sheets: [
+        {
+          schematicName: "SCH1",
+          sheetName: "P1",
+          relPath: "sch/SCH1/P1.esch2",
+          components: [
+            {
+              recordId: "c-led1",
+              designator: "LED1",
+              value: "Green",
+              deviceName: "LED_0603_G",
+              symbolUuid: "sym-led",
+              kind: "component" as const,
+              origin: sheetPoint(100, 200),
+              rotation: 90,
+              isMirror: false,
+              bbox: { minX: 90, minY: 180, maxX: 110, maxY: 220 },
+              pins: [
+                {
+                  pinId: "p1",
+                  number: "1",
+                  name: "A",
+                  local: sheetPoint(0, 20),
+                  sheetAt: sheetPoint(100, 220),
+                  rotation: 90,
+                  length: 10
+                },
+                {
+                  pinId: "p2",
+                  number: "2",
+                  name: "K",
+                  local: sheetPoint(0, -20),
+                  sheetAt: sheetPoint(100, 180),
+                  rotation: 270,
+                  length: 10
+                }
+              ]
+            },
+            {
+              recordId: "c-l1",
+              designator: "L1",
+              value: "2.2uH",
+              deviceName: "IND_6045",
+              symbolUuid: "sym-ind",
+              kind: "component" as const,
+              origin: sheetPoint(300, 200),
+              rotation: 90,
+              isMirror: false,
+              bbox: { minX: 290, minY: 180, maxX: 310, maxY: 220 },
+              pins: [
+                {
+                  pinId: "p3",
+                  number: "1",
+                  name: "1",
+                  local: sheetPoint(0, 20),
+                  sheetAt: sheetPoint(300, 220),
+                  rotation: 90,
+                  length: 10
+                },
+                {
+                  pinId: "p4",
+                  number: "2",
+                  name: "2",
+                  local: sheetPoint(0, -20),
+                  sheetAt: sheetPoint(300, 180),
+                  rotation: 270,
+                  length: 10
+                }
+              ]
+            }
+          ],
+          wires: []
+        }
+      ],
+      pcbs: []
+    };
+    const { lintFindings } = runErcAndLint(geom);
+    const l010Targets = lintFindings.filter((f) => f.code === "L010").flatMap((f) => f.objects ?? []);
+    assert.ok(l010Targets.includes("L1"), "竖直摆放的功率电感 L1 必须继续触发 L010");
+    assert.ok(!l010Targets.includes("LED1"), "竖直摆放的 LED1 绝不可被 L010 误报为功率电感");
+  });
+});

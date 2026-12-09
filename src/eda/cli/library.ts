@@ -10,6 +10,8 @@
  * 返回的 `pins` / `pads` 直接兼容 Phase 2 `DesignComponentSpec.customPins` / `customPads`。
  */
 
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import type {
   BoundingBox2D,
   DesignPadSpec,
@@ -134,6 +136,15 @@ function normalizeFootprintPads(rawFp: unknown): readonly DesignPadSpec[] {
     const y = typeof item["y"] === "number" ? item["y"] : readNum(item, "centerY");
     const width = readNum(item, "width", 20);
     const height = readNum(item, "height", 20);
+    const rawAngle =
+      typeof item["padAngle"] === "number" && Number.isFinite(item["padAngle"])
+        ? item["padAngle"]
+        : typeof item["rotation"] === "number" && Number.isFinite(item["rotation"])
+          ? item["rotation"]
+          : typeof item["relativeAngle"] === "number" && Number.isFinite(item["relativeAngle"])
+            ? item["relativeAngle"]
+            : 0;
+    const padAngleDeg = ((rawAngle % 360) + 360) % 360;
     const layerId = typeof item["layerId"] === "number" ? item["layerId"] : undefined;
     const holeDiameter =
       typeof item["holeDiameter"] === "number" && item["holeDiameter"] > 0
@@ -151,6 +162,7 @@ function normalizeFootprintPads(rawFp: unknown): readonly DesignPadSpec[] {
       y: roundCoord(y),
       width: roundCoord(width),
       height: roundCoord(height),
+      ...(padAngleDeg !== 0 ? { padAngleDeg } : {}),
       ...(layerId !== undefined ? { layerId } : {}),
       ...(holeDiameter !== undefined ? { holeDiameter: roundCoord(holeDiameter) } : {}),
       ...(shape ? { shape } : {})
@@ -464,6 +476,29 @@ export function rankAndFilterLibraryItems(
       if (fpLower.replace(/[^a-z0-9]/g, "").includes(n)) score += 35;
     }
 
+    // 3.5 通用贴片阻容搜索降噪：查询包含 0402/0603/0805/1206 与容值/阻值时，优先标准 MLCC/贴片电阻，抑制电解电容与 U? 异常前缀
+    const smdChipMatch = /\b(0402|0603|0805|1206)\b/i.exec(qLower);
+    const isCapQuery = /\b\d+(?:\.\d+)?\s*(?:uf|nf|pf)\b/i.test(qLower);
+    const isResQuery = /\b\d+(?:\.\d+)?\s*(?:ohm|k|m|ω)\b/i.test(qLower);
+    if (smdChipMatch) {
+      const code = smdChipMatch[1]!.toLowerCase();
+      if (fpLower === `c${code}` || fpLower === `r${code}` || fpLower.includes(code)) {
+        score += 45;
+      } else if (/cap-smd_bd|cap-th|elec|radial/i.test(fpLower)) {
+        score -= 80;
+      }
+    }
+    if (isCapQuery && it.designatorPrefix) {
+      const pref = it.designatorPrefix.trim().toUpperCase();
+      if (pref.startsWith("C")) score += 20;
+      else if (pref.startsWith("U")) score -= 45;
+    }
+    if (isResQuery && it.designatorPrefix) {
+      const pref = it.designatorPrefix.trim().toUpperCase();
+      if (pref.startsWith("R")) score += 20;
+      else if (pref.startsWith("U")) score -= 45;
+    }
+
     // 4. 惩罚超长非规范中文拼接名称（多为非标个人库条目）
     if (it.name.length > 42) score -= 15;
     return score;
@@ -476,9 +511,61 @@ export function rankAndFilterLibraryItems(
     .map((x) => x.item);
 }
 
-export function createEdaLibraryService(cli: JlcCliService): EdaLibraryService {
+export interface EdaLibraryServiceOptions {
+  /** 可选：LCSC 器件几何持久化磁盘缓存路径（跨会话/断点续跑复用，免去重复拉起客户端或重填 customPins/customPads） */
+  readonly cacheFilePath?: string | undefined;
+}
+
+function isValidCachedGeometry(raw: unknown): raw is EdaLibraryDeviceGeometry {
+  if (!isRecord(raw)) return false;
+  if (!isRecord(raw["device"])) return false;
+  if (typeof raw["device"]["uuid"] !== "string" || typeof raw["device"]["name"] !== "string") {
+    return false;
+  }
+  return Array.isArray(raw["pins"]) && Array.isArray(raw["pads"]);
+}
+
+export function createEdaLibraryService(
+  cli: JlcCliService,
+  options?: EdaLibraryServiceOptions
+): EdaLibraryService {
   const geometryCache = new Map<string, EdaLibraryDeviceGeometry>();
   const searchCache = new Map<string, readonly EdaLibraryDeviceItem[]>();
+  const cacheFilePath = options?.cacheFilePath?.trim() || undefined;
+
+  // 启动时按需加载持久化 LCSC 几何缓存（严格 unknown 校验，任何文件损坏均静默降级）
+  if (cacheFilePath && existsSync(cacheFilePath)) {
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(cacheFilePath, "utf-8"));
+      if (isRecord(parsed) && isRecord(parsed["entries"])) {
+        for (const [k, v] of Object.entries(parsed["entries"])) {
+          if (isValidCachedGeometry(v)) {
+            geometryCache.set(k, { ...v, fromCache: true });
+          }
+        }
+      }
+    } catch {
+      // 忽略损坏缓存文件，后续正常重新解析并覆写
+    }
+  }
+
+  const persistGeometryCache = (): void => {
+    if (!cacheFilePath) return;
+    try {
+      mkdirSync(dirname(cacheFilePath), { recursive: true });
+      const entries: Record<string, EdaLibraryDeviceGeometry> = {};
+      for (const [k, v] of geometryCache.entries()) {
+        entries[k] = { ...v, fromCache: true };
+      }
+      writeFileSync(
+        cacheFilePath,
+        `${JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), entries }, null, 2)}\n`,
+        "utf-8"
+      );
+    } catch {
+      // 磁盘缓存写失败不阻断主流程
+    }
+  };
 
   const makeSearchCacheKey = (
     lcsc: string | undefined,
@@ -532,6 +619,7 @@ export function createEdaLibraryService(cli: JlcCliService): EdaLibraryService {
     if (device.name) {
       geometryCache.set(`|${device.name.toLowerCase()}|${subPartName ?? ""}`, result);
     }
+    persistGeometryCache();
     return result;
   };
 

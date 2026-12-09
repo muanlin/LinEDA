@@ -332,3 +332,52 @@ test("4. Agent 循环优化：高上限默认预算、截断 write_file 拦截�
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("5. 模型流式连接遭遇 undici terminated / premature close 断流时自动瞬态重试并正常完成", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lineda-resilience-term-"));
+  try {
+    let calls = 0;
+    const flakyModel: ModelProvider = {
+      name: "Mock:FlakyStream",
+      contextWindow: 128_000,
+      maxOutputTokens: 4_096,
+      async complete(): Promise<ModelResponse> {
+        calls += 1;
+        if (calls === 1) {
+          throw new TypeError("terminated");
+        }
+        return { content: "断流重试后恢复成功", finishReason: "stop" };
+      }
+    };
+
+    const providerPlugin: PluginDefinition = {
+      id: "test-flaky-model",
+      version: "1.0.0",
+      apiVersion: PLUGIN_API_VERSION,
+      provides: [ModelProviderKey],
+      activate(ctx) {
+        ctx.provide(ModelProviderKey, flakyModel);
+      }
+    };
+
+    const runtime = makeSilentRuntime();
+    await runtime.startAll([
+      { plugin: createModePolicyPlugin() },
+      { plugin: createToolsPlugin() },
+      { plugin: providerPlugin },
+      { plugin: createMemorySessionPlugin(), config: { systemPrompt: "sys" } },
+      { plugin: createCompactionBasicPlugin() },
+      { plugin: createBasicContextPlugin() },
+      { plugin: createAgentLoopPlugin(), config: { rootDir: dir } }
+    ]);
+
+    const runner = runtime.getService(AgentRunnerKey);
+    const turn = await runner.runTurn("测试流式断流重连");
+    assert.equal(turn.status, "completed");
+    assert.equal(turn.reply, "断流重试后恢复成功");
+    assert.equal(calls, 2, "遇到 TypeError: terminated 应触发一次瞬态重试");
+    await runtime.shutdown();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

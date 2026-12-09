@@ -158,6 +158,10 @@ export function createEdaCliPlugin(): PluginDefinition<EdaCliPluginConfig> {
                 bootIfDisconnected: {
                   type: "boolean",
                   description: "桥接未连接时是否尝试以隐藏模式 (--owner) 后台拉起（默认 false）"
+                },
+                cleanupOrphans: {
+                  type: "boolean",
+                  description: "可选：诊断通过后是否顺带清理远端残留的未托管僵尸无头会话（默认 false）"
                 }
               },
               additionalProperties: false
@@ -165,7 +169,15 @@ export function createEdaCliPlugin(): PluginDefinition<EdaCliPluginConfig> {
             execute: async (args) => {
               const boot = args["bootIfDisconnected"] === true;
               const report = await cli.doctor({ bootIfDisconnected: boot });
-              return JSON.stringify(report, null, 2);
+              let cleanedOrphans = 0;
+              if (report.ok && args["cleanupOrphans"] === true && cli.cleanupOrphanHeadlessSessions) {
+                cleanedOrphans = await cli.cleanupOrphanHeadlessSessions();
+              }
+              return JSON.stringify(
+                cleanedOrphans > 0 ? { ...report, cleanedOrphans } : report,
+                null,
+                2
+              );
             }
           }),
 
@@ -197,17 +209,27 @@ export function createEdaCliPlugin(): PluginDefinition<EdaCliPluginConfig> {
           tools.register({
             name: "eda_cli_sessions",
             description:
-              "列出当前嘉立创EDA专业版桌面端与 CLI 的全部活跃窗口会话（含用户手动打开的可见窗口 sessionId、工程路径与 Live Watch 开关状态，只读）。",
+              "列出当前嘉立创EDA专业版桌面端与 CLI 的全部活跃窗口会话（含可见窗口 sessionId、工程路径与 Live Watch 开关状态；可选 cleanupOrphans=true 一键回收泄漏的无头僵尸会话）。",
             parameters: {
               type: "object",
-              properties: {},
+              properties: {
+                cleanupOrphans: {
+                  type: "boolean",
+                  description: "可选：是否回收远端残留的未托管无头 CLI 会话（origin=cli 且 headless=true，绝不影响用户可见窗口）"
+                }
+              },
               additionalProperties: false
             },
-            execute: async () => {
+            execute: async (args) => {
+              let cleanedOrphans = 0;
+              if (args["cleanupOrphans"] === true && cli.cleanupOrphanHeadlessSessions) {
+                cleanedOrphans = await cli.cleanupOrphanHeadlessSessions();
+              }
               const remote = await cli.listRemoteSessions();
               return JSON.stringify(
                 {
                   liveWatch: cli.isLiveWatchEnabled(),
+                  ...(args["cleanupOrphans"] === true ? { cleanedOrphans } : {}),
                   remoteSessions: remote,
                   managedSessions: cli.listActiveSessions()
                 },

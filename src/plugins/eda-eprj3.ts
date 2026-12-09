@@ -156,13 +156,56 @@ function parsePatchOperations(raw: unknown): readonly Eprj3PatchOperation[] {
   return ops;
 }
 
-function hydrateDesignFromLibraryCache(
+async function hydrateDesignFromLibrary(
   rawDesign: unknown,
   library: EdaLibraryService | undefined
-): { readonly design: unknown; readonly footprintNotes: readonly string[] } {
-  if (!library?.getCachedGeometry || !isPlainObj(rawDesign) || !Array.isArray(rawDesign["components"])) {
+): Promise<{ readonly design: unknown; readonly footprintNotes: readonly string[] }> {
+  if (!library || !isPlainObj(rawDesign) || !Array.isArray(rawDesign["components"])) {
     return { design: rawDesign, footprintNotes: [] };
   }
+
+  // 第一阶段：收集命中内存/磁盘缓存或缺失缓存需按 lcsc/device 自动回源解析的器件，
+  // 彻底避免跨会话/断点续跑时报错“未知符号预设”并迫使模型手贴 50+ 组 customPins/customPads
+  const pendingQueries: { readonly lcsc?: string; readonly name?: string }[] = [];
+  const seenPending = new Set<string>();
+  for (const entry of rawDesign["components"]) {
+    if (!isPlainObj(entry)) continue;
+    const hasCustomPins = Array.isArray(entry["customPins"]) && entry["customPins"].length > 0;
+    const hasCustomPads = Array.isArray(entry["customPads"]) && entry["customPads"].length > 0;
+    if (hasCustomPins && hasCustomPads) continue;
+    const lcsc = typeof entry["lcsc"] === "string" ? entry["lcsc"].trim().toUpperCase() : undefined;
+    const device = typeof entry["device"] === "string" ? entry["device"].trim() : undefined;
+    const symbol = typeof entry["symbol"] === "string" ? entry["symbol"].trim() : undefined;
+    if (!lcsc && !device) continue;
+    const hit =
+      library.getCachedGeometry?.({ ...(lcsc ? { lcsc } : {}), ...(device ?? symbol ? { name: device ?? symbol } : {}) }) ??
+      (lcsc ? library.getCachedGeometry?.({ lcsc }) : undefined) ??
+      (device ? library.getCachedGeometry?.({ name: device }) : undefined);
+    if (!hit) {
+      const key = `${lcsc ?? ""}::${device ?? ""}`;
+      if (!seenPending.has(key)) {
+        seenPending.add(key);
+        pendingQueries.push({ ...(lcsc ? { lcsc } : {}), ...(device ? { name: device } : {}) });
+      }
+    }
+  }
+
+  if (pendingQueries.length > 0) {
+    try {
+      if (library.resolveDeviceGeometries) {
+        for (let i = 0; i < pendingQueries.length; i += 16) {
+          await library.resolveDeviceGeometries(pendingQueries.slice(i, i + 16));
+        }
+      } else {
+        for (const q of pendingQueries) {
+          await library.resolveDeviceGeometry(q).catch(() => {});
+        }
+      }
+    } catch {
+      // 回源失败时交由后续校验门禁输出明确提示
+    }
+  }
+
   let changed = false;
   const footprintNotes: string[] = [];
   const hydratedComponents = rawDesign["components"].map((entry) => {
@@ -195,12 +238,22 @@ function hydrateDesignFromLibraryCache(
       next["footprintBBox"] = cached.footprintBBox;
       changed = true;
     }
+    if ((!symbol || symbol === "") && cached.device.symbolName) {
+      next["symbol"] = cached.device.symbolName;
+      changed = true;
+    }
+    if (!device && cached.device.name) {
+      next["device"] = cached.device.name;
+      changed = true;
+    }
     const declaredFp = typeof entry["footprint"] === "string" ? entry["footprint"].trim() : "";
-    if (cached.device.footprintName && declaredFp && declaredFp !== cached.device.footprintName) {
+    if (cached.device.footprintName && (!declaredFp || declaredFp !== cached.device.footprintName)) {
       const ref = typeof entry["ref"] === "string" ? entry["ref"] : "?";
-      footprintNotes.push(
-        `${ref}: 声明封装 '${declaredFp}' 已自动对齐为立创官方库真实封装 '${cached.device.footprintName}'`
-      );
+      if (declaredFp) {
+        footprintNotes.push(
+          `${ref}: 声明封装 '${declaredFp}' 已自动对齐为立创官方库真实封装 '${cached.device.footprintName}'`
+        );
+      }
       next["footprint"] = cached.device.footprintName;
       changed = true;
     }
@@ -280,15 +333,19 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
       const geometryTool: ToolDefinition = {
         name: "eda_geometry_query",
         description:
-          "只读提取 `.eprj3` 工程几何信息。默认 detail='summary' 返回紧凑摘要（器件坐标/封装/板框/统计，节省 85%+ Token）；需要逐脚/逐焊盘坐标时传 detail='pins'，全量原始走线传 detail='full'。",
+          "只读提取 `.eprj3` 工程几何信息。默认 detail='summary' 返回紧凑摘要（器件坐标/封装/板框/统计，节省 85%+ Token）；需要逐脚/逐焊盘坐标时传 detail='pins'，需要走线与过孔 recordId/坐标（供 eda_project_patch 局部删改）传 detail='routing'（可配合 net 过滤），全量原始几何传 detail='full'。",
         parameters: {
           type: "object",
           properties: {
             projectDir: { type: "string", description: "工作区内的 .eprj3 工程目录路径" },
             detail: {
               type: "string",
-              enum: ["summary", "pins", "full"],
-              description: "输出粒度：summary（默认，紧凑摘要）、pins（含引脚/焊盘坐标）、full（全量原始几何）"
+              enum: ["summary", "pins", "routing", "full"],
+              description: "输出粒度：summary（默认，紧凑摘要）、pins（含引脚/焊盘坐标）、routing（走线/过孔 recordId 与坐标，支持 net 过滤）、full（全量原始几何）"
+            },
+            net: {
+              type: "string",
+              description: "可选（配合 detail='routing'）：仅返回指定网络名的走线与过孔明细，大幅节省 Token"
             }
           },
           required: ["projectDir"],
@@ -296,10 +353,49 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
         },
         async execute(args) {
           const projectDir = String(args["projectDir"] ?? "");
-          const detail = args["detail"] === "full" || args["detail"] === "pins" ? args["detail"] : "summary";
+          const detail =
+            args["detail"] === "full" || args["detail"] === "pins" || args["detail"] === "routing"
+              ? args["detail"]
+              : "summary";
+          const netFilter =
+            typeof args["net"] === "string" && args["net"].trim() !== "" ? args["net"].trim() : undefined;
           const report = await engine.queryGeometry(projectDir);
           if (detail === "full") {
             return JSON.stringify(report);
+          }
+          if (detail === "routing") {
+            const routingView = {
+              projectName: report.projectName,
+              projectDir: report.projectDir,
+              detail,
+              ...(netFilter ? { netFilter } : {}),
+              pcbs: report.pcbs.map((p) => {
+                const tracks = netFilter ? p.tracks.filter((t) => t.netName === netFilter) : p.tracks;
+                const vias = netFilter ? p.vias.filter((v) => v.netName === netFilter) : p.vias;
+                return {
+                  pcbName: p.pcbName,
+                  relPath: p.relPath,
+                  trackCount: tracks.length,
+                  viaCount: vias.length,
+                  tracks: tracks.map((t) => ({
+                    id: t.recordId,
+                    net: t.netName,
+                    layer: t.layerId,
+                    w: t.width,
+                    from: t.start,
+                    to: t.end
+                  })),
+                  vias: vias.map((v) => ({
+                    id: v.recordId,
+                    net: v.netName,
+                    at: v.center,
+                    hole: v.holeDiameter,
+                    dia: v.viaDiameter
+                  }))
+                };
+              })
+            };
+            return JSON.stringify(routingView);
           }
           const compact = {
             projectName: report.projectName,
@@ -380,7 +476,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
         },
         async execute(args) {
           const library = ctx.getOptional(EdaLibraryServiceKey);
-          const { design: hydrated, footprintNotes } = hydrateDesignFromLibraryCache(args["design"], library);
+          const { design: hydrated, footprintNotes } = await hydrateDesignFromLibrary(args["design"], library);
           const report = engine.planDesign(hydrated);
           const includeGeometry = args["includeGeometry"] === true || !report.ok;
           const payload = includeGeometry
@@ -434,7 +530,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
         },
         async execute(args) {
           const library = ctx.getOptional(EdaLibraryServiceKey);
-          const { design: hydrated, footprintNotes } = hydrateDesignFromLibraryCache(args["design"], library);
+          const { design: hydrated, footprintNotes } = await hydrateDesignFromLibrary(args["design"], library);
           const modeRaw = args["mode"];
           const mode =
             modeRaw === "auto" || modeRaw === "client" || modeRaw === "offline"

@@ -142,6 +142,134 @@ await new Promise((r) => setTimeout(r, 500));
 return out;
 `;
 
+const ADD_NETPORTS_SCRIPT = `
+${READY_HELPER}
+const plan = __CLI__.args.plan;
+const pages = await pagesOf();
+const out = { ports: [] };
+if (!plan.ports || !plan.ports.length) return out;
+if (!eda.sch_PrimitiveComponent || typeof eda.sch_PrimitiveComponent.createNetPort !== "function") {
+  throw new Error("当前嘉立创EDA客户端未暴露 sch_PrimitiveComponent.createNetPort API");
+}
+const byPage = new Map();
+for (const p of plan.ports) {
+  const k = p.pageName || (pages[0] && pages[0].name) || "P1";
+  if (!byPage.has(k)) byPage.set(k, []);
+  byPage.get(k).push(p);
+}
+for (const [pageName, items] of byPage) {
+  const page = pages.find((p) => p.name === pageName) || pages[0];
+  if (!page) continue;
+  const tabId = await eda.dmt_EditorControl.openDocument(page.uuid);
+  if (tabId && typeof eda.dmt_EditorControl.waitForDocumentReady === "function") {
+    await eda.dmt_EditorControl.waitForDocumentReady(tabId).catch(() => {});
+  }
+  await new Promise((r) => setTimeout(r, 600));
+  for (const pt of items) {
+    try {
+      const created = await eda.sch_PrimitiveComponent.createNetPort(
+        pt.direction || "BI",
+        pt.net,
+        pt.x,
+        pt.y,
+        pt.rotation || 0,
+        false
+      );
+      const id =
+        created && typeof created.getState_PrimitiveId === "function"
+          ? created.getState_PrimitiveId()
+          : created && created.primitiveId
+            ? created.primitiveId
+            : null;
+      const ok = Boolean(created);
+      out.ports.push({ net: pt.net, ok, ...(id ? { id } : {}) });
+    } catch (e) {
+      out.ports.push({ net: pt.net, ok: false, error: String((e && e.message) || e) });
+    }
+  }
+  await eda.sch_Document.save().catch(() => {});
+  await new Promise((r) => setTimeout(r, 400));
+}
+return out;
+`;
+
+const STANDARDIZE_AND_VERIFY_SCH_SCRIPT = `
+${READY_HELPER}
+const plan = __CLI__.args.plan || {};
+const pages = await pagesOf();
+const out = {
+  saved: true,
+  saveError: null,
+  unstandardized: [],
+  overlaps: 0,
+  drcErrors: [],
+  drcWarnings: 0
+};
+for (const p of pages) {
+  const tabId = await eda.dmt_EditorControl.openDocument(p.uuid).catch(() => null);
+  if (tabId && typeof eda.dmt_EditorControl.waitForDocumentReady === "function") {
+    await eda.dmt_EditorControl.waitForDocumentReady(tabId).catch(() => {});
+  }
+  await new Promise((r) => setTimeout(r, 400));
+  // 器件标准化属性核验：拦截缺少有效标准器件绑定（Device/Component）的脏元件（如 $1I2/$1I3 异常）
+  try {
+    const comps = await eda.sch_PrimitiveComponent.getAll().catch(() => []);
+    for (const c of comps || []) {
+      const cType = c && typeof c.getState_ComponentType === "function" ? String(c.getState_ComponentType() || "") : "";
+      if (/netflag|netport|frame|sheet|short/i.test(cType)) continue;
+      const des = c && typeof c.getState_Designator === "function" ? String(c.getState_Designator() || "") : "";
+      const compMeta = c && typeof c.getState_Component === "function" ? c.getState_Component() : null;
+      const hasDevice = Boolean(
+        compMeta &&
+          (compMeta.uuid || compMeta.deviceUuid || compMeta.libraryUuid || (typeof compMeta === "string" && compMeta.trim()))
+      );
+      if (des && !des.startsWith("$") && !hasDevice) {
+        out.unstandardized.push(des);
+      }
+    }
+  } catch (e) {}
+  if (eda.sch_Document && typeof eda.sch_Document.checkComponentOverlaps === "function") {
+    try {
+      const ov = await eda.sch_Document.checkComponentOverlaps();
+      if (Array.isArray(ov)) out.overlaps += ov.length;
+    } catch (e) {}
+  }
+}
+if (eda.sch_Document && typeof eda.sch_Document.waitForAllDocsConsistent === "function") {
+  await eda.sch_Document.waitForAllDocsConsistent().catch(() => {});
+}
+try {
+  const saveRet = await eda.sch_Document.save();
+  if (saveRet === false) {
+    out.saved = false;
+    out.saveError = "嘉立创EDA客户端原理图保存返回 false（请检查元件器件属性是否异常或未标准化）";
+  }
+} catch (e) {
+  out.saved = false;
+  out.saveError = String((e && e.message) || e);
+}
+if (eda.sch_Drc && typeof eda.sch_Drc.check === "function") {
+  try {
+    const drc = await eda.sch_Drc.check(true, false, true);
+    if (Array.isArray(drc)) {
+      for (const v of drc) {
+        if (!v || typeof v !== "object") continue;
+        const t = String(v.type || v.severity || "").toLowerCase();
+        if (t === "fatalerror" || t === "error") {
+          const objs = Array.isArray(v.primitives)
+            ? v.primitives.map((x) => (x && (x.designator || x.name)) || "").filter(Boolean).join(",")
+            : "";
+          out.drcErrors.push((v.rule || "SCH_DRC") + (objs ? "(" + objs + ")" : "") + (v.message ? ": " + v.message : ""));
+        } else if (t === "warning") {
+          out.drcWarnings += 1;
+        }
+      }
+    }
+  } catch (e) {}
+}
+return out;
+`;
+
 const DRAW_WIRES_SCRIPT = `
 ${READY_HELPER}
 const plan = __CLI__.args.plan;
@@ -682,12 +810,23 @@ export async function instantiateDesignInClient(params: {
     };
   });
 
-  // 构造 Power/Ground 旗标计划（port 已随骨架落盘）
+  // 构造 Power/Ground 旗标计划与官方 NetPort 计划（均由 Session 1 客户端原生 API 实例化，零离线伪造 Device 记录）
   const flagItems = (spec.sch.flags ?? [])
     .filter((f) => f.kind !== "port")
     .map((f) => ({
       pageName: f.sheet ?? defaultSheet,
       type: f.kind === "ground" ? "Ground" : "Power",
+      net: f.net,
+      x: roundCoord(f.x, 2),
+      y: roundCoord(f.y, 2),
+      rotation: roundCoord(f.rotation ?? 0, 2)
+    }));
+
+  const portItems = (spec.sch.flags ?? [])
+    .filter((f) => f.kind === "port")
+    .map((f) => ({
+      pageName: f.sheet ?? defaultSheet,
+      direction: "BI",
       net: f.net,
       x: roundCoord(f.x, 2),
       y: roundCoord(f.y, 2),
@@ -1060,6 +1199,28 @@ export async function instantiateDesignInClient(params: {
       notes.push(`Session 1 已放置 ${flagItems.length} 个官方电源/地网络标识`);
     }
 
+    for (const chunk of chunkByJsonSize(portItems, 9000)) {
+      const res = await cli.invokeSession(session.sessionId, ADD_NETPORTS_SCRIPT, {
+        args: { plan: { schematicName: skeleton.schematicTitle, ports: chunk } },
+        timeoutMs: 120_000
+      });
+      if (!res.ok) {
+        throw new Error(`Session 1 放置官方网络端口失败: ${res.error?.message ?? "unknown"}`);
+      }
+      const val = isPlainRecord(res.value) ? res.value : undefined;
+      const ports = Array.isArray(val?.["ports"]) ? val["ports"] : [];
+      const failed = ports.filter((p) => isPlainRecord(p) && p["ok"] === false);
+      if (failed.length > 0) {
+        const msg = failed
+          .map((f) => `${String((f as Record<string, unknown>)["net"])}: ${String((f as Record<string, unknown>)["error"] ?? "failed")}`)
+          .join("; ");
+        throw new Error(`Session 1 部分官方网络端口放置失败: ${msg}`);
+      }
+    }
+    if (portItems.length > 0) {
+      notes.push(`Session 1 已通过官方 createNetPort 放置 ${portItems.length} 个网络端口（零伪造 Device 属性）`);
+    }
+
     for (const chunk of chunkByJsonSize(wireItems, 9000)) {
       const res = await cli.invokeSession(session.sessionId, DRAW_WIRES_SCRIPT, {
         args: { plan: { schematicName: skeleton.schematicTitle, wires: chunk } },
@@ -1303,6 +1464,39 @@ export async function instantiateDesignInClient(params: {
   }));
 
   await runIsolatedHeadless(cli, skeleton.projectDir, async (session) => {
+    // 硬门禁：进入 PCB 同步（importChanges）前，必须先通过原理图器件标准化核验、一致性保存与客户端原理图 DRC
+    const stdRes = await cli.invokeSession(session.sessionId, STANDARDIZE_AND_VERIFY_SCH_SCRIPT, {
+      args: { plan: { schematicName: skeleton.schematicTitle } },
+      timeoutMs: 120_000
+    });
+    if (!stdRes.ok) {
+      throw new Error(`Session 2 原理图标准化与保存门禁执行失败: ${stdRes.error?.message ?? "unknown"}`);
+    }
+    const stdVal = isPlainRecord(stdRes.value) ? stdRes.value : {};
+    if (stdVal["saved"] === false) {
+      throw new Error(
+        `原理图客户端保存失败，已阻断进入 PCB 阶段：${String(stdVal["saveError"] ?? "存在异常器件属性")}`
+      );
+    }
+    const unstandardized = Array.isArray(stdVal["unstandardized"])
+      ? stdVal["unstandardized"].map(String)
+      : [];
+    if (unstandardized.length > 0) {
+      throw new Error(
+        `检测到未完成器件标准化的原理图元件 [${unstandardized.join(", ")}]，已阻断进入 PCB 阶段；请核验 LCSC 编号并重新实例化`
+      );
+    }
+    const schDrcErrors = Array.isArray(stdVal["drcErrors"]) ? stdVal["drcErrors"].map(String) : [];
+    if (schDrcErrors.length > 0) {
+      throw new Error(
+        `客户端原理图 DRC 存在 ${schDrcErrors.length} 项错误，已阻断进入 PCB 阶段：${schDrcErrors.slice(0, 6).join("; ")}`
+      );
+    }
+    const schOverlaps = typeof stdVal["overlaps"] === "number" ? stdVal["overlaps"] : 0;
+    notes.push(
+      `Session 2 原理图标准化与 DRC 硬门禁通过（save=ok, 0 fatal/error, warnings=${String(stdVal["drcWarnings"] ?? 0)}, overlaps=${schOverlaps}）`
+    );
+
     if (pcbPlan.length > 0) {
       const impRes = await cli.invokeSession(session.sessionId, IMPORT_PCB_SCRIPT, {
         args: {

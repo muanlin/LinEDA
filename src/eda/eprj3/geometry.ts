@@ -223,7 +223,12 @@ function extractSheetGeometry(sheet: LoadedSheetFile): Eprj3SheetGeometry {
       nonEmpty(getAttrString(attrIndex, rec.id, "Value")) ??
       nonEmpty(deviceName) ??
       "";
-    const globalNet = getAttrString(attrIndex, rec.id, "Global Net Name");
+    const globalNet =
+      nonEmpty(getAttrString(attrIndex, rec.id, "Global Net Name")) ??
+      (kind === "port" || kind === "power"
+        ? nonEmpty(getAttrString(attrIndex, rec.id, "Name")) ??
+          nonEmpty(getAttrString(attrIndex, rec.id, "Net"))
+        : undefined);
     const compPartId = typeof rec.body["partId"] === "string" ? rec.body["partId"] : undefined;
     const symbolDoc = symbolUuid !== "" ? sheet.embeddedDocsByUuid.get(symbolUuid) : undefined;
     const pins = extractSymbolPins(symbolDoc, origin, rotation, isMirror, compPartId);
@@ -355,6 +360,13 @@ function extractFootprintPads(
     const defaultPad = isPlainRecord(rec.body["defaultPad"]) ? rec.body["defaultPad"] : undefined;
     const width = asPcbMil(asFiniteNumber(defaultPad?.["width"], 20));
     const height = asPcbMil(asFiniteNumber(defaultPad?.["height"], 20));
+    const rawPadAngle =
+      typeof rec.body["padAngle"] === "number" && Number.isFinite(rec.body["padAngle"])
+        ? rec.body["padAngle"]
+        : typeof rec.body["relativeAngle"] === "number" && Number.isFinite(rec.body["relativeAngle"])
+          ? rec.body["relativeAngle"]
+          : 0;
+    const padAngleDeg = ((rawPadAngle % 360) + 360) % 360;
     const holeObj = isPlainRecord(rec.body["hole"]) ? rec.body["hole"] : undefined;
     const holeDiaRaw =
       holeObj !== undefined
@@ -364,8 +376,11 @@ function extractFootprintPads(
     const pcbAt = footprintPadToPcb(origin, local, angle, layerId);
     const netName = padNetIndex.get(`${compId}:${padNum}`);
 
-    const halfW = width / 2;
-    const halfH = height / 2;
+    const totalRad = ((((angle + padAngleDeg) % 360) + 360) % 360 * Math.PI) / 180;
+    const absCos = Math.abs(Math.cos(totalRad));
+    const absSin = Math.abs(Math.sin(totalRad));
+    const halfW = (width * absCos + height * absSin) / 2;
+    const halfH = (width * absSin + height * absCos) / 2;
     cornerPoints.push(
       { x: pcbAt.x - halfW, y: pcbAt.y - halfH },
       { x: pcbAt.x + halfW, y: pcbAt.y + halfH }
@@ -379,6 +394,7 @@ function extractFootprintPads(
       pcbAt,
       width,
       height,
+      ...(padAngleDeg !== 0 ? { padAngleDeg } : {}),
       ...(holeDiaRaw > 0 ? { holeDiameter: asPcbMil(holeDiaRaw) } : {}),
       ...(netName !== undefined && netName !== "" ? { netName } : {})
     });

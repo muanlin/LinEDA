@@ -743,10 +743,11 @@ function buildSheetContent(
   }
 
   // 2. 电源/地（docType: 18）与网络端口（docType: 19）特殊器件
-  //    skeletonOnly 模式下仅写出 port（power/ground 由 Session 1 的 addNetFlag 放置官方原生符号）
-  const sheetFlags = (spec.sch.flags ?? []).filter(
-    (f) => (f.sheet ?? defaultSheet) === sheetName && (!skeletonOnly || f.kind === "port")
-  );
+  //    skeletonOnly 模式下全部交由 Session 1 客户端官方 API（addNetFlag / createNetPort）原生实例化，
+  //    绝不离线伪造合成 Device UUID，避免客户端打开报「以下元件的 器件 属性有误」导致保存失败与 PCB 阻断。
+  const sheetFlags = skeletonOnly
+    ? []
+    : (spec.sch.flags ?? []).filter((f) => (f.sheet ?? defaultSheet) === sheetName);
   for (let i = 0; i < sheetFlags.length; i += 1) {
     const flag = sheetFlags[i]!;
     const specialDocType: 18 | 19 = flag.kind === "port" ? 19 : 18;
@@ -1160,6 +1161,18 @@ export function planDesignSpec(rawSpec: unknown): Eprj3PlanReport {
   return runPrewriteConnectivityGate(spec);
 }
 
+/** 清洗原理图/PCB/图页标题中的路径非法字符，防止在 Windows/POSIX 下拆分出嵌套子目录破坏表页发现 */
+export function sanitizeProjectSegment(raw: string | undefined, fallback: string): string {
+  const cleaned = (raw ?? "")
+    .replace(/[/\\:*?"<>|]+/g, "_")
+    .replace(/\s+/g, " ")
+    .replace(/^[.\s_]+|[.\s_]+$/g, "");
+  if (!cleaned || cleaned === "." || cleaned === "..") {
+    return fallback;
+  }
+  return cleaned;
+}
+
 async function writeProjectFiles(
   workspaceRoot: string,
   spec: DesignSpec,
@@ -1175,9 +1188,10 @@ async function writeProjectFiles(
     );
   }
 
-  const schematicTitle = spec.schematicTitle ?? "Schematic1";
-  const pcbTitle = spec.pcbTitle ?? "PCB1";
-  const sheetNames = spec.sheets && spec.sheets.length > 0 ? spec.sheets : ["P1"];
+  const schematicTitle = sanitizeProjectSegment(spec.schematicTitle, "Schematic1");
+  const pcbTitle = sanitizeProjectSegment(spec.pcbTitle, "PCB1");
+  const rawSheets = spec.sheets && spec.sheets.length > 0 ? spec.sheets : ["P1"];
+  const sheetNames = rawSheets.map((s, idx) => sanitizeProjectSegment(s, `P${idx + 1}`));
 
   // 覆写重建时彻底清理旧 .eprj3 清单与 sch/pcb/panel 目录，杜绝客户端合并出重复 boards/schematics/pcbs 节点与 UUID 冲突
   if (options.overwrite === true && existsSync(projectDir)) {
@@ -1376,6 +1390,11 @@ export async function buildEprj3Project(
   // 写入后强制回读核验
   const loaded = await loadEprj3Project(workspaceRoot, options.projectDir);
   const summary = summarizeLoadedProject(loaded);
+  if (summary.sheets.length === 0) {
+    throw new Error(
+      `工程写盘回读异常：未发现任何原理图图页（请检查 schematicTitle='${spec.schematicTitle ?? "Schematic1"}' 与目录结构）`
+    );
+  }
 
   return {
     ok: true,
