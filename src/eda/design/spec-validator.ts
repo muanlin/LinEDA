@@ -17,6 +17,7 @@ import type {
   DesignPcbViaSpec,
   DesignPinSpec,
   DesignSchFlagSpec,
+  DesignSchGroupBoxSpec,
   DesignSchPlaceSpec,
   DesignSchWireSpec,
   DesignSpec
@@ -215,8 +216,14 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
     throw new Error("design.board.widthMm 与 heightMm 必须大于 0");
   }
   const layersRaw = optNumber(b, "layers", "design.board");
-  if (layersRaw !== undefined && layersRaw !== 2 && layersRaw !== 4) {
-    throw new Error("design.board.layers 仅支持 2 或 4");
+  if (
+    layersRaw !== undefined &&
+    layersRaw !== 2 &&
+    layersRaw !== 4 &&
+    layersRaw !== 6 &&
+    layersRaw !== 8
+  ) {
+    throw new Error("design.board.layers 仅支持 2、4、6 或 8");
   }
   const originXMil = optNumber(b, "originXMil", "design.board");
   const originYMil = optNumber(b, "originYMil", "design.board");
@@ -367,6 +374,29 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
         x: reqNumber(item, "x", ctx),
         y: reqNumber(item, "y", ctx),
         ...(rotation !== undefined ? { rotation } : {})
+      };
+    });
+  }
+
+  let schGroups: readonly DesignSchGroupBoxSpec[] | undefined;
+  if (schRaw["groups"] !== undefined) {
+    if (!Array.isArray(schRaw["groups"])) throw new Error("design.sch.groups 必须是数组");
+    schGroups = schRaw["groups"].map((item, idx) => {
+      const ctx = `design.sch.groups[${idx}]`;
+      if (!isRecord(item)) throw new Error(`${ctx} 必须是对象`);
+      const sheet = optString(item, "sheet", ctx);
+      const width = reqNumber(item, "width", ctx);
+      const height = reqNumber(item, "height", ctx);
+      if (width <= 0 || height <= 0) {
+        throw new Error(`${ctx}.width 与 height 必须大于 0`);
+      }
+      return {
+        ...(sheet !== undefined ? { sheet } : {}),
+        title: reqString(item, "title", ctx),
+        x: reqNumber(item, "x", ctx),
+        y: reqNumber(item, "y", ctx),
+        width,
+        height
       };
     });
   }
@@ -523,6 +553,7 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
       place: schPlace,
       wires: schWires,
       ...(schFlags !== undefined ? { flags: schFlags } : {}),
+      ...(schGroups !== undefined ? { groups: schGroups } : {}),
       ...(autoWire !== undefined ? { autoWire } : {})
     },
     ...(pcb !== undefined ? { pcb } : {}),

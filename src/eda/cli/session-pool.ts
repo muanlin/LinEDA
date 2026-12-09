@@ -13,10 +13,16 @@ import { readdir, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type {
   JlcCliApiDocResult,
+  JlcCliDocQueryOptions,
   JlcCliDoctorReport,
+  JlcCliFormatValidateProblem,
+  JlcCliFormatValidateResult,
+  JlcCliFunctionsResult,
   JlcCliInvokeOptions,
   JlcCliInvokeResult,
+  JlcCliModeResult,
   JlcCliRemoteSession,
+  JlcCliServerControlResult,
   JlcCliService,
   JlcCliSessionInfo
 } from "../../contracts/services/eda.ts";
@@ -561,32 +567,292 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
     },
 
     async queryApiDoc(className: string): Promise<JlcCliApiDocResult> {
-      const trimmed = className.trim();
-      if (!/^[A-Za-z0-9_.-]+$/.test(trimmed)) {
+      return service.queryDoc!({ namespace: "api", className });
+    },
+
+    async queryDoc(docOpts: JlcCliDocQueryOptions): Promise<JlcCliApiDocResult> {
+      const ns: "api" | "format" | "external" =
+        docOpts.namespace === "format"
+          ? "format"
+          : docOpts.namespace === "external"
+            ? "external"
+            : "api";
+      const className = docOpts.className?.trim();
+      const methodName = docOpts.methodName?.trim();
+      const search = docOpts.search?.trim();
+      const label = className
+        ? methodName
+          ? `${ns}:${className}.${methodName}`
+          : `${ns}:${className}`
+        : search
+          ? `${ns}:search=${search}`
+          : `${ns}:index`;
+
+      if (className && !/^[A-Za-z0-9_.-]+$/.test(className)) {
         throw new Error(`非法 API 类名 '${className}'：仅允许字母、数字、下划线、点与连字符`);
+      }
+      if (methodName && !/^[A-Za-z0-9_.-]+$/.test(methodName)) {
+        throw new Error(`非法方法名 '${methodName}'：仅允许字母、数字、下划线、点与连字符`);
       }
       const bin = await resolveBin();
       if (!bin) {
         return {
           ok: false,
-          className: trimmed,
-          content: "未检测到嘉立创EDA CLI，无法查询 API 文档"
+          className: className ?? label,
+          content: "未检测到嘉立创EDA CLI，无法查询官方文档"
         };
       }
-      const out = await execCli(bin, ["doc", "api", "--class-name", trimmed], { timeoutMs: 30_000 });
+      if (ns === "external") {
+        return service.withHeadlessSession(undefined, async (session) => {
+          const cliArgs: string[] = ["doc", "external", "--session", session.sessionId];
+          if (className) cliArgs.push("--class-name", className);
+          if (methodName) cliArgs.push("--method-name", methodName);
+          const out = await execCli(bin, cliArgs, { timeoutMs: 30_000 });
+          const env = parseCliJsonEnvelope(out.stdout);
+          if (env && env.ok) {
+            const content =
+              typeof env.value === "string" ? env.value : JSON.stringify(env.value ?? {}, null, 2);
+            return { ok: true, className: className ?? label, content };
+          }
+          return {
+            ok: false,
+            className: className ?? label,
+            content: env?.error?.message ?? out.errorMessage ?? out.stderr ?? "external API 文档查询失败"
+          };
+        });
+      }
+      const cliArgs: string[] = ["doc", ns];
+      if (search) {
+        cliArgs.push("--search", search);
+      } else {
+        if (className) cliArgs.push("--class-name", className);
+        if (methodName && ns === "api") cliArgs.push("--method-name", methodName);
+      }
+      const out = await execCli(bin, cliArgs, { timeoutMs: 30_000 });
       const env = parseCliJsonEnvelope(out.stdout);
       if (env && env.ok) {
         const content =
           typeof env.value === "string" ? env.value : JSON.stringify(env.value ?? {}, null, 2);
-        return { ok: true, className: trimmed, content };
+        return { ok: true, className: className ?? label, content };
       }
       if (out.exitCode === 0 && out.stdout.trim() !== "") {
-        return { ok: true, className: trimmed, content: out.stdout.trim() };
+        return { ok: true, className: className ?? label, content: out.stdout.trim() };
       }
       return {
         ok: false,
-        className: trimmed,
-        content: env?.error?.message ?? out.errorMessage ?? out.stderr ?? "API 文档查询失败"
+        className: className ?? label,
+        content: env?.error?.message ?? out.errorMessage ?? out.stderr ?? "官方文档查询失败"
+      };
+    },
+
+    async listSessionFunctions(projectDir?: string): Promise<JlcCliFunctionsResult> {
+      const { bin } = await ensureReadyCli();
+      return service.withHeadlessSession(projectDir, async (session) => {
+        const out = await execCli(bin, ["functions", "--session", session.sessionId], {
+          timeoutMs: 30_000
+        });
+        const env = parseCliJsonEnvelope(out.stdout);
+        if (!env || !env.ok) {
+          return {
+            ok: false,
+            extensions: [],
+            message: `查询会话扩展索引失败: ${env?.error?.message ?? out.errorMessage ?? out.stderr}`
+          };
+        }
+        const rawVal = env.value;
+        const arr = Array.isArray(rawVal)
+          ? rawVal
+          : isRecord(rawVal) && Array.isArray(rawVal["extensions"])
+            ? rawVal["extensions"]
+            : isRecord(rawVal) && Array.isArray(rawVal["items"])
+              ? rawVal["items"]
+              : [];
+        const extensions = arr.filter((x): x is Record<string, unknown> => isRecord(x));
+        return {
+          ok: true,
+          extensions,
+          raw: rawVal,
+          message: `已获取会话扩展命令空间索引（共 ${extensions.length} 项）`
+        };
+      });
+    },
+
+    async controlServer(action: "activate" | "stop"): Promise<JlcCliServerControlResult> {
+      const bin = await resolveBin();
+      if (!bin) {
+        return { ok: false, action, message: "未检测到嘉立创EDA CLI" };
+      }
+      const out = await execCli(bin, [action], { timeoutMs: 25_000 });
+      const env = parseCliJsonEnvelope(out.stdout);
+      const ok = Boolean(env ? env.ok : out.exitCode === 0);
+      return {
+        ok,
+        action,
+        message: ok
+          ? action === "activate"
+            ? "已唤起嘉立创EDA专业版主窗口"
+            : "已优雅关闭嘉立创EDA专业版后台桥接服务"
+          : `${action} 执行失败: ${env?.error?.message ?? out.errorMessage ?? out.stderr}`
+      };
+    },
+
+    async queryMode(): Promise<JlcCliModeResult> {
+      const bin = await resolveBin();
+      if (!bin) {
+        return { ok: false, message: "未检测到嘉立创EDA CLI，无法查询运行模式" };
+      }
+      const out = await execCli(bin, ["mode", "query"], { timeoutMs: 15_000 });
+      const env = parseCliJsonEnvelope(out.stdout);
+      if (!env || !env.ok) {
+        return {
+          ok: false,
+          message: `查询运行模式失败: ${env?.error?.message ?? out.errorMessage ?? out.stderr}`
+        };
+      }
+      const mode =
+        isRecord(env.value) && typeof env.value["mode"] === "string"
+          ? env.value["mode"]
+          : typeof env.value === "string"
+            ? env.value
+            : undefined;
+      return {
+        ok: true,
+        ...(mode ? { mode } : {}),
+        message: `当前客户端运行模式: ${mode ?? "unknown"}`
+      };
+    },
+
+    async switchMode(target: "offline" | "half_offline"): Promise<JlcCliModeResult> {
+      const { bin } = await ensureReadyCli();
+      const out = await execCli(bin, ["mode", "switch", "--target", target], { timeoutMs: 20_000 });
+      const env = parseCliJsonEnvelope(out.stdout);
+      if (!env || !env.ok) {
+        return {
+          ok: false,
+          message: `切换运行模式失败: ${env?.error?.message ?? out.errorMessage ?? out.stderr}`
+        };
+      }
+      const val = isRecord(env.value) ? env.value : {};
+      const mode = typeof val["mode"] === "string" ? val["mode"] : target.toUpperCase();
+      const previous = typeof val["previous"] === "string" ? val["previous"] : undefined;
+      const changed = typeof val["changed"] === "boolean" ? val["changed"] : undefined;
+      return {
+        ok: true,
+        mode,
+        ...(previous ? { previous } : {}),
+        ...(changed !== undefined ? { changed } : {}),
+        message: `运行模式已切换为 ${mode}${previous ? `（原模式: ${previous}）` : ""}`
+      };
+    },
+
+    async validateFormatFile(
+      filePath: string,
+      valOpts?: {
+        readonly lenient?: boolean | undefined;
+        readonly noSchema?: boolean | undefined;
+        readonly maxProblems?: number | undefined;
+      }
+    ): Promise<JlcCliFormatValidateResult> {
+      const absPath = await resolveSafeExistingPath(options.workspaceRoot, filePath);
+      const bin = await resolveBin();
+      if (!bin) {
+        return {
+          ok: false,
+          filePath: absPath,
+          errorCount: 1,
+          warningCount: 0,
+          problems: [
+            {
+              severity: "error",
+              message: "未检测到嘉立创EDA CLI，无法运行官方 format validate"
+            }
+          ],
+          message: "未检测到嘉立创EDA CLI"
+        };
+      }
+      const cliArgs: string[] = ["format", "validate", "--file", absPath];
+      if (valOpts?.lenient === true) cliArgs.push("--lenient", "true");
+      if (valOpts?.noSchema === true) cliArgs.push("--no-schema", "true");
+      if (typeof valOpts?.maxProblems === "number" && Number.isFinite(valOpts.maxProblems)) {
+        cliArgs.push("--max-problems", String(Math.max(1, Math.floor(valOpts.maxProblems))));
+      }
+      const out = await execCli(bin, cliArgs, { timeoutMs: 30_000 });
+      const env = parseCliJsonEnvelope(out.stdout);
+      const val = env && isRecord(env.value) ? env.value : undefined;
+      const rawProblems = Array.isArray(val?.["problems"])
+        ? val["problems"]
+        : Array.isArray(val?.["issues"])
+          ? val["issues"]
+          : [];
+      const problems: JlcCliFormatValidateProblem[] = [];
+      for (const item of rawProblems) {
+        if (!isRecord(item)) continue;
+        const sevRaw = String(item["severity"] ?? item["level"] ?? "error").toLowerCase();
+        const severity: "error" | "warning" | "info" =
+          sevRaw.includes("warn") ? "warning" : sevRaw.includes("info") ? "info" : "error";
+        const line =
+          typeof item["fileLine"] === "number"
+            ? item["fileLine"]
+            : typeof item["line"] === "number"
+              ? item["line"]
+              : undefined;
+        const recordId =
+          typeof item["recordId"] === "string"
+            ? item["recordId"]
+            : typeof item["id"] === "string"
+              ? item["id"]
+              : undefined;
+        const field = typeof item["field"] === "string" ? item["field"] : undefined;
+        const hint =
+          typeof item["hint"] === "string"
+            ? item["hint"]
+            : typeof item["expected"] === "string"
+              ? item["expected"]
+              : undefined;
+        const message =
+          typeof item["message"] === "string"
+            ? item["message"]
+            : JSON.stringify(item);
+        problems.push({
+          severity,
+          ...(line !== undefined ? { line } : {}),
+          ...(recordId ? { recordId } : {}),
+          ...(field ? { field } : {}),
+          message,
+          ...(hint ? { hint } : {})
+        });
+      }
+      const summaryObj = val && isRecord(val["summary"]) ? val["summary"] : undefined;
+      const errorCount =
+        typeof summaryObj?.["error"] === "number"
+          ? summaryObj["error"]
+          : typeof summaryObj?.["errors"] === "number"
+            ? summaryObj["errors"]
+            : typeof val?.["errorCount"] === "number"
+              ? val["errorCount"]
+              : problems.filter((p) => p.severity === "error").length;
+      const warningCount =
+        typeof summaryObj?.["warning"] === "number"
+          ? summaryObj["warning"]
+          : typeof summaryObj?.["warnings"] === "number"
+            ? summaryObj["warnings"]
+            : typeof val?.["warningCount"] === "number"
+              ? val["warningCount"]
+              : problems.filter((p) => p.severity === "warning").length;
+      const ok =
+        typeof val?.["ok"] === "boolean"
+          ? val["ok"] && errorCount === 0
+          : Boolean(env?.ok) && errorCount === 0;
+      return {
+        ok,
+        filePath: absPath,
+        errorCount,
+        warningCount,
+        problems,
+        ...(val !== undefined ? { raw: val } : {}),
+        message: ok
+          ? `官方 format validate 通过（0 错误，${warningCount} 警告）`
+          : `官方 format validate 发现 ${errorCount} 个错误、${warningCount} 个警告`
       };
     }
   };

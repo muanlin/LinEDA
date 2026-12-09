@@ -603,6 +603,10 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
               type: "array",
               description: "增量操作列表（move_pcb_component / move_sch_component / add_pcb_track / add_pcb_via / update_attr / delete_record）",
               items: { type: "object" }
+            },
+            validateWithClient: {
+              type: "boolean",
+              description: "可选：落盘后是否自动调用官方 lceda-pro format validate 对改动文件做 Schema/引用完整性核验（默认 true，CLI 不可用时自动跳过）"
             }
           },
           required: ["projectDir", "operations"],
@@ -617,7 +621,30 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
             action: "patch",
             modifiedFiles: res.modifiedFiles
           });
-          return JSON.stringify(res);
+          let formatValidation: unknown;
+          const cli = ctx.getOptional(JlcCliServiceKey);
+          if (args["validateWithClient"] !== false && cli?.validateFormatFile) {
+            const checks: unknown[] = [];
+            for (const rel of res.modifiedFiles) {
+              if (!/\.(esch2|epcb2|epan2)$/i.test(rel)) continue;
+              const v = await cli
+                .validateFormatFile(rel, { lenient: true, maxProblems: 10 })
+                .catch(() => undefined);
+              if (v) {
+                checks.push({
+                  file: rel,
+                  ok: v.ok,
+                  errorCount: v.errorCount,
+                  warningCount: v.warningCount,
+                  problems: v.problems.slice(0, 5)
+                });
+              }
+            }
+            if (checks.length > 0) formatValidation = checks;
+          }
+          return JSON.stringify(
+            formatValidation !== undefined ? { ...res, formatValidation } : res
+          );
         }
       };
 

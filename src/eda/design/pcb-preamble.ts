@@ -169,7 +169,7 @@ export interface OfficialPcbPreambleOptions {
   readonly pcbTitle: string;
   readonly boardUuid: string;
   readonly clientId: string;
-  readonly layersCount: 2 | 4;
+  readonly layersCount: 2 | 4 | 6 | 8;
   readonly timestampMs?: number | undefined;
 }
 
@@ -180,6 +180,8 @@ export function buildOfficialPcbPreambleLines(opts: OfficialPcbPreambleOptions):
 } {
   const ms = opts.timestampMs ?? Date.now();
   const escapedTitle = JSON.stringify(opts.pcbTitle).slice(1, -1);
+  const innerCount = Math.max(0, opts.layersCount - 2);
+  const innerIds = Array.from({ length: innerCount }, (_, i) => 15 + i);
 
   const lines = OFFICIAL_PCB_PREAMBLE_LINES.map((raw) => {
     let line = raw
@@ -190,13 +192,19 @@ export function buildOfficialPcbPreambleLines(opts: OfficialPcbPreambleOptions):
       .replace(/__TITLE__/g, escapedTitle)
       .replace(/__BOARD__/g, opts.boardUuid);
 
-    if (opts.layersCount === 4) {
-      if (line.includes('"layerId":15,') || line.includes('"layerId":16,')) {
+    if (innerIds.length > 0) {
+      if (innerIds.some((id) => line.includes(`"layerId":${id},`))) {
         line = line.replace('"use":false,"show":false', '"use":true,"show":true');
       } else if (line.includes("JLCPCB Capability(Two Layers Board)")) {
-        line = line.replace("JLCPCB Capability(Two Layers Board)", "JLCPCB Capability(Four Layers Board)");
+        const capName =
+          opts.layersCount === 4
+            ? "JLCPCB Capability(Four Layers Board)"
+            : opts.layersCount === 6
+              ? "JLCPCB Capability(Six Layers Board)"
+              : "JLCPCB Capability(Four Layers Board)";
+        line = line.replace("JLCPCB Capability(Two Layers Board)", capName);
       } else if (line.includes('"layers":[1,2,12]')) {
-        line = line.replace('"layers":[1,2,12]', '"layers":[1,2,12,15,16]');
+        line = line.replace('"layers":[1,2,12]', `"layers":[1,2,12,${innerIds.join(",")}]`);
       }
     }
     return line;

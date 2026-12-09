@@ -287,7 +287,7 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
     }
   });
 
-  it("4. eda_pcb_autoroute 默认走规则驱动双层 A* 布线并原生写入，不再盲调客户端自动布线", async () => {
+  it("4. eda_pcb_autoroute 默认自研优先（netclass_astar 规则驱动双层 A* 原生写入），并支持显式切换官方 client_ultrafast", async () => {
     const workDir = await mkdtemp(join(tmpdir(), "lineda-route-strat-"));
     try {
       const engine = createEprj3EngineService(workDir);
@@ -308,7 +308,7 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
         invokeSession: async (_sid, code, opts) => {
           if (code.includes("autoRouting")) {
             calledClientAutoRouting = true;
-            return { ok: true, value: { routed: true, beforeLines: 0, afterLines: 10 } };
+            return { ok: true, value: { routed: true, usedEngine: "ultra_fast", beforeLines: 0, afterLines: 10 } };
           }
           if (code.includes("pcb_PrimitiveLine.create")) {
             calledNativeLineCreate = true;
@@ -330,11 +330,18 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
       };
 
       const mfg = createEdaManufactureService(workDir, mockCli, engine);
-      const res = await mfg.runClientAutoRoute("buck-route");
-      assert.equal(res.ok, true);
-      assert.equal(res.strategy, "netclass_astar");
+      // 1) 默认策略必须优先走自研 netclass_astar 规则驱动双层 A*，不盲调客户端内置自动布线
+      const resDefault = await mfg.runClientAutoRoute("buck-route");
+      assert.equal(resDefault.ok, true);
+      assert.equal(resDefault.strategy, "netclass_astar");
       assert.equal(calledNativeLineCreate, true, "默认策略必须调用 pcb_PrimitiveLine.create 原生写入规则布线");
-      assert.equal(calledClientAutoRouting, false, "默认策略不应调用客户端自带 autoRouting()");
+      assert.equal(calledClientAutoRouting, false, "默认策略不应先调用客户端自带自动布线");
+
+      // 2) 显式指定 client_ultrafast 时可按需切换嘉立创官方极速引擎
+      const resClient = await mfg.runClientAutoRoute("buck-route", { strategy: "client_ultrafast" });
+      assert.equal(resClient.ok, true);
+      assert.equal(resClient.strategy, "client_ultrafast");
+      assert.equal(calledClientAutoRouting, true);
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }
@@ -732,7 +739,7 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
       assert.equal(ruleRes.ok, true);
       assert.ok(capturedRulesArgs && capturedRulesArgs["clearanceMil"] === 7);
 
-      // 2) 自动布线应自动采纳刚刚配置的 32 mil 功率线宽规则
+      // 2) 默认自动布线（netclass_astar 优先）应自动采纳刚刚配置的 32 mil 功率线宽规则
       const routeRes = await mfg.runClientAutoRoute("rules-buck");
       assert.equal(routeRes.ok, true);
       const voutWidths = routedTracksPayload.filter((t) => t.net === "VOUT_5V" || t.net === "VIN_12V").map((t) => t.widthMil);

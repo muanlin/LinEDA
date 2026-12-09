@@ -394,6 +394,49 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
               2
             );
           }
+        }),
+
+        tools.register({
+          name: "eda_lib_cbb",
+          description:
+            "检索或查询嘉立创官方复用电路模块库（LIB_Cbb：经验证的成熟电源/MCU/接口参考子电路，只读）。",
+          parameters: {
+            type: "object",
+            properties: {
+              action: {
+                type: "string",
+                enum: ["search", "get"],
+                description: "search=按关键字搜索复用模块（默认），get=按 cbbUuid 读取详情"
+              },
+              query: { type: "string", description: "搜索关键字（可传空串列出热门模块）" },
+              cbbUuid: { type: "string", description: "action='get' 时的复用模块 UUID" },
+              libraryUuid: { type: "string", description: "可选：所属库 UUID" },
+              limit: { type: "number", description: "返回条数上限（默认 15）" },
+              page: { type: "number", description: "页码（默认 1）" }
+            },
+            additionalProperties: false
+          },
+          execute: async (args) => {
+            const action = args["action"] === "get" ? "get" : "search";
+            if (action === "get") {
+              if (!library.getCbb) throw new Error("当前库服务不支持 getCbb");
+              const cbbUuid = typeof args["cbbUuid"] === "string" ? args["cbbUuid"].trim() : "";
+              if (!cbbUuid) throw new Error("action='get' 时必须提供 cbbUuid");
+              const libUuid = typeof args["libraryUuid"] === "string" ? args["libraryUuid"].trim() : undefined;
+              const item = await library.getCbb(cbbUuid, libUuid);
+              return JSON.stringify({ ok: Boolean(item), item: item ?? null }, null, 2);
+            }
+            if (!library.searchCbb) throw new Error("当前库服务不支持 searchCbb");
+            const query = typeof args["query"] === "string" ? args["query"] : "";
+            const limit = typeof args["limit"] === "number" ? args["limit"] : undefined;
+            const page = typeof args["page"] === "number" ? args["page"] : undefined;
+            const items = await library.searchCbb({
+              query,
+              ...(limit !== undefined ? { limit } : {}),
+              ...(page !== undefined ? { page } : {})
+            });
+            return JSON.stringify({ count: items.length, items }, null, 2);
+          }
         })
       ];
 

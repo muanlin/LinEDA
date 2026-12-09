@@ -89,7 +89,8 @@ for (const s of plan.sch || []) {
       x: s.x,
       y: s.y,
       designator: s.designator,
-      rotation: s.rotation || 0
+      rotation: s.rotation || 0,
+      ...(s.isMirror === true ? { mirror: true } : {})
     });
     const ok = !!(r && r.ok !== false);
     out.symbols.push({
@@ -352,6 +353,63 @@ if (eda.sch_Drc && typeof eda.sch_Drc.check === "function") {
 return out;
 `;
 
+const ADD_GROUP_BOXES_SCRIPT = `
+${READY_HELPER}
+const plan = __CLI__.args.plan;
+const schs = await schsOf();
+const pages = await pagesOf();
+const out = { boxes: 0, titles: 0, errors: [] };
+if (!plan.groups || !plan.groups.length || !schs.length) return out;
+const projectId = schs[0].parentProjectUuid;
+const sch = schs.find((x) => x.name === plan.schematicName) || schs[0];
+const hasRect = Boolean(eda.sch_SourcePrimitiveRectangle && typeof eda.sch_SourcePrimitiveRectangle.add === "function");
+const hasText = Boolean(eda.sch_SourcePrimitiveText && typeof eda.sch_SourcePrimitiveText.add === "function");
+for (const g of plan.groups) {
+  const pageName = g.pageName || (pages[0] && pages[0].name) || "P1";
+  if (hasRect) {
+    try {
+      const r = await eda.sch_SourcePrimitiveRectangle.add({
+        projectId,
+        schematicName: sch.name,
+        pageName,
+        x: g.x,
+        y: g.y,
+        width: g.width,
+        height: g.height,
+        rotation: 0
+      });
+      if (r && r.ok !== false) out.boxes += 1;
+      else out.errors.push("rect:" + g.title);
+    } catch (e) {
+      out.errors.push("rect:" + g.title + ":" + String((e && e.message) || e));
+    }
+  }
+  if (hasText && g.title) {
+    try {
+      const r = await eda.sch_SourcePrimitiveText.add({
+        projectId,
+        schematicName: sch.name,
+        pageName,
+        text: g.title,
+        x: g.x + 8,
+        y: g.y + g.height - 16,
+        rotation: 0
+      });
+      if (r && r.ok !== false) out.titles += 1;
+      else out.errors.push("text:" + g.title);
+    } catch (e) {
+      out.errors.push("text:" + g.title + ":" + String((e && e.message) || e));
+    }
+  }
+}
+if (eda.sch_SourceDocument && typeof eda.sch_SourceDocument.waitForPersistReady === "function") {
+  await eda.sch_SourceDocument.waitForPersistReady().catch(() => {});
+}
+await eda.sch_Document.save().catch(() => {});
+await new Promise((r) => setTimeout(r, 400));
+return out;
+`;
+
 const DRAW_WIRES_SCRIPT = `
 ${READY_HELPER}
 const plan = __CLI__.args.plan;
@@ -437,6 +495,20 @@ if (pcbTab && typeof eda.dmt_EditorControl.waitForDocumentReady === "function") 
 }
 await new Promise((r) => setTimeout(r, 1400));
 out.pcbOpened = true;
+
+if (
+  plan.copperLayers &&
+  plan.copperLayers > 2 &&
+  eda.pcb_Layer &&
+  typeof eda.pcb_Layer.setTheNumberOfCopperLayers === "function"
+) {
+  try {
+    out.stackupSet = Boolean(await eda.pcb_Layer.setTheNumberOfCopperLayers(plan.copperLayers));
+    await new Promise((r) => setTimeout(r, 400));
+  } catch (e) {
+    out.stackupError = String((e && e.message) || e);
+  }
+}
 
 const schs = await schsOf();
 const sch = schs.find((x) => x.name === plan.schematicName) || schs[0];
@@ -888,9 +960,19 @@ export async function instantiateDesignInClient(params: {
       designator: p.ref,
       x: roundCoord(p.x, 2),
       y: roundCoord(p.y, 2),
-      rotation: roundCoord(p.rotation ?? 0, 2)
+      rotation: roundCoord(p.rotation ?? 0, 2),
+      ...(p.isMirror === true ? { isMirror: true } : {})
     };
   });
+
+  const groupBoxItems = (spec.sch.groups ?? []).map((g) => ({
+    pageName: g.sheet ?? defaultSheet,
+    title: g.title,
+    x: roundCoord(g.x, 2),
+    y: roundCoord(g.y, 2),
+    width: roundCoord(g.width, 2),
+    height: roundCoord(g.height, 2)
+  }));
 
   // 构造 Power/Ground 旗标、单页简洁网络标签（NetLabel）与跨页官方网络端口（NetPort）计划：
   // - 同页信号跳线一律用原生 addNetLabel（紧凑蓝色网络标签，杜绝单页原理图出现突兀的红色菱形 NetPort）
@@ -1414,6 +1496,18 @@ export async function instantiateDesignInClient(params: {
     if (netLabelItems.length > 0) {
       notes.push(`Session 1 已通过官方 addNetLabel 放置 ${netLabelItems.length} 个简洁同页网络标签（无冗余菱形端口）`);
     }
+
+    if (groupBoxItems.length > 0) {
+      const grpRes = await cli.invokeSession(session.sessionId, ADD_GROUP_BOXES_SCRIPT, {
+        args: { plan: { schematicName: skeleton.schematicTitle, groups: groupBoxItems } },
+        timeoutMs: 60_000
+      });
+      if (grpRes.ok && isPlainRecord(grpRes.value)) {
+        notes.push(
+          `Session 1 已通过官方 Source API 绘制 ${String(grpRes.value["boxes"] ?? 0)} 个原理图功能分区方框与 ${String(grpRes.value["titles"] ?? 0)} 项区块标题`
+        );
+      }
+    }
   });
 
   // 3.5 Session 1 后置确定性磁盘修饰（Session 2 打开前生效）：
@@ -1665,7 +1759,8 @@ export async function instantiateDesignInClient(params: {
           plan: {
             schematicName: skeleton.schematicTitle,
             designators: pcbPlan.map((p) => p.designator),
-            expectedParts: pcbPlan.length
+            expectedParts: pcbPlan.length,
+            ...(spec.board.layers && spec.board.layers > 2 ? { copperLayers: spec.board.layers } : {})
           }
         },
         timeoutMs: 180_000

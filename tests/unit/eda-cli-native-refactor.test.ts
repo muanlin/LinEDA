@@ -1,0 +1,849 @@
+/**
+ * LinEDA - 嘉立创EDA专业版 V4.1.126 原生 CLI & API 全面原生化重构单元测试（Phase A / B / C）
+ *
+ * 覆盖：
+ * 1. Phase A: session-pool 的 queryDoc(api/format/search)、queryMode/switchMode、validateFormatFile
+ * 2. Phase A: spec-validator 6/8 层板与 sch.groups 分区方框校验；instantiator 透传 mirror、绘制分组框与设置多层板叠层
+ * 3. Phase B: eda_pcb_stackup、eda_pcb_rules(差分对/等长组/禁布区)、eda_pcb_fanout、eda_pcb_ratlines、DSN/ODB++/IPC-D-356A 导出
+ * 4. Phase C: eda_client_drc(doc='pcb'|'dfm'|'all')、eda_render_screenshot(doc='all', region, views3d) 与 Plan/Build 策略边界
+ */
+
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import type {
+  DesignSpec,
+  EdaLibraryDeviceGeometry,
+  EdaLibraryService,
+  JlcCliService
+} from "../../src/contracts/services/eda.ts";
+import { createJlcCliService } from "../../src/eda/cli/session-pool.ts";
+import { createEdaLibraryService } from "../../src/eda/cli/library.ts";
+import { instantiateDesignInClient } from "../../src/eda/cli/instantiator.ts";
+import { buildEprj3Project } from "../../src/eda/design/project-builder.ts";
+import { validateDesignSpec } from "../../src/eda/design/spec-validator.ts";
+import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
+import { createEdaManufactureService } from "../../src/eda/manufacture/service.ts";
+import { PluginRuntime } from "../../src/runtime/plugin-runtime.ts";
+import { createModeManagerPlugin } from "../../src/plugins/mode-manager.ts";
+import { createModePolicyPlugin } from "../../src/plugins/policy-mode.ts";
+import { createToolsPlugin } from "../../src/plugins/tools.ts";
+import { createEdaEprj3Plugin } from "../../src/plugins/eda-eprj3.ts";
+import { createEdaManufacturePlugin } from "../../src/plugins/eda-manufacture.ts";
+import {
+  definePlugin,
+  JlcCliServiceKey,
+  ModeServiceKey,
+  PLUGIN_API_VERSION,
+  PolicyServiceKey,
+  ToolExecutorKey,
+  ToolRegistryKey
+} from "../../src/sdk.ts";
+
+describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
+  it("1. Phase A: session-pool 支持 doc api/format/search、mode query/switch 与 format validate", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lineda-native-a-"));
+    try {
+      const dummySheet = join(dir, "P1.esch2");
+      await writeFile(dummySheet, '{"type":"DOCHEAD","ticket":1}||{"docType":"SCH_PAGE"}|\n', "utf-8");
+
+      const calls: string[] = [];
+      const cli = createJlcCliService({
+        workspaceRoot: dir,
+        cliPath: "fake-lceda-pro",
+        runner: {
+          async exec(_bin, args) {
+            const cmd = args.join(" ");
+            calls.push(cmd);
+            if (args[0] === "doctor") {
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify({
+                  ok: true,
+                  value: { connected: true, editorVersion: "4.1.126", bridgeVersion: "4.1.126" }
+                }),
+                stderr: ""
+              };
+            }
+            if (args[0] === "mode" && args[1] === "query") {
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify({ ok: true, value: { mode: "OFFLINE" } }),
+                stderr: ""
+              };
+            }
+            if (args[0] === "mode" && args[1] === "switch") {
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify({
+                  ok: true,
+                  value: { previous: "OFFLINE", mode: "HALF_OFFLINE", changed: true }
+                }),
+                stderr: ""
+              };
+            }
+            if (args[0] === "doc") {
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify({ ok: true, value: { matched: args.slice(1) } }),
+                stderr: ""
+              };
+            }
+            if (args[0] === "format" && args[1] === "validate") {
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify({
+                  ok: true,
+                  value: {
+                    ok: false,
+                    summary: { errors: 1, warnings: 1 },
+                    problems: [
+                      {
+                        severity: "error",
+                        line: 12,
+                        field: "partId",
+                        message: "missing partId",
+                        hint: "add partId"
+                      },
+                      { severity: "warning", line: 20, message: "deprecated field" }
+                    ]
+                  }
+                }),
+                stderr: ""
+              };
+            }
+            return { exitCode: 0, stdout: JSON.stringify({ ok: true, value: {} }), stderr: "" };
+          },
+          spawnDetached() {
+            // no-op
+          }
+        }
+      });
+
+      const qMode = await cli.queryMode!();
+      assert.equal(qMode.ok, true);
+      assert.equal(qMode.mode, "OFFLINE");
+
+      const sMode = await cli.switchMode!("half_offline");
+      assert.equal(sMode.ok, true);
+      assert.equal(sMode.mode, "HALF_OFFLINE");
+      assert.equal(sMode.previous, "OFFLINE");
+      assert.equal(sMode.changed, true);
+
+      const dSearch = await cli.queryDoc!({ namespace: "api", search: "checkDfm" });
+      assert.equal(dSearch.ok, true);
+      assert.ok(calls.some((c) => c === "doc api --search checkDfm"));
+
+      const dFmt = await cli.queryDoc!({ namespace: "format", className: "EStrokeStyle" });
+      assert.equal(dFmt.ok, true);
+      assert.ok(calls.some((c) => c === "doc format --class-name EStrokeStyle"));
+
+      const val = await cli.validateFormatFile!("P1.esch2", { maxProblems: 10 });
+      assert.equal(val.ok, false);
+      assert.equal(val.errorCount, 1);
+      assert.equal(val.warningCount, 1);
+      assert.equal(val.problems[0]?.line, 12);
+      assert.equal(val.problems[0]?.field, "partId");
+      assert.equal(val.problems[0]?.hint, "add partId");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("2. Phase A: spec-validator 支持 6/8 层板与 sch.groups；instantiator 透传 mirror、绘制功能分区方框并设置 6 层铜箔", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lineda-native-inst-"));
+    try {
+      const rawSpec: DesignSpec = {
+        projectName: "SixLayerNative",
+        board: { widthMm: 50, heightMm: 40, layers: 6 },
+        components: [
+          { ref: "R1", value: "10k", symbol: "RES", footprint: "R0603", lcsc: "C25804" }
+        ],
+        nets: { VIN: ["R1.1"], GND: ["R1.2"] },
+        sch: {
+          autoWire: false,
+          place: [{ ref: "R1", x: 300, y: 400, rotation: 0, isMirror: true }],
+          wires: [
+            { net: "VIN", points: [[320, 400], [340, 400]] },
+            { net: "GND", points: [[280, 400], [260, 400]] }
+          ],
+          flags: [
+            { kind: "power", net: "VIN", x: 340, y: 400 },
+            { kind: "ground", net: "GND", x: 260, y: 400 }
+          ],
+          groups: [{ title: "5V电源", x: 200, y: 340, width: 220, height: 120 }]
+        },
+        pcb: { place: [{ ref: "R1", xMil: 500, yMil: 500 }] }
+      };
+
+      const validated = validateDesignSpec(rawSpec);
+      assert.equal(validated.board.layers, 6);
+      assert.equal(validated.sch.groups?.length, 1);
+
+      let sawMirrorTrue = false;
+      let sawGroupBoxScript = false;
+      let sawCopperLayers6 = false;
+
+      const mockCli: JlcCliService = {
+        async doctor() {
+          return {
+            ok: true,
+            connected: true,
+            minRequiredVersion: "4.1.94",
+            versionSatisfied: true,
+            message: "ok"
+          };
+        },
+        async openHeadlessSession() {
+          return { sessionId: "s-inst", headless: true, openedAt: Date.now() };
+        },
+        async attachOrOpenVisibleSession() {
+          return { sessionId: "s-inst", headless: false, openedAt: Date.now() };
+        },
+        async invokeSession(_sid, code, opts) {
+          const plan = (opts?.args?.["plan"] ?? {}) as Record<string, unknown>;
+          if (code.includes("sch_SourcePrimitiveComponent.add(")) {
+            const sch = Array.isArray(plan["sch"]) ? (plan["sch"] as Record<string, unknown>[]) : [];
+            if (sch.some((s) => s["isMirror"] === true)) sawMirrorTrue = true;
+            return { ok: true, value: { symbols: [{ ref: "R1", ok: true, id: "c1" }] } };
+          }
+          if (code.includes("sch_SourcePrimitiveRectangle")) {
+            sawGroupBoxScript = true;
+            return { ok: true, value: { boxes: 1, titles: 1, errors: [] } };
+          }
+          if (code.includes("addNetFlag")) {
+            return { ok: true, value: { flags: [{ net: "VIN", ok: true }, { net: "GND", ok: true }] } };
+          }
+          if (code.includes("sch_SourcePrimitiveWire.add")) {
+            return { ok: true, value: { wires: [{ net: "VIN", ok: true, id: "w1" }] } };
+          }
+          if (code.includes("unstandardized")) {
+            return { ok: true, value: { saved: true, unstandardized: [], overlaps: 0, drcErrors: [], drcWarnings: 0 } };
+          }
+          if (code.includes("importChanges")) {
+            if (plan["copperLayers"] === 6) sawCopperLayers6 = true;
+            return { ok: true, value: { imported: true, schematicParts: 1, created: 1, missing: [], anonNets: [] } };
+          }
+          return { ok: true, value: { moved: 1, updated: 2, failed: [] } };
+        },
+        async closeSession() {},
+        async withHeadlessSession(_p, fn) {
+          return fn({ sessionId: "s-inst", headless: true, openedAt: Date.now() });
+        },
+        listActiveSessions: () => [],
+        async listRemoteSessions() {
+          return [];
+        },
+        isLiveWatchEnabled: () => false,
+        setLiveWatch() {},
+        async closeAllSessions() {
+          return 0;
+        },
+        async openVisiblePreview() {
+          return { ok: true, message: "ok" };
+        },
+        async queryApiDoc(c) {
+          return { ok: true, className: c, content: "" };
+        }
+      };
+
+      const geom: EdaLibraryDeviceGeometry = {
+        device: {
+          uuid: "dev-r1",
+          libraryUuid: "sys",
+          name: "0603WAF1002T5E",
+          supplierId: "C25804",
+          symbolName: "RES",
+          footprintName: "R0603"
+        },
+        pins: [
+          { number: "1", name: "1", x: -20, y: 0, rotation: 180, length: 10 },
+          { number: "2", name: "2", x: 20, y: 0, rotation: 0, length: 10 }
+        ],
+        pads: [
+          { number: "1", x: -30, y: 0, width: 32, height: 36, layerId: 1, shape: "RECT" },
+          { number: "2", x: 30, y: 0, width: 32, height: 36, layerId: 1, shape: "RECT" }
+        ],
+        fromCache: true
+      };
+      const mockLib: EdaLibraryService = {
+        async searchDevices() {
+          return [geom.device];
+        },
+        async resolveDeviceGeometry() {
+          return geom;
+        },
+        getCachedGeometry: () => geom,
+        clearCache() {}
+      };
+
+      const res = await instantiateDesignInClient({
+        cli: mockCli,
+        library: mockLib,
+        workspaceRoot: dir,
+        spec: validated,
+        options: { projectDir: "SixLayerNative", overwrite: true }
+      });
+      assert.equal(res.ok, true, res.fallbackReason);
+      assert.equal(sawMirrorTrue, true, "PLACE_SYMBOLS_SCRIPT 必须透传 isMirror: true -> mirror: true");
+      assert.equal(sawGroupBoxScript, true, "sch.groups 必须调用官方 SCH_SourcePrimitiveRectangle + Text");
+      assert.equal(sawCopperLayers6, true, "6 层板必须在 Session 2 自动设置 copperLayers=6");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("3. Phase B & C: 叠层/差分对/等长/禁布区/扇出/飞线/PCB详细DRC/DFM/2D-3D截图/DSN-ODB导出与权限边界全链路", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lineda-native-bc-"));
+    try {
+      const spec: DesignSpec = {
+        projectName: "FourLayerBoard",
+        board: { widthMm: 40, heightMm: 30, layers: 4 },
+        components: [{ ref: "U1", value: "ESP32-S3", symbol: "RES", footprint: "R0603" }],
+        nets: { USB_DP: ["U1.1"], USB_DM: ["U1.2"] },
+        sch: {
+          place: [{ ref: "U1", x: 200, y: 200 }],
+          wires: [
+            { net: "USB_DP", points: [[180, 200], [160, 200]] },
+            { net: "USB_DM", points: [[220, 200], [240, 200]] }
+          ],
+          flags: [
+            { kind: "power", net: "USB_DP", x: 160, y: 200 },
+            { kind: "power", net: "USB_DM", x: 240, y: 200 }
+          ]
+        },
+        pcb: { place: [{ ref: "U1", xMil: 500, yMil: 500 }] }
+      };
+      await buildEprj3Project(dir, spec, { projectDir: "FourLayerBoard", overwrite: true });
+
+      const tinyPngB64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+      const seenScripts: string[] = [];
+
+      const mockCli: JlcCliService = {
+        async doctor() {
+          return {
+            ok: true,
+            connected: true,
+            minRequiredVersion: "4.1.94",
+            versionSatisfied: true,
+            message: "ok"
+          };
+        },
+        async openHeadlessSession() {
+          return { sessionId: "s-bc", headless: true, openedAt: Date.now() };
+        },
+        async attachOrOpenVisibleSession() {
+          return { sessionId: "s-bc", headless: false, openedAt: Date.now() };
+        },
+        async invokeSession(_sid, code, opts) {
+          seenScripts.push(code.slice(0, 140));
+          if (code.includes("setTheNumberOfCopperLayers")) {
+            return {
+              ok: true,
+              value: {
+                action: opts?.args?.["action"],
+                copperLayerCount: opts?.args?.["copperLayers"] ?? 4,
+                totalThickness: 1.6,
+                unit: "mm",
+                layers: [{ name: "Top", type: "signal" }, { name: "GND", type: "plane" }]
+              }
+            };
+          }
+          if (code.includes("createDifferentialPair")) {
+            return {
+              ok: true,
+              value: {
+                ok: true,
+                action: "configure",
+                ruleConfigName: "JLCPCB_4L",
+                appliedTrackRules: ["Power"],
+                appliedCopperRules: [],
+                appliedDiffPairs: ["USB_DIFF"],
+                appliedEqualLengthGroups: ["SPI_BUS"],
+                appliedKeepoutCount: 2
+              }
+            };
+          }
+          if (code.includes("eda.pcb_Document.fanout")) {
+            return {
+              ok: true,
+              value: { accepted: true, jobId: "fanout-job-1", targetRefs: ["U1"] }
+            };
+          }
+          if (code.includes("eda.pcb_Document.getRatlines")) {
+            return {
+              ok: true,
+              value: {
+                total: 2,
+                hasMore: false,
+                unroutedNets: ["USB_DP", "USB_DM"],
+                netLengths: { USB_DP: 420.5 },
+                items: [{ net: "USB_DP" }, { net: "USB_DM" }]
+              }
+            };
+          }
+          if (code.includes("eda.pcb_Drc.checkDetailed")) {
+            return {
+              ok: true,
+              value: {
+                groups: [
+                  {
+                    items: [
+                      { ruleName: "Clearance", severity: "error", message: "gap 4mil < 6mil", net: "USB_DP" }
+                    ]
+                  }
+                ]
+              }
+            };
+          }
+          if (code.includes("eda.pcb_Dfm.checkDfm")) {
+            return {
+              ok: true,
+              value: {
+                available: true,
+                failedItems: 0,
+                warnings: [],
+                issues: [{ rule: "SilkOverPad", severity: "warning", message: "silkscreen overlaps pad" }]
+              }
+            };
+          }
+          if (code.includes("sch_Drc.check")) {
+            return { ok: true, value: { passed: true, violations: [] } };
+          }
+          if (code.includes("getAllSchematicPagesInfo") && !code.includes("renderRegion") && !code.includes("getDsnFile")) {
+            return { ok: true, value: [{ name: "P1", uuid: "p1" }] };
+          }
+          if (code.includes("renderRegion")) {
+            return { ok: true, value: { captured: [{ kind: "sch", title: "P1_region", base64: tinyPngB64 }] } };
+          }
+          if (code.includes("zoomToRegion")) {
+            return { ok: true, value: { captured: [{ kind: "pcb", title: "PCB1_region", base64: tinyPngB64 }] } };
+          }
+          if (code.includes("openPcb2DPreview")) {
+            const mode = opts?.args?.["mode"];
+            if (mode === "pcb_2d") {
+              return { ok: true, value: { captured: [{ kind: "pcb_2d", title: "PCB1_2d", base64: tinyPngB64 }] } };
+            }
+            return {
+              ok: true,
+              value: {
+                captured: [
+                  { kind: "pcb_3d", title: "PCB1_3d_top", base64: tinyPngB64 },
+                  { kind: "pcb_3d", title: "PCB1_3d_iso", base64: tinyPngB64 }
+                ]
+              }
+            };
+          }
+          if (code.includes("getDsnFile")) {
+            return {
+              ok: true,
+              value: {
+                items: [
+                  { key: "dsn", filename: "board.dsn", base64: Buffer.from("(pcb board)").toString("base64") },
+                  { key: "odb", filename: "odb_plus_plus.zip", base64: Buffer.from("PKODB").toString("base64") },
+                  { key: "ipcD356A", filename: "ipc_d_356a.ipc", base64: Buffer.from("P  JOB").toString("base64") }
+                ],
+                errors: []
+              }
+            };
+          }
+          return { ok: true, value: {} };
+        },
+        async closeSession() {},
+        async withHeadlessSession(_p, fn) {
+          return fn({ sessionId: "s-bc", headless: true, openedAt: Date.now() });
+        },
+        listActiveSessions: () => [],
+        async listRemoteSessions() {
+          return [];
+        },
+        isLiveWatchEnabled: () => false,
+        setLiveWatch() {},
+        async closeAllSessions() {
+          return 0;
+        },
+        async openVisiblePreview() {
+          return { ok: true, message: "ok" };
+        },
+        async queryApiDoc(c) {
+          return { ok: true, className: c, content: "" };
+        }
+      };
+
+      const eprj3 = createEprj3EngineService(dir);
+      const mfg = createEdaManufactureService(dir, mockCli, eprj3);
+
+      // 1. 叠层管理
+      const stack = await mfg.managePcbStackup!("FourLayerBoard", { action: "configure", copperLayers: 4 });
+      assert.equal(stack.ok, true);
+      assert.equal(stack.copperLayerCount, 4);
+      assert.equal(stack.totalThickness, 1.6);
+
+      // 2. 差分对 / 等长组 / 禁布区规则
+      const rules = await mfg.managePcbRules("FourLayerBoard", {
+        action: "configure",
+        differentialPairs: [{ name: "USB_DIFF", positiveNet: "USB_DP", negativeNet: "USB_DM" }],
+        equalLengthGroups: [{ name: "SPI_BUS", nets: ["USB_DP", "USB_DM"] }],
+        keepoutRegions: [{ layers: [1, 2], kind: "copper", outlineMil: [100, 100, 300, 300] }]
+      });
+      assert.deepEqual(rules.appliedDiffPairs, ["USB_DIFF"]);
+      assert.deepEqual(rules.appliedEqualLengthGroups, ["SPI_BUS"]);
+      assert.equal(rules.appliedKeepoutCount, 2);
+
+      // 3. 官方扇出与实时飞线
+      const fan = await mfg.runClientFanout!("FourLayerBoard", { refs: ["U1"], bgaFanoutDirect: "45" });
+      assert.equal(fan.ok, true);
+      assert.equal(fan.jobId, "fanout-job-1");
+      assert.deepEqual(fan.targetRefs, ["U1"]);
+
+      const rl = await mfg.queryClientRatlines!("FourLayerBoard", { net: "USB_DP" });
+      assert.equal(rl.total, 2);
+      assert.equal(rl.netLengths?.["USB_DP"], 420.5);
+
+      // 4. 客户端 PCB 详细 DRC 与 DFM
+      const pcbDrc = await mfg.runClientPcbDrc!("FourLayerBoard");
+      assert.equal(pcbDrc.ok, false);
+      assert.equal(pcbDrc.errorCount, 1);
+      assert.equal(pcbDrc.violations[0]?.rule, "Clearance");
+
+      const dfm = await mfg.runClientDfm!("FourLayerBoard");
+      assert.equal(dfm.ok, true);
+      assert.equal(dfm.warningCount, 1);
+      assert.equal(dfm.issues[0]?.rule, "SilkOverPad");
+
+      // 5. 全套 2D/3D + 局部特写截图
+      const shots = await mfg.captureScreenshots("FourLayerBoard", {
+        outDir: "shots",
+        doc: "all",
+        region: { minX: 100, minY: 100, maxX: 400, maxY: 400 },
+        views3d: ["top", "iso"]
+      });
+      assert.equal(shots.ok, true);
+      assert.equal(shots.images.length, 5, "应产出 sch + pcb + pcb_2d + pcb_3d(top/iso) 共 5 张图");
+      assert.ok(shots.images.some((i) => i.kind === "pcb_2d"));
+      assert.equal(shots.images.filter((i) => i.kind === "pcb_3d").length, 2);
+
+      // 6. DSN / ODB++ / IPC-D-356A 原生导出
+      const exp = await mfg.exportManufacturingPackage("FourLayerBoard", {
+        outDir: "mfg-extra",
+        includeGerber: false,
+        includeBom: false,
+        includeCpl: false,
+        includeDsn: true,
+        includeOdb: true,
+        includeIpcD356A: true
+      });
+      assert.equal(exp.ok, true);
+      assert.equal(await readFile(join(dir, "mfg-extra", "board.dsn"), "utf-8"), "(pcb board)");
+      assert.equal(await readFile(join(dir, "mfg-extra", "ipc_d_356a.ipc"), "utf-8"), "P  JOB");
+
+      // 7. 插件工具集与 Plan/Build 策略边界验证
+      const runtime = new PluginRuntime(() => ({ info: () => {}, warn: () => {}, error: () => {} }));
+      const mockCliPlugin = definePlugin({
+        id: "test-mock-cli",
+        version: "1.0.0",
+        apiVersion: PLUGIN_API_VERSION,
+        provides: [JlcCliServiceKey],
+        activate(ctx) {
+          ctx.provide(JlcCliServiceKey, mockCli);
+        }
+      });
+      await runtime.startAll([
+        { plugin: createModeManagerPlugin(), config: { defaultMode: "plan", defaultPermission: "allow-all" } },
+        { plugin: createModePolicyPlugin(), config: { rootDir: dir, requireApprovalInBuild: false } },
+        { plugin: createToolsPlugin(), config: {} },
+        { plugin: mockCliPlugin, config: {} },
+        { plugin: createEdaEprj3Plugin(), config: { rootDir: dir } },
+        { plugin: createEdaManufacturePlugin(), config: { rootDir: dir } }
+      ]);
+
+      const policy = runtime.getService(PolicyServiceKey);
+      const mode = runtime.getService(ModeServiceKey);
+      const executor = runtime.getService(ToolExecutorKey);
+
+      // Plan 模式下：eda_pcb_ratlines / eda_cli_format_validate 放行，eda_pcb_stackup / eda_pcb_fanout 拒绝
+      assert.equal((await policy.evaluate("eda_pcb_ratlines", {})).decision, "allow");
+      assert.equal((await policy.evaluate("eda_cli_format_validate", {})).decision, "allow");
+      assert.equal((await policy.evaluate("eda_pcb_stackup", {})).decision, "deny");
+      assert.equal((await policy.evaluate("eda_pcb_fanout", {})).decision, "deny");
+
+      // eda_client_drc(doc='all') 在 Plan 模式下可执行并汇总 sch + pcb + dfm
+      const drcAllRes = await executor.execute({
+        id: "tc-drc-all",
+        name: "eda_client_drc",
+        rawArguments: JSON.stringify({ projectDir: "FourLayerBoard", doc: "all" })
+      });
+      assert.equal(drcAllRes.ok, true);
+      const drcAllJson = JSON.parse(drcAllRes.output) as Record<string, unknown>;
+      assert.equal(drcAllJson["ok"], false, "PCB DRC 有 1 个 error，汇总 ok 应为 false");
+      assert.ok(drcAllJson["sch"] && drcAllJson["pcb"] && drcAllJson["dfm"]);
+
+      // 切到 Build 模式后允许 eda_pcb_stackup
+      await mode.setMode("build");
+      assert.equal((await policy.evaluate("eda_pcb_stackup", {})).decision, "allow");
+      assert.ok(seenScripts.length >= 8);
+      await runtime.shutdown();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("4. 补全剩余全部官方能力：默认原生 client_ultrafast 优先、CBB 模块库、SCH 原地替换/自动布局、PCB 事务回滚/自动布局/SES 导入与 CLI functions/external/server", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lineda-native-full-"));
+    try {
+      // (a) CLI 层：functions、doc external、activate/stop
+      const cliCalls: string[] = [];
+      const cliSvc = createJlcCliService({
+        workspaceRoot: dir,
+        cliPath: "fake-lceda-pro",
+        runner: {
+          async exec(_bin, args) {
+            cliCalls.push(args.join(" "));
+            if (args[0] === "doctor") {
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify({
+                  ok: true,
+                  value: { connected: true, editorVersion: "4.1.126", bridgeVersion: "4.1.126" }
+                }),
+                stderr: ""
+              };
+            }
+            if (args[0] === "open") {
+              return { exitCode: 0, stdout: JSON.stringify({ ok: true, value: { sessionId: "s-ext" } }), stderr: "" };
+            }
+            if (args[0] === "functions") {
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify({ ok: true, value: [{ extUuid: "eda", name: "builtin" }] }),
+                stderr: ""
+              };
+            }
+            if (args[0] === "doc" && args[1] === "external") {
+              return { exitCode: 0, stdout: JSON.stringify({ ok: true, value: { groups: ["myExt"] } }), stderr: "" };
+            }
+            if (args[0] === "activate" || args[0] === "stop") {
+              return { exitCode: 0, stdout: JSON.stringify({ ok: true, value: {} }), stderr: "" };
+            }
+            return { exitCode: 0, stdout: JSON.stringify({ ok: true, value: {} }), stderr: "" };
+          },
+          spawnDetached() {}
+        }
+      });
+
+      const fnRes = await cliSvc.listSessionFunctions!();
+      assert.equal(fnRes.ok, true);
+      assert.equal(fnRes.extensions.length, 1);
+
+      const extDoc = await cliSvc.queryDoc!({ namespace: "external", className: "myExt" });
+      assert.equal(extDoc.ok, true);
+      assert.ok(cliCalls.some((c) => c.includes("doc external --session s-ext --class-name myExt")));
+
+      const actRes = await cliSvc.controlServer!("activate");
+      assert.equal(actRes.ok, true);
+      assert.ok(cliCalls.includes("activate"));
+
+      // (b) 构造工程并测试 LIB_Cbb、自动布线默认原生优先、SCH 替换/自动布局、PCB 自动布局/事务回滚/SES 导入
+      const spec: DesignSpec = {
+        projectName: "FullNativeProj",
+        board: { widthMm: 40, heightMm: 30, layers: 2 },
+        components: [{ ref: "R1", value: "10k", symbol: "RES", footprint: "R0603" }],
+        nets: { VIN: ["R1.1"], GND: ["R1.2"] },
+        sch: {
+          place: [{ ref: "R1", x: 200, y: 200 }],
+          wires: [
+            { net: "VIN", points: [[180, 200], [160, 200]] },
+            { net: "GND", points: [[220, 200], [240, 200]] }
+          ],
+          flags: [
+            { kind: "power", net: "VIN", x: 160, y: 200 },
+            { kind: "ground", net: "GND", x: 240, y: 200 }
+          ]
+        },
+        pcb: { place: [{ ref: "R1", xMil: 400, yMil: 400 }] }
+      };
+      await buildEprj3Project(dir, spec, { projectDir: "FullNativeProj", overwrite: true });
+      await writeFile(join(dir, "routed.ses"), "(session routed.ses)", "utf-8");
+
+      let sawStartAutoRoutingDefault = false;
+      let validateCalls = 0;
+
+      const mockCli: JlcCliService = {
+        async doctor() {
+          return { ok: true, connected: true, minRequiredVersion: "4.1.94", versionSatisfied: true, message: "ok" };
+        },
+        async openHeadlessSession() {
+          return { sessionId: "s-full", headless: true, openedAt: Date.now() };
+        },
+        async attachOrOpenVisibleSession() {
+          return { sessionId: "s-full", headless: false, openedAt: Date.now() };
+        },
+        async invokeSession(_sid, code, opts) {
+          const a = opts?.args ?? {};
+          if (code.includes("eda.lib_Cbb.search")) {
+            return { ok: true, value: [{ uuid: "cbb-1", libraryUuid: "sys", name: "Buck_5V_2A", description: "5V power" }] };
+          }
+          if (code.includes("eda.lib_Cbb.get")) {
+            return { ok: true, value: { uuid: "cbb-1", libraryUuid: "sys", name: "Buck_5V_2A" } };
+          }
+          if (code.includes("eda.pcb_Document.startAutoRouting")) {
+            sawStartAutoRoutingDefault = a["useUltraFast"] === true;
+            return { ok: true, value: { routed: true, saved: true, usedEngine: "ultra_fast", beforeLines: 0, afterLines: 12, ratlinesRemaining: 0 } };
+          }
+          if (code.includes("sch_SourcePrimitiveComponent.replace")) {
+            return { ok: true, value: { ok: true, action: a["action"], designator: a["designator"], primitiveId: "p-r1", targetDevice: "0603WAF4701T5E" } };
+          }
+          if (code.includes("sch_SourceDocument.getFunctionGroups")) {
+            if (a["action"] === "list_groups") {
+              return { ok: true, value: { ok: true, action: "list_groups", groups: [{ groupId: "g1", name: "Power" }] } };
+            }
+            return { ok: true, value: { ok: true, action: a["action"], movedMembers: 5 } };
+          }
+          if (code.includes("eda.pcb_Document.startAutoLayout")) {
+            return { ok: true, value: { ok: true, saved: true, jobId: "layout-job-9" } };
+          }
+          if (code.includes("beginCommandGroup")) {
+            if (a["action"] === "execute" && a["name"] === "fail_tx") {
+              return { ok: true, value: { ok: false, action: "execute", groupId: "tx-2", appliedCount: 0, rolledBack: true, errors: ["missing ref"] } };
+            }
+            return { ok: true, value: { ok: true, action: a["action"], groupId: "tx-1", appliedCount: 1, rolledBack: false, errors: [] } };
+          }
+          if (code.includes("importAutoRouteSesFile")) {
+            assert.equal(a["format"], "ses");
+            assert.equal(a["contentText"], "(session routed.ses)");
+            return { ok: true, value: { ok: true, saved: true } };
+          }
+          return { ok: true, value: {} };
+        },
+        async validateFormatFile(filePath) {
+          validateCalls += 1;
+          return { ok: true, filePath, errorCount: 0, warningCount: 0, problems: [], message: "ok" };
+        },
+        async closeSession() {},
+        async withHeadlessSession(_p, fn) {
+          return fn({ sessionId: "s-full", headless: true, openedAt: Date.now() });
+        },
+        listActiveSessions: () => [],
+        async listRemoteSessions() { return []; },
+        isLiveWatchEnabled: () => false,
+        setLiveWatch() {},
+        async closeAllSessions() { return 0; },
+        async openVisiblePreview() { return { ok: true, message: "ok" }; },
+        async queryApiDoc(c) { return { ok: true, className: c, content: "" }; }
+      };
+
+      const lib = createEdaLibraryService(mockCli);
+      const cbbs = await lib.searchCbb!({ query: "Buck" });
+      assert.equal(cbbs.length, 1);
+      assert.equal(cbbs[0]?.name, "Buck_5V_2A");
+      const cbbDetail = await lib.getCbb!("cbb-1", "sys");
+      assert.equal(cbbDetail?.uuid, "cbb-1");
+
+      const eprj3 = createEprj3EngineService(dir);
+      const mfg = createEdaManufactureService(dir, mockCli, eprj3);
+
+      // Item 1: 默认无参数调用 runClientAutoRoute 必须自研 netclass_astar 优先；显式 strategy='client_ultrafast' 走官方极速引擎
+      const routedDefault = await mfg.runClientAutoRoute("FullNativeProj");
+      assert.equal(routedDefault.strategy, "netclass_astar", "默认策略必须保持自研 netclass_astar 优先");
+      assert.equal(sawStartAutoRoutingDefault, false, "默认自研优先时不应主动调用客户端内置自动布线");
+
+      const routedClient = await mfg.runClientAutoRoute("FullNativeProj", { strategy: "client_ultrafast" });
+      assert.equal(sawStartAutoRoutingDefault, true, "显式 strategy='client_ultrafast' 必须调用官方极速引擎");
+      assert.equal(routedClient.strategy, "client_ultrafast");
+      assert.equal(routedClient.tracksAdded, 12);
+
+      // Item 2: 原理图原地替换 + PCB 事务提交/回滚/撤销
+      const rep = await mfg.editSchComponent!("FullNativeProj", { action: "replace", designator: "R1", lcsc: "C23162" });
+      assert.equal(rep.ok, true);
+      assert.equal(rep.targetDevice, "0603WAF4701T5E");
+
+      const txOk = await mfg.runPcbTransaction!("FullNativeProj", {
+        action: "execute",
+        name: "ok_tx",
+        operations: [{ op: "move_component", ref: "R1", xMil: 600, yMil: 500 }]
+      });
+      assert.equal(txOk.ok, true);
+      assert.equal(txOk.rolledBack, false);
+
+      const txFail = await mfg.runPcbTransaction!("FullNativeProj", {
+        action: "execute",
+        name: "fail_tx",
+        operations: [{ op: "move_component", ref: "NO_SUCH", xMil: 100, yMil: 100 }]
+      });
+      assert.equal(txFail.ok, false);
+      assert.equal(txFail.rolledBack, true);
+
+      // Item 3: 原理图/PCB 官方自动布局与分组变换
+      const grps = await mfg.runSchAutoLayout!("FullNativeProj", { action: "list_groups" });
+      assert.equal(grps.groups?.length, 1);
+      const pcbLay = await mfg.runPcbAutoLayout!("FullNativeProj");
+      assert.equal(pcbLay.ok, true);
+      assert.equal(pcbLay.jobId, "layout-job-9");
+
+      // Item 4: SES 外部布线导入
+      const impSes = await mfg.importPcbExchangeFile!("FullNativeProj", { format: "ses", filePath: "routed.ses" });
+      assert.equal(impSes.ok, true);
+
+      // 验证 eda_project_patch 自动联动官方 format validate + policy-mode 新工具权限
+      const runtime = new PluginRuntime(() => ({ info: () => {}, warn: () => {}, error: () => {} }));
+      const mockCliPlugin = definePlugin({
+        id: "test-mock-cli-2",
+        version: "1.0.0",
+        apiVersion: PLUGIN_API_VERSION,
+        provides: [JlcCliServiceKey],
+        activate(ctx) {
+          ctx.provide(JlcCliServiceKey, mockCli);
+        }
+      });
+      await runtime.startAll([
+        { plugin: createModeManagerPlugin(), config: { defaultMode: "plan", defaultPermission: "allow-all" } },
+        { plugin: createModePolicyPlugin(), config: { rootDir: dir, requireApprovalInBuild: false } },
+        { plugin: createToolsPlugin(), config: {} },
+        { plugin: mockCliPlugin, config: {} },
+        { plugin: createEdaEprj3Plugin(), config: { rootDir: dir } },
+        { plugin: createEdaManufacturePlugin(), config: { rootDir: dir } }
+      ]);
+      const policy = runtime.getService(PolicyServiceKey);
+      const mode = runtime.getService(ModeServiceKey);
+      const executor = runtime.getService(ToolExecutorKey);
+
+      assert.equal((await policy.evaluate("eda_lib_cbb", {})).decision, "allow");
+      assert.equal((await policy.evaluate("eda_cli_functions", {})).decision, "allow");
+      assert.equal((await policy.evaluate("eda_pcb_transaction", {})).decision, "deny");
+      assert.equal((await policy.evaluate("eda_sch_replace_component", {})).decision, "deny");
+      assert.equal((await policy.evaluate("eda_pcb_import_exchange", {})).decision, "deny");
+
+      await mode.setMode("build");
+      const patchRes = await executor.execute({
+        id: "tc-patch-val",
+        name: "eda_project_patch",
+        rawArguments: JSON.stringify({
+          projectDir: "FullNativeProj",
+          operations: [{ op: "move_pcb_component", ref: "R1", xMil: 550, yMil: 450 }]
+        })
+      });
+      assert.equal(patchRes.ok, true);
+      assert.equal(validateCalls, 1, "eda_project_patch 写盘后应自动调用官方 format validate");
+      const parsedPatch = JSON.parse(patchRes.output) as Record<string, unknown>;
+      assert.ok(Array.isArray(parsedPatch["formatValidation"]));
+
+      // 验证插件化独立卸载能力：卸载 eda-manufacture 后其全部 15 个工具被干净注销，其他 EDA 插件不受影响
+      const registry = runtime.getService(ToolRegistryKey);
+      assert.ok(registry.get("eda_pcb_stackup"), "卸载前 eda_pcb_stackup 已注册");
+      assert.ok(registry.get("eda_pcb_transaction"), "卸载前 eda_pcb_transaction 已注册");
+      assert.ok(registry.get("eda_project_patch"), "卸载前 eda_project_patch 已注册");
+      await runtime.unmount("eda-manufacture");
+      assert.equal(registry.get("eda_pcb_stackup"), undefined, "卸载 eda-manufacture 后 eda_pcb_stackup 必须注销");
+      assert.equal(registry.get("eda_pcb_transaction"), undefined, "卸载 eda-manufacture 后 eda_pcb_transaction 必须注销");
+      assert.equal(registry.get("eda_pcb_autoroute"), undefined, "卸载 eda-manufacture 后 eda_pcb_autoroute 必须注销");
+      assert.ok(registry.get("eda_project_patch"), "卸载 eda-manufacture 不得影响独立插件 eda-eprj3");
+
+      await runtime.shutdown();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

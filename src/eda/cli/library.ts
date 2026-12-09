@@ -18,6 +18,7 @@ import type {
   DesignPinSpec,
   EdaLibraryBatchResolveEntry,
   EdaLibraryBatchSearchEntry,
+  EdaLibraryCbbItem,
   EdaLibraryDeviceGeometry,
   EdaLibraryDeviceItem,
   EdaLibrarySearchOptions,
@@ -1061,6 +1062,90 @@ export function createEdaLibraryService(
         }
       }
       return undefined;
+    },
+
+    async searchCbb(options: {
+      readonly query: string;
+      readonly limit?: number | undefined;
+      readonly page?: number | undefined;
+    }): Promise<readonly EdaLibraryCbbItem[]> {
+      const key = options.query.trim();
+      const limit = Math.min(50, Math.max(1, options.limit ?? 15));
+      const page = Math.max(1, options.page ?? 1);
+      const raw = await cli.withHeadlessSession(undefined, async (session) => {
+        const script = `
+          const { key, limit, page } = __CLI__.args;
+          if (!eda.lib_Cbb || typeof eda.lib_Cbb.search !== "function") {
+            throw new Error("当前客户端未暴露 eda.lib_Cbb.search API");
+          }
+          let res = [];
+          for (let attempt = 0; attempt < 5; attempt++) {
+            try {
+              const out = await eda.lib_Cbb.search(key, undefined, undefined, limit, page);
+              res = Array.isArray(out) ? out : [];
+              break;
+            } catch (e) {
+              if (attempt < 4 && String((e && e.message) || e).includes("DOCUMENT_NOT_READY")) {
+                await new Promise((r) => setTimeout(r, 700));
+                continue;
+              }
+              throw e;
+            }
+          }
+          return res;
+        `;
+        const inv = await cli.invokeSession(session.sessionId, script, {
+          args: { key, limit, page },
+          timeoutMs: 45_000
+        });
+        if (!inv.ok) {
+          throw new Error(`复用模块库搜索失败: ${inv.error?.message ?? "未知错误"}`);
+        }
+        return Array.isArray(inv.value) ? inv.value : [];
+      });
+      const out: EdaLibraryCbbItem[] = [];
+      for (const item of raw) {
+        if (!isRecord(item) || typeof item["uuid"] !== "string") continue;
+        out.push({
+          uuid: item["uuid"],
+          ...(typeof item["libraryUuid"] === "string" ? { libraryUuid: item["libraryUuid"] } : {}),
+          name: typeof item["name"] === "string" ? item["name"] : item["uuid"],
+          ...(typeof item["description"] === "string" ? { description: item["description"] } : {}),
+          ...(typeof item["classification"] === "string" ? { classification: item["classification"] } : {}),
+          raw: item
+        });
+      }
+      return out;
+    },
+
+    async getCbb(cbbUuid: string, libraryUuid?: string): Promise<EdaLibraryCbbItem | undefined> {
+      const uuid = cbbUuid.trim();
+      if (!uuid) return undefined;
+      const raw = await cli.withHeadlessSession(undefined, async (session) => {
+        const script = `
+          const { uuid, libraryUuid } = __CLI__.args;
+          if (!eda.lib_Cbb || typeof eda.lib_Cbb.get !== "function") {
+            throw new Error("当前客户端未暴露 eda.lib_Cbb.get API");
+          }
+          return await eda.lib_Cbb.get(uuid, libraryUuid || undefined);
+        `;
+        const inv = await cli.invokeSession(session.sessionId, script, {
+          args: { uuid, ...(libraryUuid ? { libraryUuid } : {}) },
+          timeoutMs: 30_000
+        });
+        if (!inv.ok) {
+          throw new Error(`获取复用模块详情失败: ${inv.error?.message ?? "未知错误"}`);
+        }
+        return inv.value;
+      });
+      if (!isRecord(raw) || typeof raw["uuid"] !== "string") return undefined;
+      return {
+        uuid: raw["uuid"],
+        ...(typeof raw["libraryUuid"] === "string" ? { libraryUuid: raw["libraryUuid"] } : {}),
+        name: typeof raw["name"] === "string" ? raw["name"] : raw["uuid"],
+        ...(typeof raw["description"] === "string" ? { description: raw["description"] } : {}),
+        raw
+      };
     },
 
     clearCache(): void {

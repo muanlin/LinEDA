@@ -173,8 +173,19 @@ export function createEdaCliPlugin(): PluginDefinition<EdaCliPluginConfig> {
               if (report.ok && args["cleanupOrphans"] === true && cli.cleanupOrphanHeadlessSessions) {
                 cleanedOrphans = await cli.cleanupOrphanHeadlessSessions();
               }
+              let runMode: string | undefined;
+              if (report.ok && cli.queryMode) {
+                const modeRes = await cli.queryMode().catch(() => undefined);
+                if (modeRes?.ok && modeRes.mode) {
+                  runMode = modeRes.mode;
+                }
+              }
               return JSON.stringify(
-                cleanedOrphans > 0 ? { ...report, cleanedOrphans } : report,
+                {
+                  ...report,
+                  ...(runMode ? { runMode } : {}),
+                  ...(cleanedOrphans > 0 ? { cleanedOrphans } : {})
+                },
                 null,
                 2
               );
@@ -184,24 +195,192 @@ export function createEdaCliPlugin(): PluginDefinition<EdaCliPluginConfig> {
           tools.register({
             name: "eda_cli_doc_api",
             description:
-              "通过 lceda-pro doc api 查询嘉立创EDA专业版官方 Extension API 类与方法文档（只读），避免编写脚本时猜测接口。",
+              "通过 lceda-pro doc api / doc format / doc external 渐进式查询嘉立创EDA专业版官方 Extension API、.eprj3 格式规范或已安装插件注入的外部接口文档（只读）。",
             parameters: {
               type: "object",
               properties: {
+                namespace: {
+                  type: "string",
+                  enum: ["api", "format", "external"],
+                  description: "查询命名空间：api（默认，eda.*）、format（.eprj3 格式规范）或 external（外部插件注入 API）"
+                },
                 className: {
                   type: "string",
-                  description: "目标 API 类名，例如 EPCB_LayerId、lib_Device、pcb_PrimitiveLine"
+                  description: "目标类名、外部扩展分组名或格式类型名"
+                },
+                methodName: {
+                  type: "string",
+                  description: "可选：进一步查询单个方法/接口签名与示例"
+                },
+                search: {
+                  type: "string",
+                  description: "可选：按关键词模糊检索（仅 api/format，与 className 互斥）"
                 }
               },
-              required: ["className"],
               additionalProperties: false
             },
             execute: async (args) => {
-              const className = args["className"];
-              if (typeof className !== "string" || className.trim() === "") {
+              const namespace =
+                args["namespace"] === "format"
+                  ? "format"
+                  : args["namespace"] === "external"
+                    ? "external"
+                    : "api";
+              const className =
+                typeof args["className"] === "string" && args["className"].trim() !== ""
+                  ? args["className"].trim()
+                  : undefined;
+              const methodName =
+                typeof args["methodName"] === "string" && args["methodName"].trim() !== ""
+                  ? args["methodName"].trim()
+                  : undefined;
+              const search =
+                typeof args["search"] === "string" && args["search"].trim() !== ""
+                  ? args["search"].trim()
+                  : undefined;
+              if (cli.queryDoc) {
+                const res = await cli.queryDoc({
+                  namespace,
+                  ...(className ? { className } : {}),
+                  ...(methodName ? { methodName } : {}),
+                  ...(search ? { search } : {})
+                });
+                return JSON.stringify(res, null, 2);
+              }
+              if (!className) {
                 throw new Error("className 必须是非空字符串");
               }
               const res = await cli.queryApiDoc(className);
+              return JSON.stringify(res, null, 2);
+            }
+          }),
+
+          tools.register({
+            name: "eda_cli_mode",
+            description:
+              "查询或热切换嘉立创EDA专业版运行模式（OFFLINE / HALF_OFFLINE）。切换为 half_offline 可立即开启立创商城在线选型且不重启窗口。",
+            parameters: {
+              type: "object",
+              properties: {
+                action: {
+                  type: "string",
+                  enum: ["query", "switch"],
+                  description: "操作：query 查询当前模式（默认）或 switch 切换模式"
+                },
+                target: {
+                  type: "string",
+                  enum: ["offline", "half_offline"],
+                  description: "action='switch' 时的目标模式（half_offline 开启立创商城在线库）"
+                }
+              },
+              additionalProperties: false
+            },
+            execute: async (args) => {
+              const action = args["action"] === "switch" ? "switch" : "query";
+              if (action === "switch") {
+                const target = args["target"];
+                if (target !== "offline" && target !== "half_offline") {
+                  throw new Error("action='switch' 时必须提供 target='offline' 或 'half_offline'");
+                }
+                if (!cli.switchMode) {
+                  throw new Error("当前 CLI 服务不支持 mode switch");
+                }
+                return JSON.stringify(await cli.switchMode(target), null, 2);
+              }
+              if (!cli.queryMode) {
+                throw new Error("当前 CLI 服务不支持 mode query");
+              }
+              return JSON.stringify(await cli.queryMode(), null, 2);
+            }
+          }),
+
+          tools.register({
+            name: "eda_cli_functions",
+            description:
+              "调用 lceda-pro functions 列出当前客户端会话中全部已注册扩展及其命令空间索引（只读）。",
+            parameters: {
+              type: "object",
+              properties: {
+                projectDir: { type: "string", description: "可选：指定工程目录上下文" }
+              },
+              additionalProperties: false
+            },
+            execute: async (args) => {
+              if (!cli.listSessionFunctions) {
+                throw new Error("当前 CLI 服务不支持 listSessionFunctions");
+              }
+              const projectDir =
+                typeof args["projectDir"] === "string" && args["projectDir"].trim() !== ""
+                  ? args["projectDir"].trim()
+                  : undefined;
+              return JSON.stringify(await cli.listSessionFunctions(projectDir), null, 2);
+            }
+          }),
+
+          tools.register({
+            name: "eda_cli_server",
+            description:
+              "控制嘉立创EDA专业版桌面端与后台桥接服务：activate 唤起主窗口前置聚焦，stop 优雅关闭本地桥接服务（需 Build 模式）。",
+            parameters: {
+              type: "object",
+              properties: {
+                action: {
+                  type: "string",
+                  enum: ["activate", "stop"],
+                  description: "activate=唤起主窗口，stop=优雅关闭本地服务"
+                }
+              },
+              required: ["action"],
+              additionalProperties: false
+            },
+            execute: async (args) => {
+              if (!cli.controlServer) {
+                throw new Error("当前 CLI 服务不支持 controlServer");
+              }
+              const action = args["action"] === "stop" ? "stop" : "activate";
+              return JSON.stringify(await cli.controlServer(action), null, 2);
+            }
+          }),
+
+          tools.register({
+            name: "eda_cli_format_validate",
+            description:
+              "调用官方内置 lceda-pro format validate 逐行校验 .esch2 / .epcb2 / .epan2 文件的 JSON Schema、文档头与跨原子引用完整性（只读，打开编辑器前先验盘）。",
+            parameters: {
+              type: "object",
+              properties: {
+                filePath: {
+                  type: "string",
+                  description: "待校验的 .esch2 / .epcb2 / .epan2 文件相对路径"
+                },
+                lenient: {
+                  type: "boolean",
+                  description: "可选：将缺失必填字段降级为警告（默认 false）"
+                },
+                maxProblems: {
+                  type: "number",
+                  description: "可选：最多返回的问题条数（默认 30）"
+                }
+              },
+              required: ["filePath"],
+              additionalProperties: false
+            },
+            execute: async (args) => {
+              const filePath = args["filePath"];
+              if (typeof filePath !== "string" || filePath.trim() === "") {
+                throw new Error("filePath 必须是非空字符串");
+              }
+              if (!cli.validateFormatFile) {
+                throw new Error("当前 CLI 服务不支持 format validate");
+              }
+              const maxProblems =
+                typeof args["maxProblems"] === "number" && Number.isFinite(args["maxProblems"])
+                  ? args["maxProblems"]
+                  : 30;
+              const res = await cli.validateFormatFile(filePath.trim(), {
+                lenient: args["lenient"] === true,
+                maxProblems
+              });
               return JSON.stringify(res, null, 2);
             }
           }),

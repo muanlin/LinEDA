@@ -245,10 +245,21 @@ export interface DesignSchFlagSpec {
   readonly rotation?: number | undefined;
 }
 
+export interface DesignSchGroupBoxSpec {
+  readonly sheet?: string | undefined;
+  readonly title: string;
+  /** 左下角（或包围盒起点）X 坐标（原理图 10 mil 单位） */
+  readonly x: number;
+  /** 左下角（或包围盒起点）Y 坐标（原理图 10 mil 单位） */
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
 export interface DesignBoardSpec {
   readonly widthMm: number;
   readonly heightMm: number;
-  readonly layers?: 2 | 4 | undefined;
+  readonly layers?: 2 | 4 | 6 | 8 | undefined;
   readonly originXMil?: number | undefined;
   readonly originYMil?: number | undefined;
 }
@@ -309,6 +320,8 @@ export interface DesignSpec {
     readonly place: readonly DesignSchPlaceSpec[];
     readonly wires: readonly DesignSchWireSpec[];
     readonly flags?: readonly DesignSchFlagSpec[] | undefined;
+    /** 可选：原理图功能分区方框与标题文字（由官方 SCH_SourcePrimitiveRectangle + Text 绘制） */
+    readonly groups?: readonly DesignSchGroupBoxSpec[] | undefined;
     /** 为 true 时根据 nets 与引脚坐标自动生成无断路、无异网短路的原理图连线与电源/地/网络端口符号 */
     readonly autoWire?: boolean | undefined;
   };
@@ -493,6 +506,53 @@ export interface JlcCliApiDocResult {
   readonly content: string;
 }
 
+export interface JlcCliDocQueryOptions {
+  readonly namespace?: "api" | "format" | "external" | undefined;
+  readonly className?: string | undefined;
+  readonly methodName?: string | undefined;
+  readonly search?: string | undefined;
+}
+
+export interface JlcCliServerControlResult {
+  readonly ok: boolean;
+  readonly action: "activate" | "stop";
+  readonly message: string;
+}
+
+export interface JlcCliFunctionsResult {
+  readonly ok: boolean;
+  readonly extensions: readonly Readonly<Record<string, unknown>>[];
+  readonly raw?: unknown;
+  readonly message: string;
+}
+
+export interface JlcCliModeResult {
+  readonly ok: boolean;
+  readonly mode?: string | undefined;
+  readonly previous?: string | undefined;
+  readonly changed?: boolean | undefined;
+  readonly message: string;
+}
+
+export interface JlcCliFormatValidateProblem {
+  readonly severity: "error" | "warning" | "info";
+  readonly line?: number | undefined;
+  readonly recordId?: string | undefined;
+  readonly field?: string | undefined;
+  readonly message: string;
+  readonly hint?: string | undefined;
+}
+
+export interface JlcCliFormatValidateResult {
+  readonly ok: boolean;
+  readonly filePath: string;
+  readonly errorCount: number;
+  readonly warningCount: number;
+  readonly problems: readonly JlcCliFormatValidateProblem[];
+  readonly raw?: unknown;
+  readonly message: string;
+}
+
 export interface JlcCliService {
   doctor(options?: { readonly bootIfDisconnected?: boolean | undefined }): Promise<JlcCliDoctorReport>;
   openHeadlessSession(projectDir?: string): Promise<JlcCliSessionInfo>;
@@ -516,6 +576,25 @@ export interface JlcCliService {
   closeAllSessions(): Promise<number>;
   openVisiblePreview(projectDir: string): Promise<{ readonly ok: boolean; readonly sessionId?: string | undefined; readonly message: string }>;
   queryApiDoc(className: string): Promise<JlcCliApiDocResult>;
+  /** 渐进式查询官方 eda API 或 format 文档（支持 --class-name / --method-name / --search） */
+  queryDoc?(options: JlcCliDocQueryOptions): Promise<JlcCliApiDocResult>;
+  /** 查询当前客户端有效运行模式（ONLINE / OFFLINE / HALF_OFFLINE） */
+  queryMode?(): Promise<JlcCliModeResult>;
+  /** 热切换离线/半离线运行模式（立即生效并持久化至 config.json） */
+  switchMode?(target: "offline" | "half_offline"): Promise<JlcCliModeResult>;
+  /** 调用官方 lceda-pro format validate 校验 .esch2 / .epcb2 / .epan2 文件结构与引用完整性 */
+  validateFormatFile?(
+    filePath: string,
+    options?: {
+      readonly lenient?: boolean | undefined;
+      readonly noSchema?: boolean | undefined;
+      readonly maxProblems?: number | undefined;
+    }
+  ): Promise<JlcCliFormatValidateResult>;
+  /** 列出客户端会话中全部扩展命令空间索引（lceda-pro functions） */
+  listSessionFunctions?(projectDir?: string): Promise<JlcCliFunctionsResult>;
+  /** 唤起编辑器窗口（activate）或优雅关闭本地桥接服务（stop） */
+  controlServer?(action: "activate" | "stop"): Promise<JlcCliServerControlResult>;
 }
 
 export const JlcCliServiceKey = defineServiceKey<JlcCliService>("eda.cli");
@@ -580,6 +659,15 @@ export interface EdaLibraryBatchSearchEntry {
   readonly fromCache: boolean;
 }
 
+export interface EdaLibraryCbbItem {
+  readonly uuid: string;
+  readonly libraryUuid?: string | undefined;
+  readonly name: string;
+  readonly description?: string | undefined;
+  readonly classification?: string | undefined;
+  readonly raw?: Readonly<Record<string, unknown>> | undefined;
+}
+
 export interface EdaLibraryService {
   searchDevices(options: EdaLibrarySearchOptions): Promise<readonly EdaLibraryDeviceItem[]>;
   searchDevicesBatch?(
@@ -604,6 +692,14 @@ export interface EdaLibraryService {
     readonly name?: string | undefined;
     readonly subPartName?: string | undefined;
   }): EdaLibraryDeviceGeometry | undefined;
+  /** 搜索嘉立创官方复用电路模块库（LIB_Cbb.search） */
+  searchCbb?(options: {
+    readonly query: string;
+    readonly limit?: number | undefined;
+    readonly page?: number | undefined;
+  }): Promise<readonly EdaLibraryCbbItem[]>;
+  /** 读取单个复用电路模块详情（LIB_Cbb.get） */
+  getCbb?(cbbUuid: string, libraryUuid?: string): Promise<EdaLibraryCbbItem | undefined>;
   clearCache(): void;
 }
 
@@ -776,6 +872,23 @@ export interface EdaPcbViaRuleSpec {
   readonly outerDefaultMil?: number | undefined;
 }
 
+export interface EdaPcbDiffPairSpec {
+  readonly name: string;
+  readonly positiveNet: string;
+  readonly negativeNet: string;
+}
+
+export interface EdaPcbEqualLengthGroupSpec {
+  readonly name: string;
+  readonly nets: readonly string[];
+}
+
+export interface EdaPcbKeepoutRegionSpec {
+  readonly layers: readonly number[];
+  readonly kind: "track" | "copper" | "via" | "all";
+  readonly outlineMil: readonly [number, number, number, number];
+}
+
 export interface EdaPcbRulesConfigRequest {
   readonly action: "get" | "configure";
   readonly trackRules?: readonly EdaPcbTrackRuleSpec[] | undefined;
@@ -784,6 +897,12 @@ export interface EdaPcbRulesConfigRequest {
   readonly copperClearanceMil?: number | undefined;
   readonly boardEdgeClearanceMil?: number | undefined;
   readonly viaRule?: EdaPcbViaRuleSpec | undefined;
+  /** 可选：批量创建差分对（USB/ETH/MIPI/LVDS 等高速信号） */
+  readonly differentialPairs?: readonly EdaPcbDiffPairSpec[] | undefined;
+  /** 可选：批量创建等长网络组（DDR/SPI/SDIO 等总线） */
+  readonly equalLengthGroups?: readonly EdaPcbEqualLengthGroupSpec[] | undefined;
+  /** 可选：批量创建 PCB 禁布/挖空区（如功率电感下方、板载天线净空区） */
+  readonly keepoutRegions?: readonly EdaPcbKeepoutRegionSpec[] | undefined;
 }
 
 export interface EdaPcbRulesResult {
@@ -792,7 +911,74 @@ export interface EdaPcbRulesResult {
   readonly ruleConfigName?: string | undefined;
   readonly appliedTrackRules?: readonly string[] | undefined;
   readonly appliedCopperRules?: readonly string[] | undefined;
+  readonly appliedDiffPairs?: readonly string[] | undefined;
+  readonly appliedEqualLengthGroups?: readonly string[] | undefined;
+  readonly appliedKeepoutCount?: number | undefined;
   readonly summary: Readonly<Record<string, unknown>>;
+  readonly message: string;
+}
+
+export interface EdaPcbStackupRequest {
+  readonly action: "get" | "configure";
+  /** 目标铜箔层数（2 / 4 / 6 / 8 / 10 / 12），仅 configure 时有效 */
+  readonly copperLayers?: 2 | 4 | 6 | 8 | 10 | 12 | undefined;
+}
+
+export interface EdaPcbStackupResult {
+  readonly ok: boolean;
+  readonly action: "get" | "configure";
+  readonly copperLayerCount?: number | undefined;
+  readonly totalThickness?: number | undefined;
+  readonly unit?: string | undefined;
+  readonly layers: readonly Readonly<Record<string, unknown>>[];
+  readonly message: string;
+}
+
+export interface EdaPcbFanoutRequest {
+  /** 可选：按位号列表（如 ["U1"]）指定要扇出的器件；省略时自动选中全部细间距多引脚 IC（>=8 引脚） */
+  readonly refs?: readonly string[] | undefined;
+  readonly bgaFanoutDirect?: "45" | "90" | undefined;
+  readonly fanoutOuter2Rows?: boolean | undefined;
+  readonly trackWidthMil?: number | undefined;
+  readonly viaHoleMil?: number | undefined;
+  readonly viaOuterMil?: number | undefined;
+  readonly save?: boolean | undefined;
+}
+
+export interface EdaPcbFanoutResult {
+  readonly ok: boolean;
+  readonly accepted: boolean;
+  readonly jobId?: string | undefined;
+  readonly targetRefs: readonly string[];
+  readonly message: string;
+}
+
+export interface EdaPcbRatlinesResult {
+  readonly ok: boolean;
+  readonly total: number;
+  readonly hasMore: boolean;
+  readonly unroutedNets: readonly string[];
+  readonly netLengths?: Readonly<Record<string, number>> | undefined;
+  readonly items: readonly Readonly<Record<string, unknown>>[];
+  readonly message: string;
+}
+
+export interface EdaClientDfmIssue {
+  readonly rule: string;
+  readonly severity: "error" | "warning" | "info";
+  readonly message: string;
+  readonly net?: string | undefined;
+  readonly layer?: string | undefined;
+}
+
+export interface EdaClientDfmResult {
+  readonly ok: boolean;
+  readonly available: boolean;
+  readonly errorCount: number;
+  readonly warningCount: number;
+  readonly failedItems: number;
+  readonly issues: readonly EdaClientDfmIssue[];
+  readonly warnings: readonly string[];
   readonly message: string;
 }
 
@@ -812,11 +998,20 @@ export interface EdaAutoRouteResult {
 
 export interface EdaScreenshotOptions {
   readonly outDir: string;
-  readonly doc?: "sch" | "pcb" | "both" | undefined;
+  readonly doc?: "sch" | "pcb" | "both" | "pcb_2d" | "pcb_3d" | "all" | undefined;
+  /** 可选：局部区域高清放大坐标（原理图为 10 mil，PCB 为 mil） */
+  readonly region?: {
+    readonly minX: number;
+    readonly minY: number;
+    readonly maxX: number;
+    readonly maxY: number;
+  } | undefined;
+  /** 可选：pcb_3d / all 模式下的 3D 渲染视角列表（默认 ["top", "iso"]） */
+  readonly views3d?: readonly ("top" | "bottom" | "iso")[] | undefined;
 }
 
 export interface EdaScreenshotItem {
-  readonly kind: "sch" | "pcb";
+  readonly kind: "sch" | "pcb" | "pcb_2d" | "pcb_3d";
   readonly title: string;
   readonly filePath: string;
   readonly anchorSummary: string;
@@ -843,6 +1038,12 @@ export interface EdaManufactureExportOptions {
   readonly includeStep3d?: boolean | undefined;
   /** 是否同时导出嘉立创原生交互式 BOM (iBOM)（默认 false） */
   readonly includeIbom?: boolean | undefined;
+  /** 是否同时导出 Specctra DSN 自动布线交换文件（默认 false） */
+  readonly includeDsn?: boolean | undefined;
+  /** 是否同时导出 ODB++ 制造数据包（默认 false） */
+  readonly includeOdb?: boolean | undefined;
+  /** 是否同时导出 IPC-D-356A 电气测试网表文件（默认 false） */
+  readonly includeIpcD356A?: boolean | undefined;
 }
 
 export interface EdaManufactureExportResult {
@@ -852,11 +1053,177 @@ export interface EdaManufactureExportResult {
   readonly warnings: readonly string[];
 }
 
+export interface EdaSchComponentEditRequest {
+  readonly action: "replace" | "update";
+  readonly designator: string;
+  readonly pageName?: string | undefined;
+  /** action='replace' 时按立创 C 编号或精确器件名查找目标官方器件并原地替换（不丢坐标） */
+  readonly lcsc?: string | undefined;
+  readonly deviceName?: string | undefined;
+  /** action='update' 时平移/旋转/镜像/改位号 */
+  readonly x?: number | undefined;
+  readonly y?: number | undefined;
+  readonly rotation?: number | undefined;
+  readonly mirror?: boolean | undefined;
+  readonly newDesignator?: string | undefined;
+}
+
+export interface EdaSchComponentEditResult {
+  readonly ok: boolean;
+  readonly action: "replace" | "update";
+  readonly designator: string;
+  readonly primitiveId?: string | undefined;
+  readonly targetDevice?: string | undefined;
+  readonly message: string;
+}
+
+export interface EdaSchAutoLayoutRequest {
+  readonly action: "auto_layout" | "auto_routing" | "both" | "list_groups" | "transform_group";
+  readonly pageName?: string | undefined;
+  /** action='transform_group' 时的功能分组 ID 及平移/旋转参数 */
+  readonly groupId?: string | undefined;
+  readonly dx?: number | undefined;
+  readonly dy?: number | undefined;
+  readonly rotation?: number | undefined;
+  readonly save?: boolean | undefined;
+}
+
+export interface EdaSchAutoLayoutResult {
+  readonly ok: boolean;
+  readonly action: EdaSchAutoLayoutRequest["action"];
+  readonly groups?: readonly Readonly<Record<string, unknown>>[] | undefined;
+  readonly movedMembers?: number | undefined;
+  readonly message: string;
+}
+
+export interface EdaPcbAutoLayoutRequest {
+  readonly save?: boolean | undefined;
+  readonly timeoutMs?: number | undefined;
+}
+
+export interface EdaPcbAutoLayoutResult {
+  readonly ok: boolean;
+  readonly saved: boolean;
+  readonly jobId?: string | undefined;
+  readonly message: string;
+}
+
+export type EdaPcbTransactionOp =
+  | {
+      readonly op: "move_component";
+      readonly ref: string;
+      readonly xMil?: number | undefined;
+      readonly yMil?: number | undefined;
+      readonly angle?: number | undefined;
+      readonly layer?: "top" | "bottom" | undefined;
+    }
+  | {
+      readonly op: "add_track";
+      readonly net: string;
+      readonly layerId: number;
+      readonly startX: number;
+      readonly startY: number;
+      readonly endX: number;
+      readonly endY: number;
+      readonly widthMil: number;
+    }
+  | {
+      readonly op: "add_via";
+      readonly net: string;
+      readonly xMil: number;
+      readonly yMil: number;
+      readonly holeMil: number;
+      readonly diameterMil: number;
+    }
+  | {
+      readonly op: "clear_routing";
+    };
+
+export interface EdaPcbTransactionRequest {
+  readonly action: "execute" | "undo" | "redo";
+  readonly name?: string | undefined;
+  readonly operations?: readonly EdaPcbTransactionOp[] | undefined;
+  /** 若任一步骤失败是否自动调用 rollbackCommandGroup 原子回滚（默认 true） */
+  readonly rollbackOnError?: boolean | undefined;
+  readonly save?: boolean | undefined;
+}
+
+export interface EdaPcbTransactionResult {
+  readonly ok: boolean;
+  readonly action: "execute" | "undo" | "redo";
+  readonly groupId?: string | undefined;
+  readonly appliedCount: number;
+  readonly rolledBack: boolean;
+  readonly errors: readonly string[];
+  readonly message: string;
+}
+
+export interface EdaPcbExchangeImportRequest {
+  readonly format: "ses" | "route_json" | "layout_json";
+  readonly filePath: string;
+  readonly save?: boolean | undefined;
+}
+
+export interface EdaPcbExchangeImportResult {
+  readonly ok: boolean;
+  readonly format: "ses" | "route_json" | "layout_json";
+  readonly filePath: string;
+  readonly saved: boolean;
+  readonly message: string;
+}
+
 export interface EdaManufactureService {
   exportClientNetlist(projectDir: string): Promise<EdaClientNetlistResult>;
   runClientSchDrc(projectDir: string): Promise<EdaClientDrcResult>;
+  /** 运行官方客户端 PCB 详细 DRC（PCB_Drc.checkDetailed） */
+  runClientPcbDrc?(projectDir: string): Promise<EdaClientDrcResult>;
+  /** 运行官方嘉立创客户端 DFM 可制造性检查（PCB_Dfm.checkDfm） */
+  runClientDfm?(
+    projectDir: string,
+    options?: { readonly rules?: readonly string[] | undefined }
+  ): Promise<EdaClientDfmResult>;
+  /** 查询或配置 PCB 物理叠层与铜箔层数（2/4/6/8+ 层，基于 PCB_Layer） */
+  managePcbStackup?(
+    projectDir: string,
+    req: EdaPcbStackupRequest
+  ): Promise<EdaPcbStackupResult>;
   managePcbRules(projectDir: string, req: EdaPcbRulesConfigRequest): Promise<EdaPcbRulesResult>;
   createAndRebuildPour(projectDir: string, req: EdaCopperPourRequest): Promise<EdaCopperPourResult>;
+  /** 运行官方 PCB 批量扇出（PCB_Document.fanout + 作业状态等待） */
+  runClientFanout?(
+    projectDir: string,
+    req?: EdaPcbFanoutRequest
+  ): Promise<EdaPcbFanoutResult>;
+  /** 查询客户端实时未连飞线与指定网络走线长度（PCB_Document.getRatlines + PCB_Net.getNetLength） */
+  queryClientRatlines?(
+    projectDir: string,
+    options?: { readonly net?: string | undefined; readonly limit?: number | undefined }
+  ): Promise<EdaPcbRatlinesResult>;
+  /** 原理图器件原地替换（SCH_SourcePrimitiveComponent.replace）或移动/旋转/镜像（update） */
+  editSchComponent?(
+    projectDir: string,
+    req: EdaSchComponentEditRequest
+  ): Promise<EdaSchComponentEditResult>;
+  /** 原理图官方自动布局/自动布线与功能分组整体变换（SCH_Document + SCH_SourceDocument） */
+  runSchAutoLayout?(
+    projectDir: string,
+    req: EdaSchAutoLayoutRequest
+  ): Promise<EdaSchAutoLayoutResult>;
+  /** PCB 官方异步作业式自动布局（PCB_Document.startAutoLayout / autoLayout） */
+  runPcbAutoLayout?(
+    projectDir: string,
+    req?: EdaPcbAutoLayoutRequest
+  ): Promise<EdaPcbAutoLayoutResult>;
+  /** 基于官方 PCB_Document 命令组事务（begin/commit/rollback/undo/redo）的原子级 PCB 批量编辑 */
+  runPcbTransaction?(
+    projectDir: string,
+    req: EdaPcbTransactionRequest
+  ): Promise<EdaPcbTransactionResult>;
+  /** 导入外部专业布线/布局交换文件（Specctra SES / JRouter Route JSON / AutoLayout JSON） */
+  importPcbExchangeFile?(
+    projectDir: string,
+    req: EdaPcbExchangeImportRequest
+  ): Promise<EdaPcbExchangeImportResult>;
   runClientAutoRoute(
     projectDir: string,
     options?: {
