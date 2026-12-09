@@ -465,15 +465,20 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
         tools.register({
           name: "eda_export_mfg",
           description:
-            "导出制造交付包（离线审核 BOM CSV + 客户端原生 Gerber / BOM / 坐标文件 CPL，需 Build 模式与人工审批）。",
+            "导出嘉立创原生制造与图纸交付包（离线审核 BOM CSV + 客户端原生 Gerber / BOM / 坐标文件 CPL，及可选原理图 PDF/SVG、PCB 矢量 PDF、3D STEP 模型与交互式 iBOM，需 Build 模式与人工审批）。",
           parameters: {
             type: "object",
             properties: {
               projectDir: { type: "string", description: "工作区内的 .eprj3 工程目录相对路径" },
               outDir: { type: "string", description: "工作区内制造文件输出目录相对路径" },
-              includeGerber: { type: "boolean" },
-              includeBom: { type: "boolean" },
-              includeCpl: { type: "boolean" }
+              includeGerber: { type: "boolean", description: "导出原生制板 Gerber 压缩包（默认 true）" },
+              includeBom: { type: "boolean", description: "导出原生 BOM + 离线审核 BOM（默认 true）" },
+              includeCpl: { type: "boolean", description: "导出原生 SMT 坐标文件 CPL（默认 true）" },
+              includeSchPdf: { type: "boolean", description: "导出原生原理图 PDF 文档（默认 false）" },
+              includeSchSvg: { type: "boolean", description: "导出原生原理图矢量 SVG（默认 false）" },
+              includePcbPdf: { type: "boolean", description: "导出原生 PCB 矢量/装配图 PDF（默认 false）" },
+              includeStep3d: { type: "boolean", description: "导出原生 PCB 3D STEP 模型文件（默认 false）" },
+              includeIbom: { type: "boolean", description: "导出原生交互式 BOM (iBOM)（默认 false）" }
             },
             required: ["projectDir", "outDir"],
             additionalProperties: false
@@ -483,7 +488,12 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               outDir: reqStr(args, "outDir"),
               ...(typeof args["includeGerber"] === "boolean" ? { includeGerber: args["includeGerber"] } : {}),
               ...(typeof args["includeBom"] === "boolean" ? { includeBom: args["includeBom"] } : {}),
-              ...(typeof args["includeCpl"] === "boolean" ? { includeCpl: args["includeCpl"] } : {})
+              ...(typeof args["includeCpl"] === "boolean" ? { includeCpl: args["includeCpl"] } : {}),
+              ...(typeof args["includeSchPdf"] === "boolean" ? { includeSchPdf: args["includeSchPdf"] } : {}),
+              ...(typeof args["includeSchSvg"] === "boolean" ? { includeSchSvg: args["includeSchSvg"] } : {}),
+              ...(typeof args["includePcbPdf"] === "boolean" ? { includePcbPdf: args["includePcbPdf"] } : {}),
+              ...(typeof args["includeStep3d"] === "boolean" ? { includeStep3d: args["includeStep3d"] } : {}),
+              ...(typeof args["includeIbom"] === "boolean" ? { includeIbom: args["includeIbom"] } : {})
             });
             return JSON.stringify(res);
           }

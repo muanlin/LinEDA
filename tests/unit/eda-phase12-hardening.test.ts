@@ -28,7 +28,7 @@ import type {
 import { ModeServiceKey, PolicyServiceKey, ToolExecutorKey } from "../../src/sdk.ts";
 import { PluginRuntime } from "../../src/runtime/plugin-runtime.ts";
 import { createJlcCliService } from "../../src/eda/cli/session-pool.ts";
-import { createEdaLibraryService, rankAndFilterLibraryItems } from "../../src/eda/cli/library.ts";
+import { createEdaLibraryService, isOfficialLcscId, rankAndFilterLibraryItems } from "../../src/eda/cli/library.ts";
 import { instantiateDesignInClient } from "../../src/eda/cli/instantiator.ts";
 import {
   buildClientSkeletonProject,
@@ -922,5 +922,263 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
     const l010Targets = lintFindings.filter((f) => f.code === "L010").flatMap((f) => f.objects ?? []);
     assert.ok(l010Targets.includes("L1"), "竖直摆放的功率电感 L1 必须继续触发 L010");
     assert.ok(!l010Targets.includes("LED1"), "竖直摆放的 LED1 绝不可被 L010 误报为功率电感");
+  });
+
+  it("11. 器件库升级：剔除 C99xxxxxxx 伪编号、优先基础库+3D模型、批查接入 batchSearchDevices({uid:'lcsc'}) 与 lib_Footprint.get", async () => {
+    assert.equal(isOfficialLcscId("C48567"), true);
+    assert.equal(isOfficialLcscId("C25804"), true);
+    assert.equal(isOfficialLcscId("C9900012345"), false, "社区伪编号 C99xxxxxxx 必须判定为非官方立创编号");
+    assert.equal(isOfficialLcscId("C9912345"), false);
+
+    const ranked = rankAndFilterLibraryItems(
+      [
+        {
+          uuid: "pseudo",
+          libraryUuid: "sys",
+          name: "10k 0603",
+          supplierId: "C990008888",
+          symbolUuid: "s1",
+          footprintUuid: "f1",
+          footprintName: "R0603"
+        },
+        {
+          uuid: "ext-no3d",
+          libraryUuid: "sys",
+          name: "10k 0603",
+          supplierId: "C25804",
+          symbolUuid: "s2",
+          footprintUuid: "f2",
+          footprintName: "R0603",
+          isBasic: false,
+          has3DModel: false
+        },
+        {
+          uuid: "basic-3d",
+          libraryUuid: "sys",
+          name: "10k 0603",
+          supplierId: "C25805",
+          symbolUuid: "s3",
+          footprintUuid: "f3",
+          footprintName: "R0603",
+          isBasic: true,
+          has3DModel: true,
+          model3dName: "R0603_3D"
+        }
+      ],
+      { query: "10k 0603", requireLcsc: true, limit: 4 }
+    );
+    assert.equal(ranked.length, 2, "requireLcsc=true 时应自动剔除 C99xxxxxxx 社区伪编号");
+    assert.equal(ranked[0]?.uuid, "basic-3d", "基础库 + 3D 模型器件应排在第一位");
+
+    let sawBatchSearchApi = false;
+    let sawFootprintGet3d = false;
+    let capturedSearchArgs: Record<string, unknown> | undefined;
+    const mockCli: JlcCliService = {
+      doctor: async () => ({
+        ok: true,
+        connected: true,
+        cliPath: "mock",
+        minRequiredVersion: "4.1.94",
+        versionSatisfied: true,
+        message: "ok"
+      }),
+      openHeadlessSession: async () => ({ sessionId: "l1", headless: true, openedAt: Date.now() }),
+      attachOrOpenVisibleSession: async () => ({ sessionId: "v1", headless: false, openedAt: Date.now() }),
+      invokeSession: async (_sid, code, opts) => {
+        if (code.includes("batchSearchDevices") && code.includes("uid: 'lcsc'") && opts?.args?.["searchQueries"]) {
+          sawBatchSearchApi = true;
+          capturedSearchArgs = opts.args;
+          return {
+            ok: true,
+            value: [
+              [
+                {
+                  uuid: "dev-basic",
+                  libraryUuid: "sys",
+                  name: "RC0603FR-0710KL",
+                  supplierId: "C25804",
+                  designator: "R?",
+                  symbolUuid: "sym-r",
+                  symbolName: "RES",
+                  footprintUuid: "fp-r0603",
+                  footprintName: "R0603",
+                  isBasic: true,
+                  has3DModel: true,
+                  model3dName: "R0603_STEP",
+                  manufacturer: "YAGEO"
+                }
+              ]
+            ]
+          };
+        }
+        if (code.includes("lib_Footprint.get(")) {
+          sawFootprintGet3d = true;
+          return {
+            ok: true,
+            value: {
+              device: {
+                uuid: "dev-basic",
+                libraryUuid: "sys",
+                name: "RC0603FR-0710KL",
+                supplierId: "C25804",
+                symbolUuid: "sym-r",
+                footprintUuid: "fp-r0603",
+                footprintName: "R0603",
+                has3DModel: true,
+                model3dName: "R0603_STEP",
+                model3dUuid: "m3d-001",
+                isBasic: true
+              },
+              symbol: { pins: [{ number: "1", name: "1", x: -20, y: 0 }, { number: "2", name: "2", x: 20, y: 0 }] },
+              footprint: { pads: [{ number: "1", x: -30, y: 0, width: 30, height: 35 }, { number: "2", x: 30, y: 0, width: 30, height: 35 }] }
+            }
+          };
+        }
+        return { ok: true, value: [] };
+      },
+      closeSession: async () => {},
+      withHeadlessSession: async (_d, fn) => fn({ sessionId: "l1", headless: true, openedAt: Date.now() }),
+      listActiveSessions: () => [],
+      listRemoteSessions: async () => [],
+      isLiveWatchEnabled: () => false,
+      setLiveWatch: () => {},
+      closeAllSessions: async () => 0,
+      openVisiblePreview: async () => ({ ok: true, message: "ok" }),
+      queryApiDoc: async (c) => ({ ok: true, className: c, content: "" })
+    };
+
+    const lib = createEdaLibraryService(mockCli);
+    const batchRes = await lib.searchDevicesBatch!([{ query: "10k 0603", preferBasic: true, limit: 4 }]);
+    assert.equal(sawBatchSearchApi, true, "批量检索应走官方 batchSearchDevices({ uid: 'lcsc' }) 路径");
+    const sq = capturedSearchArgs?.["searchQueries"] as Array<Record<string, unknown>> | undefined;
+    assert.equal(sq?.[0]?.["preferBasic"], true);
+    assert.equal(batchRes[0]?.items[0]?.isBasic, true);
+    assert.equal(batchRes[0]?.items[0]?.has3DModel, true);
+
+    const geom = await lib.resolveDeviceGeometry({ lcsc: "C25804" });
+    assert.equal(sawFootprintGet3d, true, "resolveDeviceGeometry 应调用 lib_Footprint.get 检查 model3D");
+    assert.equal(geom.device.has3DModel, true);
+    assert.equal(geom.device.model3dName, "R0603_STEP");
+    assert.equal(geom.device.model3dUuid, "m3d-001");
+  });
+
+  it("12. eda_export_mfg 支持原生原理图 PDF/SVG、PCB 矢量 PDF、3D STEP 与 iBOM 导出落盘", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lineda-native-exp-"));
+    try {
+      const spec: DesignSpec = {
+        projectName: "NativeExpTest",
+        board: { widthMm: 30, heightMm: 20, layers: 2 },
+        components: [{ ref: "R1", value: "10k", symbol: "RES", footprint: "R0603" }],
+        nets: { SIG: ["R1.1"], GND: ["R1.2"] },
+        sch: { place: [{ ref: "R1", x: 100, y: 200 }], wires: [], flags: [] },
+        pcb: { place: [{ ref: "R1", xMil: 500, yMil: 400 }], tracks: [], vias: [] }
+      };
+      await buildEprj3Project(dir, spec, { projectDir: "NativeExpTest", overwrite: true });
+
+      let capturedCode = "";
+      let capturedArgs: Record<string, unknown> | undefined;
+      const mockCli: JlcCliService = {
+        doctor: async () => ({
+          ok: true,
+          connected: true,
+          cliPath: "mock",
+          minRequiredVersion: "4.1.94",
+          versionSatisfied: true,
+          message: "ok"
+        }),
+        openHeadlessSession: async () => ({ sessionId: "e1", headless: true, openedAt: Date.now() }),
+        attachOrOpenVisibleSession: async () => ({ sessionId: "v1", headless: false, openedAt: Date.now() }),
+        invokeSession: async (_sid, code, opts) => {
+          capturedCode = code;
+          capturedArgs = opts?.args;
+          return {
+            ok: true,
+            value: {
+              items: [
+                { key: "gerber", filename: "gerber.zip", base64: Buffer.from("PK\x03\x04g").toString("base64") },
+                { key: "pcbPdf", filename: "pcb_layout.pdf", base64: Buffer.from("%PDF-1.4 pcb").toString("base64") },
+                { key: "step3d", filename: "board_3d.step", base64: Buffer.from("ISO-10303-21;").toString("base64") },
+                { key: "ibom", filename: "ibom.html", base64: Buffer.from("<html>ibom</html>").toString("base64") },
+                { key: "schPdf", filename: "schematic.pdf", base64: Buffer.from("%PDF-1.4 sch").toString("base64") },
+                { key: "schSvg", filename: "schematic_svg.svg", base64: Buffer.from("<svg/>").toString("base64") }
+              ],
+              errors: []
+            }
+          };
+        },
+        closeSession: async () => {},
+        withHeadlessSession: async (_d, fn) => fn({ sessionId: "e1", headless: true, openedAt: Date.now() }),
+        listActiveSessions: () => [],
+        listRemoteSessions: async () => [],
+        isLiveWatchEnabled: () => false,
+        setLiveWatch: () => {},
+        closeAllSessions: async () => 0,
+        openVisiblePreview: async () => ({ ok: true, message: "ok" }),
+        queryApiDoc: async (c) => ({ ok: true, className: c, content: "" })
+      };
+
+      const eprj3 = createEprj3EngineService(dir);
+      const mfg = createEdaManufactureService(dir, mockCli, eprj3);
+      const res = await mfg.exportManufacturingPackage("NativeExpTest", {
+        outDir: "all-out",
+        includeGerber: true,
+        includeBom: false,
+        includeCpl: false,
+        includePcbPdf: true,
+        includeStep3d: true,
+        includeIbom: true,
+        includeSchPdf: true,
+        includeSchSvg: true
+      });
+
+      assert.equal(res.ok, true);
+      assert.ok(capturedCode.includes("getPdfFile"));
+      assert.ok(capturedCode.includes("get3DFile"));
+      assert.ok(capturedCode.includes("getInteractiveBomFile"));
+      assert.ok(capturedCode.includes("getExportDocumentFile"));
+      assert.ok(capturedCode.includes("getSvgFile"));
+      assert.equal(capturedArgs?.["includePcbPdf"], true);
+      assert.equal(capturedArgs?.["includeStep3d"], true);
+      assert.equal(capturedArgs?.["includeSchPdf"], true);
+      for (const f of ["gerber.zip", "pcb_layout.pdf", "board_3d.step", "ibom.html", "schematic.pdf", "schematic_svg.svg"]) {
+        assert.equal(existsSync(join(dir, "all-out", f)), true, `期望落盘文件 ${f}`);
+      }
+
+      // 验证超过单次 IPC 8MB 上限的大文件（如 3D STEP / iBOM）经 chunkId 自动分片拉取并完整落盘
+      const bigPayload = Buffer.from("ISO-10303-21;CHUNKED-STEP-BODY-END;").toString("base64");
+      const chunkCalls: number[] = [];
+      const chunkCli: JlcCliService = {
+        ...mockCli,
+        invokeSession: async (_sid, code, opts) => {
+          if (code.includes("__LINEDA_MFG_CHUNKS__") && opts?.args?.["chunkId"]) {
+            const off = Number(opts.args["offset"] ?? 0);
+            const len = Number(opts.args["length"] ?? 4_000_000);
+            chunkCalls.push(off);
+            return { ok: true, value: { slice: bigPayload.slice(off, off + len), totalLength: bigPayload.length } };
+          }
+          return {
+            ok: true,
+            value: {
+              items: [{ key: "step3d", filename: "board_3d.step", chunkId: "mfg_chunk_1", totalLength: bigPayload.length }],
+              errors: []
+            }
+          };
+        }
+      };
+      const mfgChunk = createEdaManufactureService(dir, chunkCli, eprj3);
+      const resChunk = await mfgChunk.exportManufacturingPackage("NativeExpTest", {
+        outDir: "chunk-out",
+        includeGerber: false,
+        includeBom: false,
+        includeCpl: false,
+        includeStep3d: true
+      });
+      assert.equal(resChunk.ok, true);
+      assert.ok(chunkCalls.length >= 1, "chunkId 项目必须通过分片脚本拉取");
+      const chunkText = await readFile(join(dir, "chunk-out", "board_3d.step"), "utf-8");
+      assert.equal(chunkText, "ISO-10303-21;CHUNKED-STEP-BODY-END;");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

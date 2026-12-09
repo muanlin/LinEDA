@@ -848,18 +848,24 @@ const { pageIndex } = __CLI__.args;
 const pages = await waitList(() => eda.dmt_Schematic.getAllSchematicPagesInfo());
 const p = pages[pageIndex || 0];
 if (!p) throw new Error("未找到目标原理图页 (index=" + String(pageIndex || 0) + ")");
-const tabId = await eda.dmt_EditorControl.openDocument(p.uuid);
-await new Promise((r) => setTimeout(r, 1200));
+const tabId = await openAndActivateDoc(p.uuid, 1);
+if (eda.sch_Document && typeof eda.sch_Document.waitForAllDocsConsistent === "function") {
+  await eda.sch_Document.waitForAllDocsConsistent().catch(() => {});
+}
+await new Promise((r) => setTimeout(r, 700));
 let imgData = null;
 try {
-  const png = await eda.sch_ManufactureData.getPngFile(p.name || "sheet");
+  let png = await eda.sch_ManufactureData.getPngFile(p.name || "sheet", { width: 2400 }).catch(() => null);
+  if (!png) {
+    png = await eda.sch_ManufactureData.getPngFile(p.name || "sheet").catch(() => null);
+  }
   const isZip = png && typeof png === "object" && (String(png.type || "").includes("zip") || String(png.name || "").endsWith(".zip"));
   if (png && !isZip) {
     imgData = await toBase64(png);
   }
 } catch {}
 if (!imgData) {
-  const fallback = await eda.dmt_EditorControl.getCurrentRenderedAreaImage(tabId).catch(() => null);
+  const fallback = await eda.dmt_EditorControl.getCurrentRenderedAreaImage(typeof tabId === "string" ? tabId : undefined).catch(() => null);
   imgData = await toBase64(fallback);
 }
 return { captured: [{ kind: "sch", title: p.name || "sheet", base64: imgData }] };
@@ -871,13 +877,13 @@ ${TO_BASE64_HELPER}
 const pcbs = await waitList(() => eda.dmt_Pcb.getAllPcbsInfo());
 if (!pcbs.length) throw new Error("工程中未找到 PCB 文档");
 const b = pcbs[0];
-const tabId = await eda.dmt_EditorControl.openDocument(b.uuid);
-await new Promise((r) => setTimeout(r, 1200));
+const tabId = await openAndActivateDoc(b.uuid, 3);
+await new Promise((r) => setTimeout(r, 800));
 if (eda.pcb_Document && typeof eda.pcb_Document.zoomToBoardOutline === "function") {
   await eda.pcb_Document.zoomToBoardOutline().catch(() => {});
 }
-await new Promise((r) => setTimeout(r, 900));
-const img = await eda.dmt_EditorControl.getCurrentRenderedAreaImage(tabId).catch(() => null);
+await new Promise((r) => setTimeout(r, 700));
+const img = await eda.dmt_EditorControl.getCurrentRenderedAreaImage(typeof tabId === "string" ? tabId : undefined).catch(() => null);
 const imgData = await toBase64(img);
 return { captured: [{ kind: "pcb", title: b.name || "pcb", base64: imgData }] };
 `;
@@ -885,15 +891,22 @@ return { captured: [{ kind: "pcb", title: b.name || "pcb", base64: imgData }] };
 const CLIENT_EXPORT_MFG_SCRIPT = `
 ${WAIT_LIST_HELPER}
 ${TO_BASE64_HELPER}
-const pcbs = await waitList(() => eda.dmt_Pcb.getAllPcbsInfo());
-if (pcbs.length === 0) {
-  throw new Error("工程中未找到 PCB 文档");
-}
-await openAndActivateDoc(pcbs[0].uuid, 3);
-await new Promise((r) => setTimeout(r, 800));
-const { includeGerber, includeBom, includeCpl } = __CLI__.args;
+const {
+  includeGerber,
+  includeBom,
+  includeCpl,
+  includeSchPdf,
+  includeSchSvg,
+  includePcbPdf,
+  includeStep3d,
+  includeIbom
+} = __CLI__.args;
 const items = [];
 const errors = [];
+const INLINE_BUDGET = 4_500_000;
+let inlineUsed = 0;
+const chunkStore = (globalThis.__LINEDA_MFG_CHUNKS__ = globalThis.__LINEDA_MFG_CHUNKS__ || {});
+let chunkSeq = 0;
 
 const captureFile = async (key, defaultFilename, fn) => {
   try {
@@ -908,34 +921,96 @@ const captureFile = async (key, defaultFilename, fn) => {
     const filename = ext && !defaultFilename.endsWith(ext)
       ? defaultFilename.replace(/\\.[^.]+$/, "") + ext
       : defaultFilename;
-    items.push({ key, filename, base64 });
+    if (inlineUsed + base64.length <= INLINE_BUDGET) {
+      inlineUsed += base64.length;
+      items.push({ key, filename, base64 });
+    } else {
+      chunkSeq += 1;
+      const chunkId = "mfg_" + Date.now() + "_" + chunkSeq;
+      chunkStore[chunkId] = base64;
+      items.push({ key, filename, chunkId, totalLength: base64.length });
+    }
   } catch (e) {
     errors.push(key + ": " + String((e && e.message) || e));
   }
 };
 
-if (includeGerber && eda.pcb_ManufactureData && typeof eda.pcb_ManufactureData.getGerberFile === "function") {
-  await captureFile("gerber", "gerber.zip", () => eda.pcb_ManufactureData.getGerberFile("gerber"));
+const needPcb = Boolean(includeGerber || includeBom || includeCpl || includePcbPdf || includeStep3d || includeIbom);
+if (needPcb) {
+  const pcbs = await waitList(() => eda.dmt_Pcb.getAllPcbsInfo());
+  if (pcbs.length === 0) {
+    errors.push("pcb: 工程中未找到 PCB 文档");
+  } else {
+    await openAndActivateDoc(pcbs[0].uuid, 3);
+    await new Promise((r) => setTimeout(r, 800));
+    if (includeGerber && eda.pcb_ManufactureData && typeof eda.pcb_ManufactureData.getGerberFile === "function") {
+      await captureFile("gerber", "gerber.zip", () => eda.pcb_ManufactureData.getGerberFile("gerber"));
+    }
+    if (includeBom && eda.pcb_ManufactureData && typeof eda.pcb_ManufactureData.getBomFile === "function") {
+      await captureFile("bom", "bom.csv", async () => {
+        try {
+          const csvFile = await eda.pcb_ManufactureData.getBomFile("bom", "csv");
+          if (csvFile) return csvFile;
+        } catch {}
+        return eda.pcb_ManufactureData.getBomFile("bom", "xlsx");
+      });
+    }
+    if (includeCpl && eda.pcb_ManufactureData && typeof eda.pcb_ManufactureData.getPickAndPlaceFile === "function") {
+      await captureFile("cpl", "cpl.csv", async () => {
+        try {
+          const csvFile = await eda.pcb_ManufactureData.getPickAndPlaceFile("cpl", "csv");
+          if (csvFile) return csvFile;
+        } catch {}
+        return eda.pcb_ManufactureData.getPickAndPlaceFile("cpl", "xlsx");
+      });
+    }
+    if (includePcbPdf && eda.pcb_ManufactureData && typeof eda.pcb_ManufactureData.getPdfFile === "function") {
+      await captureFile("pcbPdf", "pcb_layout.pdf", () => eda.pcb_ManufactureData.getPdfFile("pcb_layout", "paged"));
+    }
+    if (includeStep3d && eda.pcb_ManufactureData && typeof eda.pcb_ManufactureData.get3DFile === "function") {
+      await captureFile("step3d", "board_3d.step", () => eda.pcb_ManufactureData.get3DFile("board_3d", "step"));
+    }
+    if (includeIbom && eda.pcb_ManufactureData && typeof eda.pcb_ManufactureData.getInteractiveBomFile === "function") {
+      await captureFile("ibom", "ibom.html", () => eda.pcb_ManufactureData.getInteractiveBomFile("ibom"));
+    }
+  }
 }
-if (includeBom && eda.pcb_ManufactureData && typeof eda.pcb_ManufactureData.getBomFile === "function") {
-  await captureFile("bom", "bom.csv", async () => {
-    try {
-      const csvFile = await eda.pcb_ManufactureData.getBomFile("bom", "csv");
-      if (csvFile) return csvFile;
-    } catch {}
-    return eda.pcb_ManufactureData.getBomFile("bom", "xlsx");
-  });
-}
-if (includeCpl && eda.pcb_ManufactureData && typeof eda.pcb_ManufactureData.getPickAndPlaceFile === "function") {
-  await captureFile("cpl", "cpl.csv", async () => {
-    try {
-      const csvFile = await eda.pcb_ManufactureData.getPickAndPlaceFile("cpl", "csv");
-      if (csvFile) return csvFile;
-    } catch {}
-    return eda.pcb_ManufactureData.getPickAndPlaceFile("cpl", "xlsx");
-  });
+
+const needSch = Boolean(includeSchPdf || includeSchSvg);
+if (needSch) {
+  const pages = await waitList(() => eda.dmt_Schematic.getAllSchematicPagesInfo());
+  if (pages.length === 0) {
+    errors.push("sch: 工程中未找到原理图页");
+  } else {
+    await openAndActivateDoc(pages[0].uuid, 1);
+    if (eda.sch_Document && typeof eda.sch_Document.waitForAllDocsConsistent === "function") {
+      await eda.sch_Document.waitForAllDocsConsistent().catch(() => {});
+    }
+    await new Promise((r) => setTimeout(r, 600));
+    if (includeSchPdf && eda.sch_ManufactureData && typeof eda.sch_ManufactureData.getExportDocumentFile === "function") {
+      await captureFile("schPdf", "schematic.pdf", () =>
+        eda.sch_ManufactureData.getExportDocumentFile("schematic", "PDF", undefined, "All Schematic")
+      );
+    }
+    if (includeSchSvg && eda.sch_ManufactureData && typeof eda.sch_ManufactureData.getSvgFile === "function") {
+      await captureFile("schSvg", "schematic_svg.svg", () =>
+        eda.sch_ManufactureData.getSvgFile("schematic_svg")
+      );
+    }
+  }
 }
 return { items, errors };
+`;
+
+const CLIENT_READ_EXPORT_CHUNK_SCRIPT = `
+const { chunkId, offset, length, release } = __CLI__.args;
+const store = globalThis.__LINEDA_MFG_CHUNKS__ || {};
+const data = typeof store[chunkId] === "string" ? store[chunkId] : "";
+const slice = data.slice(offset || 0, (offset || 0) + (length || 4_000_000));
+if (release) {
+  delete store[chunkId];
+}
+return { slice, totalLength: data.length };
 `;
 
 function csvEscape(val: string): string {
@@ -1611,6 +1686,11 @@ export function createEdaManufactureService(
       const includeGerber = options.includeGerber !== false;
       const includeBom = options.includeBom !== false;
       const includeCpl = options.includeCpl !== false;
+      const includeSchPdf = options.includeSchPdf === true;
+      const includeSchSvg = options.includeSchSvg === true;
+      const includePcbPdf = options.includePcbPdf === true;
+      const includeStep3d = options.includeStep3d === true;
+      const includeIbom = options.includeIbom === true;
 
       const safeOutDir = await resolveSafeWritePath(workspaceRoot, options.outDir);
       await mkdir(safeOutDir, { recursive: true });
@@ -1643,16 +1723,55 @@ export function createEdaManufactureService(
         exportedFiles.push(bomPath);
       }
 
-      // 2. 经客户端无头会话触发原生 Gerber / BOM / CPL 导出并将返回的 File 数据真实解码落盘
+      // 2. 经客户端无头会话触发原生 Gerber / BOM / CPL / SCH PDF / SCH SVG / PCB PDF / 3D STEP / iBOM 导出并将 File 数据解码落盘
+      //    超过 4.5MB 的大文件（如 3D STEP 模型）自动在同一会话内分片拉取，规避客户端 8MB 单次 invoke 返回上限
       const cliVal = await runIsolatedHeadless(cli, projectDir, async (sess) => {
         const res = await cli.invokeSession(sess.sessionId, CLIENT_EXPORT_MFG_SCRIPT, {
-          args: { includeGerber, includeBom, includeCpl, outDir: safeOutDir },
-          timeoutMs: 180_000
+          args: {
+            includeGerber,
+            includeBom,
+            includeCpl,
+            includeSchPdf,
+            includeSchSvg,
+            includePcbPdf,
+            includeStep3d,
+            includeIbom,
+            outDir: safeOutDir
+          },
+          timeoutMs: 240_000
         });
         if (!res.ok) {
           throw new Error(`客户端制造文件导出失败: ${res.error?.message ?? "未知错误"}`);
         }
-        return res.value;
+        const val = res.value;
+        if (isRecord(val) && Array.isArray(val["items"])) {
+          const CHUNK_SIZE = 4_000_000;
+          const hydratedItems: unknown[] = [];
+          for (const rawItem of val["items"]) {
+            if (!isRecord(rawItem)) continue;
+            const chunkId = typeof rawItem["chunkId"] === "string" ? rawItem["chunkId"] : undefined;
+            const totalLength = typeof rawItem["totalLength"] === "number" ? rawItem["totalLength"] : 0;
+            if (chunkId && totalLength > 0) {
+              const parts: string[] = [];
+              for (let offset = 0; offset < totalLength; offset += CHUNK_SIZE) {
+                const isLast = offset + CHUNK_SIZE >= totalLength;
+                const cRes = await cli.invokeSession(sess.sessionId, CLIENT_READ_EXPORT_CHUNK_SCRIPT, {
+                  args: { chunkId, offset, length: CHUNK_SIZE, release: isLast },
+                  timeoutMs: 60_000
+                });
+                if (!cRes.ok || !isRecord(cRes.value) || typeof cRes.value["slice"] !== "string") {
+                  break;
+                }
+                parts.push(cRes.value["slice"]);
+              }
+              hydratedItems.push({ ...rawItem, base64: parts.join("") });
+            } else {
+              hydratedItems.push(rawItem);
+            }
+          }
+          return { ...val, items: hydratedItems };
+        }
+        return val;
       });
 
       let clientFilesWritten = 0;
@@ -1693,7 +1812,14 @@ export function createEdaManufactureService(
       }
 
       const requestedClientCount =
-        (includeGerber ? 1 : 0) + (includeBom ? 1 : 0) + (includeCpl ? 1 : 0);
+        (includeGerber ? 1 : 0) +
+        (includeBom ? 1 : 0) +
+        (includeCpl ? 1 : 0) +
+        (includeSchPdf ? 1 : 0) +
+        (includeSchSvg ? 1 : 0) +
+        (includePcbPdf ? 1 : 0) +
+        (includeStep3d ? 1 : 0) +
+        (includeIbom ? 1 : 0);
       if (requestedClientCount > 0 && clientFilesWritten === 0) {
         warnings.push(
           "客户端原生制造文件（Gerber/BOM/CPL）未能成功落盘，请检查上方客户端错误明细并在嘉立创EDA专业版中人工导出。"

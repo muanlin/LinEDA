@@ -65,24 +65,61 @@ function parseBBox(raw: unknown): BoundingBox2D | undefined {
 function normalizeDeviceItem(raw: unknown): EdaLibraryDeviceItem | null {
   if (!isRecord(raw)) return null;
   const uuid = readStr(raw, "uuid");
-  const name = readStr(raw, "name");
+  const name = readStr(raw, "name") ?? readStr(raw, "displayTitle") ?? readStr(raw, "title");
   if (!uuid || !name) return null;
 
   const libraryUuid = readStr(raw, "libraryUuid") ?? "system";
-  const other = isRecord(raw["otherProperty"]) ? raw["otherProperty"] : undefined;
+  const other = isRecord(raw["otherProperty"])
+    ? raw["otherProperty"]
+    : isRecord(raw["attributes"])
+      ? raw["attributes"]
+      : undefined;
   const symbolObj = isRecord(raw["symbol"]) ? raw["symbol"] : undefined;
   const fpObj = isRecord(raw["footprint"]) ? raw["footprint"] : undefined;
+  const model3dObj = isRecord(raw["model3D"])
+    ? raw["model3D"]
+    : isRecord(raw["model3d"])
+      ? raw["model3d"]
+      : undefined;
 
   const supplierId =
     readStr(raw, "supplierId") ??
-    (other ? readStr(other, "Supplier Part") : undefined);
+    (other ? readStr(other, "Supplier Part") ?? readStr(other, "LCSC Part") : undefined);
   const designatorPrefix =
     readStr(raw, "designator") ??
     (other ? readStr(other, "Designator") : undefined);
   const symbolUuid = readStr(raw, "symbolUuid") ?? (symbolObj ? readStr(symbolObj, "uuid") : undefined);
-  const symbolName = readStr(raw, "symbolName") ?? (symbolObj ? readStr(symbolObj, "name") : undefined);
+  const symbolName =
+    readStr(raw, "symbolName") ??
+    (symbolObj ? readStr(symbolObj, "name") ?? readStr(symbolObj, "displayTitle") ?? readStr(symbolObj, "title") : undefined);
   const footprintUuid = readStr(raw, "footprintUuid") ?? (fpObj ? readStr(fpObj, "uuid") : undefined);
-  const footprintName = readStr(raw, "footprintName") ?? (fpObj ? readStr(fpObj, "name") : undefined);
+  const footprintName =
+    readStr(raw, "footprintName") ??
+    (fpObj ? readStr(fpObj, "name") ?? readStr(fpObj, "displayTitle") ?? readStr(fpObj, "title") : undefined);
+  const model3dUuid = readStr(raw, "model3dUuid") ?? (model3dObj ? readStr(model3dObj, "uuid") : undefined);
+  const model3dName =
+    readStr(raw, "model3dName") ??
+    (model3dObj ? readStr(model3dObj, "name") : undefined) ??
+    (other ? readStr(other, "3D Model") ?? readStr(other, "3D Model Title") : undefined);
+  const has3DModel =
+    typeof raw["has3DModel"] === "boolean"
+      ? raw["has3DModel"]
+      : Boolean(model3dUuid || (model3dName && model3dName !== "-" && model3dName.toLowerCase() !== "none"));
+  const partClass = other
+    ? readStr(other, "JLCPCB Part Class") ?? readStr(other, "Part Class") ?? readStr(other, "SMT Type")
+    : undefined;
+  const isBasic =
+    typeof raw["isBasic"] === "boolean"
+      ? raw["isBasic"]
+      : partClass
+        ? /basic|基础/i.test(partClass)
+        : undefined;
+  const manufacturer =
+    readStr(raw, "manufacturer") ??
+    (other ? readStr(other, "Manufacturer") : undefined);
+  const manufacturerPart =
+    readStr(raw, "manufacturerPart") ??
+    (other ? readStr(other, "Manufacturer Part") : undefined);
   const description = readStr(raw, "description");
 
   return {
@@ -95,6 +132,12 @@ function normalizeDeviceItem(raw: unknown): EdaLibraryDeviceItem | null {
     ...(symbolName ? { symbolName } : {}),
     ...(footprintUuid ? { footprintUuid } : {}),
     ...(footprintName ? { footprintName } : {}),
+    ...(has3DModel || typeof raw["has3DModel"] === "boolean" ? { has3DModel } : {}),
+    ...(model3dName ? { model3dName } : {}),
+    ...(model3dUuid ? { model3dUuid } : {}),
+    ...(isBasic !== undefined ? { isBasic } : {}),
+    ...(manufacturer ? { manufacturer } : {}),
+    ...(manufacturerPart ? { manufacturerPart } : {}),
     ...(description ? { description } : {})
   };
 }
@@ -211,12 +254,62 @@ async function fuzzySearch(query, sys, limit, page) {
     return await tryWait(() => eda.lib_Device.search(query, sys, undefined, undefined, limit, page), 5, 600);
   }
 }
+function mapDeviceSummary(d, sys, fpMeta) {
+  if (!d) return null;
+  const attrs = d.otherProperty || d.attributes || {};
+  const partClass = String(attrs['JLCPCB Part Class'] || attrs['Part Class'] || attrs['SMT Type'] || '');
+  const m3d = (fpMeta && fpMeta.model3D) || d.model3D || null;
+  const m3dAttr = attrs['3D Model'] || attrs['3D Model Title'] || null;
+  const model3dName = (m3d && m3d.name) || (typeof m3dAttr === 'string' && m3dAttr.trim() && m3dAttr !== '-' ? m3dAttr.trim() : null);
+  const model3dUuid = (m3d && m3d.uuid) || null;
+  return {
+    uuid: d.uuid,
+    libraryUuid: sys,
+    name: d.name || d.displayTitle || d.title,
+    supplierId: attrs['Supplier Part'] || attrs['LCSC Part'] || d.supplierId || null,
+    designator: attrs.Designator || d.designator || null,
+    symbolUuid: (d.symbol && d.symbol.uuid) || d.symbolUuid || null,
+    symbolName: d.symbolName || (d.symbol && (d.symbol.name || d.symbol.displayTitle || d.symbol.title)) || null,
+    footprintUuid: (d.footprint && d.footprint.uuid) || d.footprintUuid || null,
+    footprintName: d.footprintName || (d.footprint && (d.footprint.name || d.footprint.displayTitle || d.footprint.title)) || null,
+    has3DModel: Boolean(model3dUuid || model3dName),
+    model3dName: model3dName,
+    model3dUuid: model3dUuid,
+    isBasic: partClass ? /basic|基础/i.test(partClass) : undefined,
+    manufacturer: attrs.Manufacturer || d.manufacturer || null,
+    manufacturerPart: attrs['Manufacturer Part'] || d.manufacturerPart || null,
+    description: d.description || null
+  };
+}
+async function batchSearchLcscOfficial(wdEntries) {
+  if (!wdEntries.length || !eda.lib_Device || typeof eda.lib_Device.batchSearchDevices !== 'function') {
+    return null;
+  }
+  try {
+    const groups = await eda.lib_Device.batchSearchDevices({
+      uid: 'lcsc',
+      queries: wdEntries.map((e) => ({ wd: e.wd, limit: e.limit, offset: e.offset || 0 }))
+    });
+    if (!Array.isArray(groups)) return null;
+    const byWd = new Map();
+    for (const g of groups) {
+      if (g && typeof g.wd === 'string' && Array.isArray(g.devices)) {
+        byWd.set(g.wd, g.devices);
+      }
+    }
+    return byWd;
+  } catch (e) {
+    return null;
+  }
+}
 `;
 
 const SEARCH_DEVICE_SCRIPT = `
 ${LIB_WARMUP_HELPER}
 const sys = await waitSystemLib();
-const { lcsc, query, limit, page } = __CLI__.args;
+const { lcsc, query, preferBasic, limit, page } = __CLI__.args;
+const effLimit = Math.min(24, Math.max((limit || 6) * 3, 12));
+const offset = Math.max(0, ((page || 1) - 1) * (limit || 6));
 let items = [];
 if (lcsc) {
   items = await tryWait(() => eda.lib_Device.searchByProperties({ supplierId: lcsc }, sys, undefined, undefined, limit, page), 5, 600).catch(() => []);
@@ -226,41 +319,61 @@ if (lcsc) {
   }
 }
 if ((!items || !items.length) && query) {
-  items = await fuzzySearch(query, sys, Math.min(24, Math.max(limit * 3, 12)), page);
+  const wdPrimary = preferBasic && !/\\b(basic|基础)\\b/i.test(query) ? query + ' basic' : query;
+  const wdList = wdPrimary !== query
+    ? [{ wd: wdPrimary, limit: effLimit, offset }, { wd: query, limit: effLimit, offset }]
+    : [{ wd: query, limit: effLimit, offset }];
+  const byWd = await batchSearchLcscOfficial(wdList);
+  if (byWd) {
+    const primaryHits = byWd.get(wdPrimary) || [];
+    const fallbackHits = wdPrimary !== query ? (byWd.get(query) || []) : [];
+    items = primaryHits.length > 0 ? primaryHits : fallbackHits;
+  }
+  if (!items || !items.length) {
+    items = await fuzzySearch(query, sys, effLimit, page || 1);
+  }
 }
-return (items || []).map((d) => ({
-  uuid: d.uuid,
-  libraryUuid: sys,
-  name: d.name,
-  supplierId: (d.otherProperty && d.otherProperty['Supplier Part']) || d.supplierId || null,
-  designator: (d.otherProperty && d.otherProperty.Designator) || null,
-  symbolUuid: (d.symbol && d.symbol.uuid) || d.symbolUuid || null,
-  symbolName: d.symbolName || (d.symbol && d.symbol.name) || null,
-  footprintUuid: (d.footprint && d.footprint.uuid) || d.footprintUuid || null,
-  footprintName: d.footprintName || (d.footprint && d.footprint.name) || null,
-  description: d.description || null
-}));
+return (items || []).map((d) => mapDeviceSummary(d, sys, null)).filter(Boolean);
 `;
 
 const BATCH_SEARCH_DEVICE_SCRIPT = `
 ${LIB_WARMUP_HELPER}
 const sys = await waitSystemLib();
 const queries = Array.isArray(__CLI__.args && __CLI__.args.searchQueries) ? __CLI__.args.searchQueries : [];
-const mapItem = (d) => ({
-  uuid: d.uuid,
-  libraryUuid: sys,
-  name: d.name,
-  supplierId: (d.otherProperty && d.otherProperty['Supplier Part']) || d.supplierId || null,
-  designator: (d.otherProperty && d.otherProperty.Designator) || null,
-  symbolUuid: (d.symbol && d.symbol.uuid) || d.symbolUuid || null,
-  symbolName: d.symbolName || (d.symbol && d.symbol.name) || null,
-  footprintUuid: (d.footprint && d.footprint.uuid) || d.footprintUuid || null,
-  footprintName: d.footprintName || (d.footprint && d.footprint.name) || null,
-  description: d.description || null
-});
-const out = [];
-for (const q of queries) {
-  const { lcsc, query, limit, page } = q || {};
+const out = new Array(queries.length).fill(null).map(() => []);
+
+// 1. 优先用 v4.1.103+ 官方 AI 批量选型接口 batchSearchDevices({ uid: 'lcsc' }) 一次并发查询全部关键字（锁死立创官方系统库）
+const kwEntries = [];
+const kwMeta = [];
+for (let i = 0; i < queries.length; i += 1) {
+  const q = queries[i] || {};
+  if (q.lcsc || !q.query) continue;
+  const fetchLimit = Math.min(24, Math.max((q.limit || 4) * 3, 12));
+  const offset = Math.max(0, ((q.page || 1) - 1) * (q.limit || 4));
+  const wdPrimary = q.preferBasic && !/\\b(basic|基础)\\b/i.test(q.query) ? q.query + ' basic' : q.query;
+  kwEntries.push({ wd: wdPrimary, limit: fetchLimit, offset });
+  if (wdPrimary !== q.query) {
+    kwEntries.push({ wd: q.query, limit: fetchLimit, offset });
+  }
+  kwMeta.push({ index: i, wdPrimary, wdFallback: q.query, fetchLimit, page: q.page || 1 });
+}
+const batchMap = kwEntries.length > 0 ? await batchSearchLcscOfficial(kwEntries) : null;
+if (batchMap) {
+  for (const m of kwMeta) {
+    const primaryHits = batchMap.get(m.wdPrimary) || [];
+    const fallbackHits = m.wdPrimary !== m.wdFallback ? (batchMap.get(m.wdFallback) || []) : [];
+    const chosen = primaryHits.length > 0 ? primaryHits : fallbackHits;
+    if (chosen.length > 0) {
+      out[m.index] = chosen.map((d) => mapDeviceSummary(d, sys, null)).filter(Boolean);
+    }
+  }
+}
+
+// 2. 处理精确 LCSC C 编号查询，及对 batchSearchDevices 不可用或未命中的关键字做旧版回退
+for (let i = 0; i < queries.length; i += 1) {
+  if (out[i] && out[i].length > 0) continue;
+  const q = queries[i] || {};
+  const { lcsc, query, limit, page } = q;
   const fetchLimit = Math.min(24, Math.max((limit || 4) * 3, 12));
   try {
     let items = [];
@@ -274,9 +387,9 @@ for (const q of queries) {
     if ((!items || !items.length) && query) {
       items = await fuzzySearch(query, sys, fetchLimit, page || 1);
     }
-    out.push((items || []).map(mapItem));
+    out[i] = (items || []).map((d) => mapDeviceSummary(d, sys, null)).filter(Boolean);
   } catch (e) {
-    out.push([]);
+    out[i] = [];
   }
 }
 return out;
@@ -295,9 +408,14 @@ if (lcsc) {
   }
 }
 if ((!items || !items.length) && name) {
-  items = await fuzzySearch(name, sys, 10, 1);
+  const byWd = await batchSearchLcscOfficial([{ wd: name, limit: 10, offset: 0 }]);
+  if (byWd && byWd.get(name) && byWd.get(name).length > 0) {
+    items = byWd.get(name);
+  } else {
+    items = await fuzzySearch(name, sys, 10, 1);
+  }
 }
-const exact = (items || []).find((x) => name && String(x.name || '').toLowerCase() === String(name).toLowerCase());
+const exact = (items || []).find((x) => name && String(x.name || x.displayTitle || x.title || '').toLowerCase() === String(name).toLowerCase());
 const d = exact || (items && items[0]) || null;
 if (!d) {
   return { notFound: true };
@@ -306,19 +424,11 @@ const symUuid = (d.symbol && d.symbol.uuid) || d.symbolUuid;
 const fpUuid = (d.footprint && d.footprint.uuid) || d.footprintUuid;
 const sym = symUuid ? await tryWait(() => eda.lib_Symbol.getGeometry(symUuid, sys, subPartName), 4, 500) : null;
 const fp = fpUuid ? await tryWait(() => eda.lib_Footprint.getGeometry(fpUuid, sys), 4, 500) : null;
+const fpMeta = fpUuid && eda.lib_Footprint && typeof eda.lib_Footprint.get === 'function'
+  ? await eda.lib_Footprint.get(fpUuid, sys).catch(() => null)
+  : null;
 return {
-  device: {
-    uuid: d.uuid,
-    libraryUuid: sys,
-    name: d.name,
-    supplierId: (d.otherProperty && d.otherProperty['Supplier Part']) || d.supplierId || null,
-    designator: (d.otherProperty && d.otherProperty.Designator) || null,
-    symbolUuid: symUuid || null,
-    symbolName: d.symbolName || (d.symbol && d.symbol.name) || null,
-    footprintUuid: fpUuid || null,
-    footprintName: d.footprintName || (d.footprint && d.footprint.name) || null,
-    description: d.description || null
-  },
+  device: mapDeviceSummary(d, sys, fpMeta),
   symbol: sym,
   footprint: fp
 };
@@ -342,9 +452,14 @@ for (const q of queries) {
       }
     }
     if ((!items || !items.length) && name) {
-      items = await fuzzySearch(name, sys, 10, 1);
+      const byWd = await batchSearchLcscOfficial([{ wd: name, limit: 10, offset: 0 }]);
+      if (byWd && byWd.get(name) && byWd.get(name).length > 0) {
+        items = byWd.get(name);
+      } else {
+        items = await fuzzySearch(name, sys, 10, 1);
+      }
     }
-    const exact = (items || []).find((x) => name && String(x.name || '').toLowerCase() === String(name).toLowerCase());
+    const exact = (items || []).find((x) => name && String(x.name || x.displayTitle || x.title || '').toLowerCase() === String(name).toLowerCase());
     const d = exact || (items && items[0]) || null;
     if (!d) {
       out.push({ notFound: true });
@@ -354,19 +469,11 @@ for (const q of queries) {
     const fpUuid = (d.footprint && d.footprint.uuid) || d.footprintUuid;
     const sym = symUuid ? await try2(() => eda.lib_Symbol.getGeometry(symUuid, sys, subPartName)) : null;
     const fp = fpUuid ? await try2(() => eda.lib_Footprint.getGeometry(fpUuid, sys)) : null;
+    const fpMeta = fpUuid && eda.lib_Footprint && typeof eda.lib_Footprint.get === 'function'
+      ? await eda.lib_Footprint.get(fpUuid, sys).catch(() => null)
+      : null;
     out.push({
-      device: {
-        uuid: d.uuid,
-        libraryUuid: sys,
-        name: d.name,
-        supplierId: (d.otherProperty && d.otherProperty['Supplier Part']) || d.supplierId || null,
-        designator: (d.otherProperty && d.otherProperty.Designator) || null,
-        symbolUuid: symUuid || null,
-        symbolName: d.symbolName || (d.symbol && d.symbol.name) || null,
-        footprintUuid: fpUuid || null,
-        footprintName: d.footprintName || (d.footprint && d.footprint.name) || null,
-        description: d.description || null
-      },
+      device: mapDeviceSummary(d, sys, fpMeta),
       symbol: sym,
       footprint: fp
     });
@@ -378,6 +485,14 @@ return out;
 `;
 
 const LCSC_ID_RE = /^C\d{3,}$/i;
+/** 嘉立创官方文档明确提示：模糊搜索会返回社区伪编号（如 C99xxxxxxx），非立创商城真实可购件 */
+const PSEUDO_LCSC_RE = /^C99\d{5,}$/i;
+
+export function isOfficialLcscId(id: string | undefined): boolean {
+  if (!id) return false;
+  const trimmed = id.trim();
+  return LCSC_ID_RE.test(trimmed) && !PSEUDO_LCSC_RE.test(trimmed);
+}
 
 /**
  * 对嘉立创系统库原始检索结果做工程质量与相关性排序：
@@ -420,9 +535,14 @@ export function rankAndFilterLibraryItems(
 
   let pool = deduped;
   if (options.requireLcsc === true) {
-    const withLcsc = deduped.filter((it) => Boolean(it.supplierId && LCSC_ID_RE.test(it.supplierId)));
-    if (withLcsc.length > 0) {
-      pool = withLcsc;
+    const officialLcsc = deduped.filter((it) => isOfficialLcscId(it.supplierId));
+    if (officialLcsc.length > 0) {
+      pool = officialLcsc;
+    } else {
+      const withAnyLcsc = deduped.filter((it) => Boolean(it.supplierId && LCSC_ID_RE.test(it.supplierId)));
+      if (withAnyLcsc.length > 0) {
+        pool = withAnyLcsc;
+      }
     }
   }
 
@@ -433,13 +553,17 @@ export function rankAndFilterLibraryItems(
     const descLower = (it.description ?? "").toLowerCase();
     const sid = it.supplierId?.trim().toUpperCase() ?? "";
 
-    // 1. 立创商城 C 编号与完整符号/封装绑定（核心质量分）
-    if (LCSC_ID_RE.test(sid)) {
+    // 1. 立创商城真实 C 编号（剔除 C99xxxxxxx 社区伪编号）、基础库与完整符号/封装/3D模型绑定
+    if (isOfficialLcscId(sid)) {
       score += 40;
       if (lcscUpper && sid === lcscUpper) score += 200;
+    } else if (PSEUDO_LCSC_RE.test(sid)) {
+      score -= 90;
     } else {
       score -= 30;
     }
+    if (it.isBasic === true) score += 25;
+    if (it.has3DModel === true) score += 18;
     if (it.symbolUuid || it.symbolName) score += 15;
     else score -= 40;
     if (it.footprintUuid || it.footprintName) score += 20;
@@ -572,10 +696,11 @@ export function createEdaLibraryService(
     query: string | undefined,
     preferredFootprint: string | undefined,
     requireLcsc: boolean,
+    preferBasic: boolean,
     limit: number,
     page: number
   ): string =>
-    `${lcsc ?? ""}|${(query ?? "").toLowerCase()}|${(preferredFootprint ?? "").toLowerCase()}|${requireLcsc ? "1" : "0"}|${limit}|${page}`;
+    `${lcsc ?? ""}|${(query ?? "").toLowerCase()}|${(preferredFootprint ?? "").toLowerCase()}|${requireLcsc ? "1" : "0"}|${preferBasic ? "1" : "0"}|${limit}|${page}`;
 
   const parseRawGeometry = (
     raw: unknown,
@@ -633,9 +758,10 @@ export function createEdaLibraryService(
       const inferredLcsc = !lcsc && query && /^C\d{3,}$/i.test(query) ? query.toUpperCase() : lcsc?.toUpperCase();
       const preferredFootprint = options.preferredFootprint?.trim();
       const requireLcsc = options.requireLcsc !== false;
+      const preferBasic = options.preferBasic === true;
       const limit = options.limit ?? 6;
       const page = options.page ?? 1;
-      const sKey = makeSearchCacheKey(inferredLcsc, query, preferredFootprint, requireLcsc, limit, page);
+      const sKey = makeSearchCacheKey(inferredLcsc, query, preferredFootprint, requireLcsc, preferBasic, limit, page);
       const cached = searchCache.get(sKey);
       if (cached) {
         return cached;
@@ -646,6 +772,7 @@ export function createEdaLibraryService(
           args: {
             ...(inferredLcsc ? { lcsc: inferredLcsc } : {}),
             ...(query ? { query } : {}),
+            preferBasic,
             limit,
             page
           },
@@ -689,6 +816,7 @@ export function createEdaLibraryService(
         query?: string | undefined;
         preferredFootprint?: string | undefined;
         requireLcsc: boolean;
+        preferBasic: boolean;
         limit: number;
         page: number;
         cacheKey: string;
@@ -700,6 +828,7 @@ export function createEdaLibraryService(
         const query = q.query?.trim();
         const preferredFootprint = q.preferredFootprint?.trim();
         const requireLcsc = q.requireLcsc !== false;
+        const preferBasic = q.preferBasic === true;
         const limit = q.limit ?? 4;
         const page = q.page ?? 1;
         if (!lcsc && !query) {
@@ -708,7 +837,7 @@ export function createEdaLibraryService(
         }
         const inferredLcsc =
           !lcsc && query && /^C\d{3,}$/i.test(query) ? query.toUpperCase() : lcsc?.toUpperCase();
-        const cacheKey = makeSearchCacheKey(inferredLcsc, query, preferredFootprint, requireLcsc, limit, page);
+        const cacheKey = makeSearchCacheKey(inferredLcsc, query, preferredFootprint, requireLcsc, preferBasic, limit, page);
         const cached = searchCache.get(cacheKey);
         if (cached) {
           results[i] = { query: q, items: cached, fromCache: true };
@@ -721,6 +850,7 @@ export function createEdaLibraryService(
           query,
           preferredFootprint,
           requireLcsc,
+          preferBasic,
           limit,
           page,
           cacheKey
@@ -728,13 +858,14 @@ export function createEdaLibraryService(
       }
 
       if (pending.length > 0) {
-        // 仅开启 1 个无头会话 + 1 次按需预热，批量完成全套 BOM 器件检索，消除串行冷启动 10s/次叠加耗时
+        // 仅开启 1 个无头会话 + 优先用官方 batchSearchDevices({ uid: 'lcsc' }) 一次并发完成全套 BOM 检索
         const rawList = await cli.withHeadlessSession(undefined, async (session) => {
           const res = await cli.invokeSession(session.sessionId, BATCH_SEARCH_DEVICE_SCRIPT, {
             args: {
               searchQueries: pending.map((p) => ({
                 ...(p.lcsc ? { lcsc: p.lcsc } : {}),
                 ...(p.query ? { query: p.query } : {}),
+                preferBasic: p.preferBasic,
                 limit: p.limit,
                 page: p.page
               }))

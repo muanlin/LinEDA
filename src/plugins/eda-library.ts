@@ -30,6 +30,10 @@ function summarizeDevice(device: EdaLibraryDeviceItem): Record<string, unknown> 
     ...(device.designatorPrefix ? { designatorPrefix: device.designatorPrefix } : {}),
     ...(device.symbolName ? { symbolName: device.symbolName } : {}),
     ...(device.footprintName ? { footprintName: device.footprintName } : {}),
+    ...(device.has3DModel !== undefined ? { has3DModel: device.has3DModel } : {}),
+    ...(device.model3dName ? { model3dName: device.model3dName } : {}),
+    ...(device.isBasic !== undefined ? { isBasic: device.isBasic } : {}),
+    ...(device.manufacturer ? { manufacturer: device.manufacturer } : {}),
     ...(clippedDesc ? { description: clippedDesc } : {})
   };
 }
@@ -112,7 +116,11 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
               },
               requireLcsc: {
                 type: "boolean",
-                description: "是否优先过滤掉无立创商城 C 编号的个人库噪声项（默认 true）"
+                description: "是否优先过滤掉无立创商城 C 编号及社区伪编号（C99xxxxxxx）的噪声项（默认 true）"
+              },
+              preferBasic: {
+                type: "boolean",
+                description: "是否优先检索立创 SMT 基础库（basic / 基础）器件，免贴片换料费且常备现货（默认 false）"
               },
               limit: { type: "number", description: "每项返回数量（默认 4，建议 3–6 以节省上下文）" },
               page: { type: "number", description: "页码（默认 1）" }
@@ -130,6 +138,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
                 ? args["preferredFootprint"].trim()
                 : undefined;
             const requireLcsc = typeof args["requireLcsc"] === "boolean" ? args["requireLcsc"] : true;
+            const preferBasic = args["preferBasic"] === true;
 
             const rawQueries = Array.isArray(args["queries"]) ? args["queries"] : undefined;
             if (rawQueries && rawQueries.length > 0) {
@@ -143,6 +152,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
                       lcsc: trimmed.toUpperCase(),
                       ...(preferredFootprint ? { preferredFootprint } : {}),
                       requireLcsc,
+                      preferBasic,
                       limit,
                       ...(page !== undefined ? { page } : {})
                     }
@@ -150,6 +160,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
                       query: trimmed,
                       ...(preferredFootprint ? { preferredFootprint } : {}),
                       requireLcsc,
+                      preferBasic,
                       limit,
                       ...(page !== undefined ? { page } : {})
                     };
@@ -182,6 +193,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
               ...(lcsc ? { lcsc } : {}),
               ...(preferredFootprint ? { preferredFootprint } : {}),
               requireLcsc,
+              preferBasic,
               limit,
               ...(page !== undefined ? { page } : {})
             });

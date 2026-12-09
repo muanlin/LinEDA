@@ -527,6 +527,8 @@ export interface EdaLibrarySearchOptions {
   readonly lcsc?: string | undefined;
   readonly preferredFootprint?: string | undefined;
   readonly requireLcsc?: boolean | undefined;
+  /** 是否优先检索立创 SMT 基础库（basic / 基础）器件，降低贴片换料费并确保现货可购 */
+  readonly preferBasic?: boolean | undefined;
   readonly limit?: number | undefined;
   readonly page?: number | undefined;
 }
@@ -541,6 +543,14 @@ export interface EdaLibraryDeviceItem {
   readonly symbolName?: string | undefined;
   readonly footprintUuid?: string | undefined;
   readonly footprintName?: string | undefined;
+  /** 是否关联了官方 3D 模型（来自 lib_Footprint.get().model3D 或器件属性） */
+  readonly has3DModel?: boolean | undefined;
+  readonly model3dName?: string | undefined;
+  readonly model3dUuid?: string | undefined;
+  /** 是否为立创 SMT 基础库器件 */
+  readonly isBasic?: boolean | undefined;
+  readonly manufacturer?: string | undefined;
+  readonly manufacturerPart?: string | undefined;
   readonly description?: string | undefined;
 }
 
@@ -823,6 +833,16 @@ export interface EdaManufactureExportOptions {
   readonly includeGerber?: boolean | undefined;
   readonly includeBom?: boolean | undefined;
   readonly includeCpl?: boolean | undefined;
+  /** 是否同时导出嘉立创原生原理图 PDF（默认 false） */
+  readonly includeSchPdf?: boolean | undefined;
+  /** 是否同时导出嘉立创原生原理图 SVG（默认 false） */
+  readonly includeSchSvg?: boolean | undefined;
+  /** 是否同时导出嘉立创原生 PCB 矢量/装配图 PDF（默认 false） */
+  readonly includePcbPdf?: boolean | undefined;
+  /** 是否同时导出嘉立创原生 PCB 3D STEP 模型文件（默认 false） */
+  readonly includeStep3d?: boolean | undefined;
+  /** 是否同时导出嘉立创原生交互式 BOM (iBOM)（默认 false） */
+  readonly includeIbom?: boolean | undefined;
 }
 
 export interface EdaManufactureExportResult {
