@@ -3,10 +3,11 @@
  *
  * 验证五套 eda-* 正式配置在独立宿主下：
  * 1. 全部可装配，EDA 插件按各配置预期数量经 LinEDA 包子路径加载；
- * 2. 模式与权限默认值符合产品约定（plan/build、ask/allow-all）；
- * 3. Plan 模式放行 EDA 只读工具、拒绝写入工具；
+ * 2. 模式与权限默认值符合产品约定（交互四套 build+auto-safe、基准 build+allow-all）；
+ * 3. 产品默认 Build 模式放行 EDA 只读与写入工具，切回 Plan 后写入工具拒绝；
  * 4. 会话存储路径显式保留 .lineda（宿主默认 .lincode 不生效）；
- * 5. 硬件工作流提示词经 AgentInstructionRegistry 动态注入（宿主自动装配 agent-instructions）。
+ * 5. 硬件工作流提示词经 AgentInstructionRegistry 动态注入（宿主自动装配 agent-instructions）；
+ * 6. TUI 配置产品品牌（productName/productVersion/logoLines）与包版本同步。
  *
  * Web 配置的固定端口在测试中替换为随机高位端口，避免与运行中的工作台冲突。
  * 前置：需要 dist 构建产物（缺失或过期时自动执行 scripts/build.mjs）。
@@ -33,6 +34,7 @@ import {
   PolicyServiceKey
 } from "lincode/sdk";
 import { resolveLinEdaPackageRoot } from "../../src/eda/shared/package-root.ts";
+import { APP_VERSION } from "../../src/version.ts";
 
 const APP_ROOT = resolveLinEdaPackageRoot(import.meta.url);
 
@@ -41,15 +43,15 @@ interface ConfigExpectation {
   readonly edaPlugins: number;
   readonly hasWebPanel: boolean;
   readonly mode: "plan" | "build";
-  readonly permission: "ask" | "allow-all";
+  readonly permission: "ask" | "allow-all" | "auto-safe";
   readonly sessionDir?: string;
 }
 
 const EXPECTATIONS: readonly ConfigExpectation[] = [
-  { file: "eda-mock-tui.yaml", edaPlugins: 7, hasWebPanel: false, mode: "plan", permission: "allow-all" },
-  { file: "eda-web.yaml", edaPlugins: 8, hasWebPanel: true, mode: "plan", permission: "allow-all", sessionDir: ".lineda/sessions" },
-  { file: "eda-deepseek-tui.yaml", edaPlugins: 7, hasWebPanel: false, mode: "plan", permission: "ask", sessionDir: ".lineda/sessions" },
-  { file: "eda-deepseek-web.yaml", edaPlugins: 8, hasWebPanel: true, mode: "plan", permission: "ask", sessionDir: ".lineda/sessions" },
+  { file: "eda-mock-tui.yaml", edaPlugins: 7, hasWebPanel: false, mode: "build", permission: "auto-safe" },
+  { file: "eda-web.yaml", edaPlugins: 8, hasWebPanel: true, mode: "build", permission: "auto-safe", sessionDir: ".lineda/sessions" },
+  { file: "eda-deepseek-tui.yaml", edaPlugins: 7, hasWebPanel: false, mode: "build", permission: "auto-safe", sessionDir: ".lineda/sessions" },
+  { file: "eda-deepseek-web.yaml", edaPlugins: 8, hasWebPanel: true, mode: "build", permission: "auto-safe", sessionDir: ".lineda/sessions" },
   { file: "eda-benchmark.yaml", edaPlugins: 6, hasWebPanel: false, mode: "build", permission: "allow-all", sessionDir: ".lineda/benchmark-sessions" }
 ];
 
@@ -109,6 +111,16 @@ for (const expectation of EXPECTATIONS) {
         assert.equal((storage.config as Record<string, unknown>)["dir"], expectation.sessionDir);
       }
 
+      // TUI 产品品牌化：productName 固定 LinEDA，productVersion 与包版本同步（防漂移）
+      if (expectation.file.endsWith("-tui.yaml")) {
+        const tui = appConfig.plugins.find((p) => p.id === "cli-tui");
+        assert.ok(tui, "TUI 配置缺少 cli-tui");
+        const brand = tui.config as Record<string, unknown>;
+        assert.equal(brand["productName"], "LinEDA");
+        assert.equal(brand["productVersion"], APP_VERSION, "cli-tui productVersion 须与 package.json 版本同步");
+        assert.ok(Array.isArray(brand["logoLines"]) && (brand["logoLines"] as string[]).length === 4, "自定义 logo 应为 4 行");
+      }
+
       runtime = await startFromAppConfig(withTestWebPort(appConfig), {
         rootDir: ws,
         applicationRootDir: APP_ROOT,
@@ -137,23 +149,24 @@ for (const expectation of EXPECTATIONS) {
       assert.equal(runtime.getService(ModeServiceKey).getMode(), expectation.mode);
       assert.equal(runtime.getService(PermissionServiceKey).getPermissionMode(), expectation.permission);
 
-      // Plan 模式权限（benchmark 为 build+allow-all，跳过 Plan 断言）
+      // 产品默认 Build 模式：只读放行、写入工具自动放行（auto-safe/allow-all）
       const policy = runtime.getService(PolicyServiceKey);
-      if (expectation.mode === "plan") {
-        const readDecision = await policy.evaluate("eda_project_inspect", { projectDir: "demo" });
-        assert.equal(readDecision.decision, "allow");
-        const writeDecision = await policy.evaluate("eda_project_build", {
-          projectDir: "demo",
-          design: { projectName: "x" }
-        });
-        assert.equal(writeDecision.decision, "deny");
-      } else {
-        const writeDecision = await policy.evaluate("eda_project_build", {
-          projectDir: "demo",
-          design: { projectName: "x" }
-        });
-        assert.equal(writeDecision.decision, "allow", "基准配置 build+allow-all 应放行写入");
-      }
+      const readDecision = await policy.evaluate("eda_project_inspect", { projectDir: "demo" });
+      assert.equal(readDecision.decision, "allow");
+      const writeDecision = await policy.evaluate("eda_project_build", {
+        projectDir: "demo",
+        design: { projectName: "x" }
+      });
+      assert.equal(writeDecision.decision, "allow", "产品默认 build 模式应放行写入（auto-safe/allow-all）");
+      // Plan 门禁回归：切回 Plan 后写入工具必须拒绝
+      const modeService = runtime.getService(ModeServiceKey);
+      await modeService.setMode("plan");
+      const planWrite = await policy.evaluate("eda_project_build", {
+        projectDir: "demo",
+        design: { projectName: "x" }
+      });
+      assert.equal(planWrite.decision, "deny");
+      await modeService.setMode(expectation.mode);
 
       // 硬件工作流提示词经宿主动态上下文接口注入
       const instructions = runtime.getService(AgentInstructionRegistryKey);

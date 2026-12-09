@@ -7,7 +7,7 @@
  * 2. Type-C LDO 样板完成 预检 → 离线构建 → 解析 → 几何提取 → 全量离线校验
  *    （含逐脚网表审计），结果与迁移验收基线一致；
  * 3. 坐标单位红线：原理图 10 mil/单位、PCB mil/单位；
- * 4. 权限：Plan 模式放行 EDA 只读工具、拒绝写入工具（追加名单生效）；
+ * 4. 权限：产品默认 Build + auto-safe 自动放行只读与写入工具，切回 Plan 拒绝写入；
  *    Build + ask 档位经审批链路拒绝（headless 安全回退）；
  * 5. 工程 I/O 落在用户启动目录（临时工作区），不污染应用安装位置。
  *
@@ -154,9 +154,11 @@ test("正式入口: 独立 LinCode 宿主装配 LinEDA 插件子路径，Type-C 
     assert.ok(skillInfo.availableScripts.length > 0, "官方 Skill 脚本清单为空");
     assert.ok(toolNames.includes("read_document"), "缺少宿主内置 read_document 工具");
 
-    // 3. Plan 模式权限：只读 EDA 工具放行，写入工具拒绝（追加名单生效）
+    // 3. 产品默认 Build + auto-safe（自动审批）：只读与写入 EDA 工具均自动放行
     const mode = nextRuntime.getService(ModeServiceKey);
-    assert.equal(mode.getMode(), "plan");
+    assert.equal(mode.getMode(), "build");
+    const permission = nextRuntime.getService(PermissionServiceKey);
+    assert.equal(permission.getPermissionMode(), "auto-safe");
     const policy = nextRuntime.getService(PolicyServiceKey);
     const readDecision = await policy.evaluate("eda_project_inspect", { projectDir: "bench-ldo" });
     assert.equal(readDecision.decision, "allow");
@@ -166,14 +168,21 @@ test("正式入口: 独立 LinCode 宿主装配 LinEDA 插件子路径，Type-C 
       projectDir: "bench-ldo",
       design: { projectName: "x" }
     });
-    assert.equal(writeDecision.decision, "deny");
+    assert.equal(writeDecision.decision, "allow", "auto-safe 档位下写入工具应自动放行");
+
+    // 3a. Plan 门禁回归：切回 Plan 后写入工具必须拒绝（追加名单生效）
+    await mode.setMode("plan");
+    const planWriteDecision = await policy.evaluate("eda_project_build", {
+      projectDir: "bench-ldo",
+      design: { projectName: "x" }
+    });
+    assert.equal(planWriteDecision.decision, "deny");
+    await mode.setMode("build");
 
     // 3b. Build 模式 + ask 权限档位：EDA 写入工具触发人工审批；headless 下 approval-tui
     //     安全回退拒绝，拒绝原因必须是「审批拒绝」而非 Plan 模式拦截（证明审批链路生效）。
-    //     权限档位默认值与旧入口一致（allow-all，由 TUI/用户切换），此处显式切到 ask 验证。
-    const permission = nextRuntime.getService(PermissionServiceKey);
+    //     权限档位产品默认为 auto-safe，此处显式切到 ask 验证。
     const prevPermission = permission.getPermissionMode();
-    await mode.setMode("build");
     permission.setPermissionMode("ask");
     try {
       const buildDecision = await policy.evaluate("eda_project_build", {
@@ -189,7 +198,7 @@ test("正式入口: 独立 LinCode 宿主装配 LinEDA 插件子路径，Type-C 
       assert.equal(readInBuild.decision, "allow");
     } finally {
       permission.setPermissionMode(prevPermission);
-      await mode.setMode("plan");
+      await mode.setMode("build");
     }
 
     // 4. 候选入口跑 LDO 离线链路（工程写入临时工作区）

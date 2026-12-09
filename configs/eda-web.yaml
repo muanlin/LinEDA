@@ -7,7 +7,8 @@ plugins:
         - "LinEDA Web 工作台已启动（Mock 模型 · 独立 LinCode 宿主），可通过 /models 切换真实多模态模型。"
   - id: mode-manager
     config:
-      defaultMode: plan
+      defaultMode: build
+      defaultPermission: auto-safe
   - id: policy-mode
     config:
       requireApprovalInBuild: true

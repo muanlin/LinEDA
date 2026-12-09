@@ -1,6 +1,6 @@
 # LinEDA 总体架构与分阶段实施方案
 
-> **实现基线**：LinEDA `1.2.0`（应用包形态：基座由 `lincode` 运行时依赖提供，仓库内仅保留 EDA 领域代码与插件）。本文保留 Phase 0–6 的设计路线与验收目标。实际入口与当前实现见 [README](../README.md) 与 [docs/MIGRATION_PROGRESS.md](MIGRATION_PROGRESS.md)，客户端能力按实机结果验收。
+> **实现基线**：LinEDA `1.2.1`（应用包形态：基座由 `lincode` 运行时依赖提供，仓库内仅保留 EDA 领域代码与插件）。本文保留 Phase 0–6 的设计路线与验收目标。实际入口与当前实现见 [README](../README.md) 与 [docs/MIGRATION_PROGRESS.md](MIGRATION_PROGRESS.md)，客户端能力按实机结果验收。
 > **基线参考**：
 > - 上游框架：[muanlin/LinCode](https://github.com/muanlin/LinCode)（v1.4.1 初始基线，文档工具同步自 v1.4.4）
 > - 工程格式：嘉立创EDA专业版 `.eprj3` 文件夹工程与 V3 日志记录规范（`easyeda-eprj3-format`）

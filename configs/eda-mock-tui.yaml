@@ -8,7 +8,8 @@ plugins:
         - "已就绪 LinEDA（Mock 模型 · 独立 LinCode 宿主），可使用 eda_design_plan / eda_project_inspect / eda_geometry_query / eda_verify_all 进行离线工程分析。"
   - id: mode-manager
     config:
-      defaultMode: plan
+      defaultMode: build
+      defaultPermission: auto-safe
   - id: approval-tui
   - id: policy-mode
     config:
@@ -118,4 +119,13 @@ plugins:
   - id: task-plan
   - id: session-manager
   - id: plugin-manager
+  # 产品品牌化（cli-tui 公开配置，LinCode >= 1.4.6）：productVersion 须与 package.json 版本同步（eda-configs 测试断言）。
   - id: cli-tui
+    config:
+      productName: LinEDA
+      productVersion: 1.2.1
+      logoLines:
+        - "██       ██          ██▀▀▀ ██▀▀█ ▄█▀▀█▄"
+        - "██       ▄▄   ██▀▀█▄ ██▄▄▄  ██  ██ ██▄▄██"
+        - "██       ██   ██  ██ ██     ██  ██ ██  ██"
+        - "██▄▄▄▄   ██   ██  ██ ██▄▄▄ ██▄▄█ ██  ██"

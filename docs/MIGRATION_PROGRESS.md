@@ -127,3 +127,32 @@
 - `deps/lincode-1.4.5.tgz` 为开发期固定包；LinCode 发布到 registry 后应切换为精确版本依赖并更新锁文件。
 - 跨运行时版本验证（`--lincode-tgz`）在 LE-4 已用同源码改版本包证明依赖可整体替换；真实跨 API 漂移验证待 LinCode 后续正式版。
 - 本次清理与版本 1.2.0 连同工作树既有功能改动一并提交推送（用户已明确授权）。
+
+---
+
+## 1.2.0 发布后增量：产品默认策略与 TUI 品牌化（LinCode 1.4.6）
+
+### 改动
+
+1. **默认策略**：交互四套配置 `eda-{mock-tui,web,deepseek-tui,deepseek-web}.yaml` 由 `defaultMode: plan` / `defaultPermission: ask|缺省` 改为 `defaultMode: build`、`defaultPermission: auto-safe`（自动审批）；基准配置保持 `build + allow-all`。auto-safe 档位下写入类工具自动放行，高危命令、保护路径与 Plan 门禁仍拦截（policy-mode 语义核实）；配置头注释同步。
+2. **TUI 产品品牌化**：logo/标题/版本原硬编码于 LinCode cli-tui。上游 LinCode 新增公开品牌配置 `TuiBrand`（`productName`/`productVersion`/`logoLines`，缺省保持 LinCode 自身品牌）并发布 **1.4.6**；LinEDA 两套 TUI 配置经 cli-tui config 注入 `productName: LinEDA`、`productVersion`（与包版本同步，本次提交为 1.2.1）与 4 行自定义半块字形 logo。品牌覆盖欢迎页 logo、副标题/底栏版本、终端标题、非 TTY 横幅与 /help、/keys、/exit 文案；/about 与 doctor 同时显示产品版本与 LinCode 运行时版本。
+3. **依赖替换**：`deps/lincode-1.4.5.tgz` → `deps/lincode-1.4.6.tgz`（npm shasum `fe148a816173a7f31b515ebd20fb6e6bc73cc47a`），`dependencies.lincode` 与锁文件同步。
+4. **防漂移**：`tests/integration/eda-configs.test.ts` 新增断言 TUI 配置 `productName=LinEDA`、`productVersion=APP_VERSION`、logo 4 行；默认值断言改 build+auto-safe 并保留 Plan 门禁回归；`eda-host.test.ts` 同步。
+
+### 框架更新后的保持边界
+
+- 品牌与默认策略全部落在 **LinEDA 应用配置**（品牌值）与**上游公开配置契约**（品牌能力）；替换框架依赖（新 tgz 或 registry 版本）不会覆盖二者。上游只要保留 cli-tui `TuiBrand` 公开配置（已写入 LinCode `docs/CONFIGURATION.md`），框架更新后品牌继续生效。
+- LinCode 侧改动：cli-tui `index/renderer/renderer-types/render-transcript/commands` + `tests/unit/cli-tui.test.ts`（新增 4 个品牌用例）+ `docs/CONFIGURATION.md` + 版本 1.4.6；typecheck 0 错、cli-tui 45/45、宿主/e2e/打包集成 5/5。
+
+### 验收（本地离线）
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 类型检查 | `npm run typecheck` | 通过（0 错误） |
+| 完整测试套件 | `npm test` | **105/105 通过** |
+| 打包安装验收 | `node scripts/verify-pack.mjs` | 通过：`LinEDA v1.2.1 (LinCode runtime v1.4.6)`→LDO 离线链路门禁 0 错 |
+| 应用包插件校验 | `node scripts/verify-plugin-pkg.mjs .` | 通过 |
+| 品牌实证（非 TTY） | `"/exit" \| node bin/lineda.ts --config configs/eda-mock-tui.yaml` | 横幅 `◆ LinEDA v1.2.1 · Interactive CLI`、退出文案 `正在关闭 LinEDA...` |
+| 版本横幅 | `node bin/lineda.ts --version` | `LinEDA v1.2.1 (LinCode runtime v1.4.6)` |
+
+本增量经用户确认以 **1.2.1** 提交推送（LinCode 侧以 1.4.6 提交推送）；版本号同步覆盖 package.json/锁文件/两套 TUI 配置 productVersion/README/GEMINI/DESIGN_PROPOSAL。

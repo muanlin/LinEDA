@@ -2,7 +2,7 @@
 
 基于 **LinCode**「牢固的基础框架 + 可插拔的业务插件」理念构建的本地 TypeScript **AI EDA Agent**，面向 **嘉立创EDA专业版 CLI（`lceda-pro` / `easyeda-pro`）** 与 **`.eprj3` 文件夹工程格式**，覆盖原理图设计、PCB 布局布线、多级电气与规则校验、多模态视觉自检与制造文件导出全流程。
 
-> **当前版本：1.2.0**。LinEDA 以「应用包 + LinCode 运行时依赖」形态发布：唯一运行时依赖为 `lincode`，八个 EDA 插件经 `lineda/eda/plugins/*` 公开子路径由 LinCode 宿主装配。已提供 `.eprj3` 离线引擎、嘉立创EDA CLI 桥接、六项离线校验、制造导出与 Web EDA 面板。可用样板见 [基准目录](docs/benchmarks/README.md) 与 [Type-C LDO 基准](examples/08-typec-ldo-benchmark/design.spec.json)，客户端和制造交付结果按每次运行的证据验收。
+> **当前版本：1.2.1**。LinEDA 以「应用包 + LinCode 运行时依赖」形态发布：唯一运行时依赖为 `lincode`，八个 EDA 插件经 `lineda/eda/plugins/*` 公开子路径由 LinCode 宿主装配。已提供 `.eprj3` 离线引擎、嘉立创EDA CLI 桥接、六项离线校验、制造导出与 Web EDA 面板。可用样板见 [基准目录](docs/benchmarks/README.md) 与 [Type-C LDO 基准](examples/08-typec-ldo-benchmark/design.spec.json)，客户端和制造交付结果按每次运行的证据验收。
 
 ## 核心设计理念
 
@@ -19,7 +19,7 @@
 | :--- | :--- | :--- |
 | [docs/DESIGN_PROPOSAL.md](docs/DESIGN_PROPOSAL.md) | 总体架构设计、LinCode 复用策略、EDA 契约与 Phase 0–6 实施路线 | 已确认 |
 | [GEMINI.md](GEMINI.md) / [AGENTS.md](AGENTS.md) / [CONTRIBUTING.md](CONTRIBUTING.md) | 上下文路由、严格编码约束、验证分工与版本化提交规范 | 已完成 |
-| [deps/lincode-1.4.5.tgz](deps) / [src/sdk.ts](src/sdk.ts) | LinCode 运行时依赖（微内核、模型、工具、策略、TUI & Web UI）与公共 SDK 出口（`lineda/sdk` = `lincode/sdk` + EDA 契约） | 已完成 |
+| [deps/lincode-1.4.6.tgz](deps) / [src/sdk.ts](src/sdk.ts) | LinCode 运行时依赖（微内核、模型、工具、策略、TUI & Web UI）与公共 SDK 出口（`lineda/sdk` = `lincode/sdk` + EDA 契约） | 已完成 |
 | [bin/lineda.ts](bin/lineda.ts) / [configs](configs) | `lineda` CLI 入口（`lincode/host` 薄启动器）与五套 EDA 配置（Mock TUI/Web、DeepSeek TUI/Web、无人值守基准） | 已完成 |
 | [src/eda/eprj3](src/eda/eprj3) / [src/eda/design](src/eda/design) / [src/eda/plugins/eprj3.ts](src/eda/plugins/eprj3.ts) | `.eprj3` V3 日志无损引擎、双尺度坐标、写盘前连通性门禁、增量 Patch 与 5 个 EDA 工具 | 已完成（Phase 2） |
 | [src/eda/cli](src/eda/cli) / [src/eda/plugins/cli.ts](src/eda/plugins/cli.ts) / [src/eda/plugins/library.ts](src/eda/plugins/library.ts) | 嘉立创 CLI 探测与无头托管会话、官方器件库搜索与真实引脚/封装几何缓存 | 已完成（Phase 3） |

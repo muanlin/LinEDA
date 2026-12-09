@@ -1,6 +1,6 @@
 # LinEDA - DeepSeek V4.1 Flash (1M 上下文) + 全套 EDA 插件 Web 工作台配置（独立 LinCode 宿主）
 # 运行方式：node --env-file=.env dist/bin/lineda.js --config configs/eda-deepseek-web.yaml
-# 产品默认：defaultPermission=ask、protectedSourceDirs、会话路径 .lineda/sessions。
+# 产品默认：defaultMode=build、defaultPermission=auto-safe（自动审批；高危命令与保护路径仍拦截）、protectedSourceDirs、会话路径 .lineda/sessions。
 # updater 插件不装配：LinCode 自更新不适用于应用包形态，依赖更新检查由 LinEDA 入口实现。
 plugins:
   - id: model-deepseek
@@ -15,8 +15,8 @@ plugins:
       dir: ".lineda/sessions"
   - id: mode-manager
     config:
-      defaultMode: plan
-      defaultPermission: ask
+      defaultMode: build
+      defaultPermission: auto-safe
   - id: policy-mode
     config:
       requireApprovalInBuild: true
