@@ -51,7 +51,7 @@ test("Phase 6: eda-web-panel 面板注册、Bearer Token 鉴权、路径安全�
     // 2. 从仓库基准样板文件构建真实 Type-C 5V->3.3V LDO .eprj3 工程
     const benchmarkPath = resolve("examples/08-typec-ldo-benchmark/design.spec.json");
     const benchmarkSpec: unknown = JSON.parse(await readFile(benchmarkPath, "utf-8"));
-    const buildRes = await eprj3.buildDesign(benchmarkSpec, { projectDir: "bench-ldo" });
+    const buildRes = await eprj3.buildDesign(benchmarkSpec, { projectDir: "bench-ldo", mode: "offline" });
     assert.equal(buildRes.ok, true, JSON.stringify(buildRes.plan.errors));
     assert.equal(buildRes.written, true);
 

@@ -121,7 +121,8 @@ function isPointOnSegment(
 export function runErcAndLint(
   geometry: Eprj3GeometryReport,
   spec?: DesignSpec,
-  loaded?: LoadedEprj3Project
+  loaded?: LoadedEprj3Project,
+  ncPins?: Readonly<Record<string, readonly string[]>>
 ): {
   readonly netlist: ExtractedSchNetlist;
   readonly ercFindings: readonly EdaVerifyFinding[];
@@ -130,7 +131,7 @@ export function runErcAndLint(
   const ercFindings: EdaVerifyFinding[] = [];
   const lintFindings: EdaVerifyFinding[] = [];
 
-  const ncPinsByRef = new Map<string, ReadonlySet<string>>();
+  const ncPinsByRef = new Map<string, Set<string>>();
   for (const c of spec?.components ?? []) {
     if (c.ncPins && c.ncPins.length > 0) {
       ncPinsByRef.set(c.ref, new Set(c.ncPins));
@@ -568,7 +569,7 @@ export function runErcAndLint(
                 message: `原理图元件 '${ref}' 的嵌入式符号缺少本体图形（空壳符号，仅含引脚）`,
                 location: { file: sheet.relPath, x, y, unit: "sheet_10mil" },
                 objects: [ref, symbolUuid],
-                fixHint: `请使用嘉立创客户端官方实例化模式（eda_project_build mode='auto'|'client'）或标准矢量构建器重新生成 '${ref}' 符号图形`
+                fixHint: `请使用嘉立创客户端官方实例化模式（eda_project_build mode='client'）重新生成 '${ref}' 符号图形`
               });
             }
           }
@@ -805,6 +806,20 @@ export function runErcAndLint(
   }
 
   const compPins = new Map<string, PinInstance[]>();
+  for (const [ref, numbers] of Object.entries(ncPins ?? {})) {
+    const known = allPins.filter((item) => item.comp.designator === ref);
+    if (!known.length) throw new Error(`ncPins: 原理图中没有位号 '${ref}'`);
+    const confirmed = ncPinsByRef.get(ref) ?? new Set<string>();
+    for (const number of numbers) {
+      const matched = known.filter((item) => item.pin.number === number);
+      if (!matched.length) throw new Error(`ncPins: 原理图中没有引脚 '${ref}.${number}'`);
+      if (matched.some((item) => item.connected)) {
+        throw new Error(`ncPins: 引脚 '${ref}.${number}' 在原理图中已连接`);
+      }
+      confirmed.add(number);
+    }
+    ncPinsByRef.set(ref, confirmed);
+  }
   for (const pi of allPins) {
     const isNc = ncPinsByRef.get(pi.comp.designator)?.has(pi.pin.number) ?? false;
     if (!pi.connected) {
@@ -821,7 +836,7 @@ export function runErcAndLint(
             unit: "sheet_10mil"
           },
           objects: [pi.refPin],
-          fixHint: `请连接 '${pi.refPin}' 到目标网络，或若确认悬空请在 DesignSpec.components.ncPins 中显式标注`
+          fixHint: `请连接 '${pi.refPin}' 到目标网络，或确认有意悬空后在 eda_verify_erc 的 ncPins 中声明`
         });
       }
       continue;

@@ -64,6 +64,67 @@ function reqStr(args: Record<string, unknown>, key: string): string {
   return v.trim();
 }
 
+function parsePcbTransactionOp(raw: unknown, index: number): EdaPcbTransactionOp {
+  const at = `operations[${index}]`;
+  if (!isRecord(raw)) throw new Error(`${at} 必须是对象`);
+  const op = raw["op"];
+  const allow = (...keys: string[]) => {
+    const unknown = Object.keys(raw).find((key) => key !== "op" && !keys.includes(key));
+    if (unknown) throw new Error(`${at}.${unknown} 不受 ${String(op)} 支持。可用字段：op, ${keys.join(", ")}`);
+  };
+  const nonempty = (key: string): string => {
+    const value = raw[key];
+    if (typeof value !== "string" || !value.trim()) throw new Error(`${at}.${key} 必须是非空字符串`);
+    return value.trim();
+  };
+  const number = (key: string): number => {
+    const value = raw[key];
+    if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`${at}.${key} 必须是有限数值`);
+    return value;
+  };
+  switch (op) {
+    case "move_component": {
+      allow("ref", "xMil", "yMil", "angle", "layer");
+      const layer = raw["layer"];
+      if (layer !== undefined && layer !== "top" && layer !== "bottom") {
+        throw new Error(`${at}.layer 必须是 top 或 bottom`);
+      }
+      const ref = nonempty("ref");
+      const xMil = raw["xMil"] === undefined ? undefined : number("xMil");
+      const yMil = raw["yMil"] === undefined ? undefined : number("yMil");
+      const angle = raw["angle"] === undefined ? undefined : number("angle");
+      if (xMil === undefined && yMil === undefined && angle === undefined && layer === undefined) {
+        throw new Error(`${at} 需要至少一个位置、角度或图层字段`);
+      }
+      return { op, ref, xMil, yMil, angle, layer };
+    }
+    case "add_track": {
+      allow("net", "layerId", "startX", "startY", "endX", "endY", "widthMil");
+      const layerId = number("layerId");
+      const widthMil = number("widthMil");
+      if (!Number.isInteger(layerId) || layerId <= 0 || widthMil <= 0) {
+        throw new Error(`${at} 的 layerId 必须是正整数，widthMil 必须大于零`);
+      }
+      return {
+        op, net: nonempty("net"), layerId, widthMil,
+        startX: number("startX"), startY: number("startY"), endX: number("endX"), endY: number("endY")
+      };
+    }
+    case "add_via": {
+      allow("net", "xMil", "yMil", "holeMil", "diameterMil");
+      const holeMil = number("holeMil");
+      const diameterMil = number("diameterMil");
+      if (holeMil <= 0 || diameterMil <= holeMil) throw new Error(`${at} 需要 0 < holeMil < diameterMil`);
+      return { op, net: nonempty("net"), xMil: number("xMil"), yMil: number("yMil"), holeMil, diameterMil };
+    }
+    case "clear_routing":
+      allow();
+      return { op };
+    default:
+      throw new Error(`${at}.op 必须是 move_component、add_track、add_via 或 clear_routing`);
+  }
+}
+
 export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePluginConfig> {
   return definePlugin<EdaManufacturePluginConfig>({
     id: "eda-manufacture",
@@ -662,7 +723,12 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               },
               clearExisting: {
                 type: "boolean",
-                description: "布线前是否先调用客户端 pcb_Document.clearRouting 清空已有旧走线（重布时强烈建议设为 true，防止重复叠加走线）"
+                description: "清空旧走线后整板重布（默认 false，保留并复用已有铜线和过孔）"
+              },
+              verifyOnly: { type: "boolean", description: "只回读当前会话中待核对的布线批次，不执行布线或再次保存" },
+              resumePending: {
+                type: "boolean",
+                description: "确认旧批次已提交且磁盘可读后，结算其部分落盘结果，从现有铜线继续规划，只补未连通部分。不能与 verifyOnly、clearExisting 或 save=false 同用"
               },
               fanoutFinePitch: {
                 type: "boolean",
@@ -673,7 +739,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
             required: ["projectDir"],
             additionalProperties: false
           },
-          execute: async (args) => {
+          execute: async (args, signal) => {
             const save = typeof args["save"] === "boolean" ? args["save"] : true;
             const stratRaw = args["strategy"];
             const strategy =
@@ -685,6 +751,9 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
                 : undefined;
             const res = await mfg.runClientAutoRoute(reqStr(args, "projectDir"), {
               save,
+              signal,
+              verifyOnly: args["verifyOnly"] === true,
+              resumePending: args["resumePending"] === true,
               ...(strategy ? { strategy } : {}),
               ...(typeof args["clearExisting"] === "boolean" ? { clearExisting: args["clearExisting"] } : {}),
               ...(typeof args["fanoutFinePitch"] === "boolean"
@@ -964,8 +1033,12 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               save: { type: "boolean", description: "提交后是否自动保存（默认 true）" },
               operations: {
                 type: "array",
-                description: "action='execute' 时的操作数组：move_component / add_track / add_via / clear_routing",
-                items: { type: "object" }
+                description: "execute 时必填。move_component: ref,xMil?,yMil?,angle?,layer?；add_track: net,layerId,startX,startY,endX,endY,widthMil；add_via: net,xMil,yMil,holeMil,diameterMil；clear_routing 无其他字段。坐标以 mil 为单位。",
+                items: {
+                  type: "object",
+                  properties: { op: { type: "string", enum: ["move_component", "add_track", "add_via", "clear_routing"] } },
+                  required: ["op"]
+                }
               }
             },
             required: ["projectDir", "action"],
@@ -975,66 +1048,11 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
             if (!mfg.runPcbTransaction) throw new Error("当前服务未启用 runPcbTransaction");
             const rawAct = args["action"];
             const action = rawAct === "undo" || rawAct === "redo" ? rawAct : "execute";
-            const ops: EdaPcbTransactionOp[] = [];
-            if (Array.isArray(args["operations"])) {
-              for (const item of args["operations"]) {
-                if (!isRecord(item) || typeof item["op"] !== "string") continue;
-                if (item["op"] === "move_component" && typeof item["ref"] === "string") {
-                  const layer =
-                    item["layer"] === "bottom"
-                      ? "bottom"
-                      : item["layer"] === "top"
-                        ? "top"
-                        : undefined;
-                  ops.push({
-                    op: "move_component",
-                    ref: item["ref"],
-                    ...(typeof item["xMil"] === "number" ? { xMil: item["xMil"] } : {}),
-                    ...(typeof item["yMil"] === "number" ? { yMil: item["yMil"] } : {}),
-                    ...(typeof item["angle"] === "number" ? { angle: item["angle"] } : {}),
-                    ...(layer ? { layer } : {})
-                  });
-                } else if (
-                  item["op"] === "add_track" &&
-                  typeof item["net"] === "string" &&
-                  typeof item["layerId"] === "number" &&
-                  typeof item["startX"] === "number" &&
-                  typeof item["startY"] === "number" &&
-                  typeof item["endX"] === "number" &&
-                  typeof item["endY"] === "number" &&
-                  typeof item["widthMil"] === "number"
-                ) {
-                  ops.push({
-                    op: "add_track",
-                    net: item["net"],
-                    layerId: item["layerId"],
-                    startX: item["startX"],
-                    startY: item["startY"],
-                    endX: item["endX"],
-                    endY: item["endY"],
-                    widthMil: item["widthMil"]
-                  });
-                } else if (
-                  item["op"] === "add_via" &&
-                  typeof item["net"] === "string" &&
-                  typeof item["xMil"] === "number" &&
-                  typeof item["yMil"] === "number" &&
-                  typeof item["holeMil"] === "number" &&
-                  typeof item["diameterMil"] === "number"
-                ) {
-                  ops.push({
-                    op: "add_via",
-                    net: item["net"],
-                    xMil: item["xMil"],
-                    yMil: item["yMil"],
-                    holeMil: item["holeMil"],
-                    diameterMil: item["diameterMil"]
-                  });
-                } else if (item["op"] === "clear_routing") {
-                  ops.push({ op: "clear_routing" });
-                }
-              }
+            if (action === "execute" && (!Array.isArray(args["operations"]) || args["operations"].length === 0)) {
+              throw new Error("execute 至少需要一项 PCB 操作");
             }
+            const ops = action === "execute" && Array.isArray(args["operations"])
+              ? args["operations"].map(parsePcbTransactionOp) : [];
             const res = await mfg.runPcbTransaction(reqStr(args, "projectDir"), {
               action,
               ...(typeof args["name"] === "string" ? { name: args["name"] } : {}),

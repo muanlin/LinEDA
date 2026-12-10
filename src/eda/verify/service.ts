@@ -42,9 +42,9 @@ const GATE_LOCAL_CLAIMS: Readonly<Record<EdaVerifyGate, string>> = {
   format: "Format Gate (F001–F006)：.eprj3 清单无重复节点/UUID 冲突、文档头、嵌入符号/封装引用、标准 A4 图框与板框存在性",
   erc: "ERC (E001–E006)：原理图悬空引脚、单脚网络、电源-地短路、悬空导线、跨页端口与重复位号",
   lint: "Layout Lint (L001–L010)：原理图元件重叠、导线穿体、PCB 重复位号、电源/地朝向、属性完整性、符号非空、文字/标签碰撞、超长显示名、A4 越界/标题栏侵入与电感/电容布局方向",
-  intent: "Design Intent (I001–I010)：USB-C CC 下拉、LDO/Buck 去耦、LED 极性、分压比/Vref 校验、差分对、异步 Buck 续流二极管与开关节点保护",
+  intent: "Design Intent (I001–I011)：USB-C CC 下拉、充电器规格复核、LDO/Buck 去耦、LED 极性、分压比/Vref 校验、差分对、异步 Buck 续流二极管与开关节点保护",
   netlist: "Netlist Audit (N001–N004)：DesignSpec ↔ 原理图 ↔ PCB 逐脚网表全量比对与 NC 隔离验证",
-  drc: "Local AABB DRC (D001–D016)：线宽、异网间距、板边安全距、过孔钻孔/焊环、锐角(<45°)、器件重叠/出板框、封装丝印完整性与散热焊盘过孔（AABB 近似）"
+  drc: "Local AABB DRC (D001–D017)：线宽、异网铜/过孔/钻孔间距、板边安全距、过孔钻孔/焊环、锐角(<45°)、器件重叠/出板框、封装丝印完整性与散热焊盘过孔（AABB 近似）"
 };
 
 export function createEdaVerifyService(workspaceRoot: string): EdaVerifyService {
@@ -75,7 +75,7 @@ export function createEdaVerifyService(workspaceRoot: string): EdaVerifyService 
         gateSet.has("netlist");
 
       if (needSchAnalysis) {
-        const { netlist, ercFindings, lintFindings } = runErcAndLint(geometry, spec, loaded);
+        const { netlist, ercFindings, lintFindings } = runErcAndLint(geometry, spec, loaded, options.ncPins);
         if (gateSet.has("erc")) {
           findings.push(...ercFindings);
         }

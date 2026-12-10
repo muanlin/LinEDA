@@ -49,6 +49,8 @@ output/
 renders/
 screenshots/
 _review/
+/review_shot/
+/mfg/
 scratch/
 test-output/
 live-test*

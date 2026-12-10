@@ -88,6 +88,19 @@ try {
   assert.ok(versionOut.stdout.includes("LinCode runtime v"), `缺少运行时版本: ${versionOut.stdout}`);
   console.log(`[verify-pack] headless 冒烟通过 · ${versionOut.stdout.trim()}`);
 
+  // 工作区没有 .env 时，从本地凭证装配 DeepSeek；退出交互，不发送模型请求。
+  const credentialsPath = join(parent, "test-credentials.json");
+  writeFileSync(credentialsPath, JSON.stringify({ DEEPSEEK_API_KEY: "offline-pack-test" }));
+  const deepSeekEnv = { ...process.env, LINCODE_CREDENTIALS_PATH: credentialsPath };
+  delete deepSeekEnv.DEEPSEEK_API_KEY;
+  const deepSeek = spawnSync(
+    process.execPath,
+    [join(appRoot, "dist/bin/lineda.js"), "--config", join(appRoot, "configs/eda-deepseek-tui.yaml"), "--no-update-check"],
+    { cwd: projectDir, env: deepSeekEnv, input: "/exit\n", encoding: "utf-8", timeout: 15_000 }
+  );
+  assert.equal(deepSeek.status, 0, `DeepSeek 本地凭证装配失败: ${deepSeek.stderr}`);
+  assert.match(deepSeek.stdout, /DeepSeek.*deepseek-flash/i);
+
   // 4. 装配 + LDO 离线链路（脚本置于应用目录，cwd 为工程目录）
   copyFileSync(join(repoRoot, "examples/08-typec-ldo-benchmark/design.spec.json"), join(projectDir, "design.spec.json"));
   const probePath = join(appDir, "verify-pack-probe.mjs");
@@ -100,7 +113,7 @@ import { Eprj3EngineServiceKey, EdaVerifyServiceKey } from "lineda/sdk";
 const appRoot = resolve(import.meta.dirname, "node_modules/lineda");
 const req = createRequire(resolve(appRoot, "package.json"));
 const { startFromAppConfig, resolveBootstrapAppConfig } = await import(pathToFileURL(req.resolve("lincode/host")).href);
-const { ToolRegistryKey } = await import(pathToFileURL(req.resolve("lincode/sdk")).href);
+const { ToolRegistryKey, TuiLogoKey } = await import(pathToFileURL(req.resolve("lincode/sdk")).href);
 const lcPkg = JSON.parse(await readFile(req.resolve("lincode/package.json"), "utf-8"));
 const ws = process.cwd();
 const { appConfig } = await resolveBootstrapAppConfig({
@@ -123,6 +136,7 @@ try {
   const pcbJ1 = geometry.pcbs[0].components.find((c) => c.designator === "J1");
   console.log("RESULT:" + JSON.stringify({
     lincodeVersion: lcPkg.version,
+    logoRows: runtime.getService(TuiLogoKey).renderLines(false).length,
     tools: names.filter((n) => n.startsWith("eda_")),
     buildOk: build.ok, written: build.written, mode: build.instantiationMode,
     projectDir: build.projectDir, verifyOk: report.ok,
@@ -138,8 +152,9 @@ try {
   const result = JSON.parse(line.slice("RESULT:".length));
 
   // 5. 断言：工具集、离线链路、单位红线、工程落点
+  assert.equal(result.logoRows, 4, "安装包应能装配 LinEDA TUI Logo 插件");
   for (const name of [
-    "eda_project_inspect", "eda_geometry_query", "eda_design_plan", "eda_project_build", "eda_project_patch",
+    "eda_project_inspect", "eda_geometry_query", "eda_design_plan", "eda_project_build",
     "eda_verify_all", "eda_verify_erc", "eda_verify_netlist", "eda_verify_drc"
   ]) {
     assert.ok(result.tools.includes(name), `缺少工具 ${name}`);

@@ -174,6 +174,8 @@ export interface Eprj3PcbGeometry {
   readonly components: readonly Eprj3PcbComponentGeometry[];
   readonly tracks: readonly Eprj3PcbTrackGeometry[];
   readonly vias: readonly Eprj3PcbViaGeometry[];
+  /** PCB 层 12 上的机械开槽，两层铜均须避让。 */
+  readonly slots?: readonly { readonly id: string; readonly bbox: BoundingBox2D }[] | undefined;
   readonly hasBottomLayerComponents: boolean;
   readonly warnings: readonly string[];
 }
@@ -315,6 +317,15 @@ export interface DesignPcbProximity {
   readonly ref: string;
   readonly nearRef: string;
   readonly maxDistanceMil: number;
+  readonly pin?: string | undefined;
+  readonly nearPin?: string | undefined;
+}
+
+export interface DesignBatteryCharging {
+  readonly chargerRef: string;
+  readonly cellMaxChargeVoltage: number;
+  readonly cellMaxChargeCurrentMa: number;
+  readonly usbInputLimitMa: number;
 }
 
 export interface DesignSelectionEvidence {
@@ -334,6 +345,7 @@ export interface DesignSpec {
   readonly nets: Readonly<Record<string, readonly string[]>>;
   /** 影响关键选型和电路决定的原厂资料章节及适用工况。 */
   readonly evidence?: readonly DesignSelectionEvidence[] | undefined;
+  readonly batteryCharging?: DesignBatteryCharging | undefined;
   readonly sch: {
     readonly place: readonly DesignSchPlaceSpec[];
     readonly wires: readonly DesignSchWireSpec[];
@@ -347,6 +359,7 @@ export interface DesignSpec {
   };
   readonly pcb?: {
     readonly place: readonly DesignPcbPlaceSpec[];
+    readonly edgeAccess?: readonly DesignPcbEdgeAccess[] | undefined;
     readonly tracks?: readonly DesignPcbTrackSpec[] | undefined;
     readonly vias?: readonly DesignPcbViaSpec[] | undefined;
     /** 为 true 或提供边距/间距配置时，自动为未放置或全部器件生成无重叠、不越框的紧凑布局坐标 */
@@ -355,10 +368,20 @@ export interface DesignSpec {
   readonly intent?: readonly DesignIntentRule[] | undefined;
 }
 
+export interface DesignPcbEdgeAccess {
+  readonly ref: string;
+  readonly edge: "left" | "right" | "bottom" | "top";
+  /** 插口面中心与出线方向，使用封装本地坐标。 */
+  readonly mouthXMil: number;
+  readonly mouthYMil: number;
+  readonly outwardAngle: number;
+  readonly maxInsetMil: number;
+}
+
 // ── 写盘前连通性预检、构建与记录级增量 Patch ────────────────────────────
 
 export interface ConnectivityIssue {
-  readonly code: "PRE001" | "PRE002" | "PRE003" | "PRE004" | "PRE005" | "PRE006" | "PRE007" | "PRE008" | "PRE009";
+  readonly code: "PRE001" | "PRE002" | "PRE003" | "PRE004" | "PRE005" | "PRE006" | "PRE007" | "PRE008" | "PRE009" | "PRE010" | "PRE011";
   readonly severity: "error" | "warning";
   readonly sheet?: string | undefined;
   readonly net?: string | undefined;
@@ -387,7 +410,7 @@ export interface Eprj3BuildOptions {
   readonly planOnly?: boolean | undefined;
   readonly overwrite?: boolean | undefined;
   readonly allowConnectivityWarnings?: boolean | undefined;
-  /** 构建模式：auto（默认，客户端就绪且含系统库器件时走官方客户端实例化）、client（强制客户端官方实例化）、offline（纯离线矢量构建） */
+  /** 默认 client；auto 为兼容别名。offline 仅供 SDK 调用者显式生成校验草稿。 */
   readonly mode?: "auto" | "client" | "offline" | undefined;
 }
 
@@ -468,6 +491,7 @@ export interface Eprj3EngineService {
   queryGeometry(projectDir: string): Promise<Eprj3GeometryReport>;
   planDesign(rawSpec: unknown): Eprj3PlanReport;
   buildDesign(rawSpec: unknown, options: Eprj3BuildOptions): Promise<Eprj3BuildResult>;
+  retryPublish(stageDir: string): Promise<Eprj3ProjectSummary>;
   patchProject(
     projectDir: string,
     operations: readonly Eprj3PatchOperation[]
@@ -771,6 +795,8 @@ export interface EdaVerifyOptions {
   readonly gates?: readonly EdaVerifyGate[] | undefined;
   /** 可选 DesignSpec，用于逐脚网表审计（Design ↔ SCH ↔ PCB）与 Design Intent 检查 */
   readonly designSpec?: unknown;
+  /** ERC 的有意悬空引脚，按实际原理图位号和引脚号填写。 */
+  readonly ncPins?: Readonly<Record<string, readonly string[]>> | undefined;
   /** 可选 DRC 制造规则覆写 */
   readonly drcRules?: EdaDrcRules | undefined;
 }
@@ -817,6 +843,13 @@ export interface EdaClientDrcViolation {
   readonly message: string;
   readonly net?: string | undefined;
   readonly designator?: string | undefined;
+  readonly category?: string | undefined;
+  readonly objects?: readonly { readonly id: string; readonly type?: string | undefined }[] | undefined;
+  readonly layerIds?: readonly number[] | undefined;
+  /** 原样呈现客户端值，避免在规则未确定单位时误换算。 */
+  readonly nativePosition?: { readonly x: number; readonly y: number } | undefined;
+  readonly nativeDistance?: number | undefined;
+  readonly nativeClearance?: number | undefined;
 }
 
 export interface EdaClientDrcResult {
@@ -1007,7 +1040,13 @@ export interface EdaClientDfmResult {
 
 export interface EdaAutoRouteResult {
   readonly ok: boolean;
-  readonly saved: boolean;
+  /** null 表示客户端写入后尚未确认磁盘最终状态。 */
+  readonly saved: boolean | null;
+  readonly committed?: boolean | undefined;
+  readonly persistence?: "verified" | "pending" | "partial" | undefined;
+  readonly missingTracks?: number | undefined;
+  readonly missingVias?: number | undefined;
+  readonly requestedStrategy?: "client" | "client_ultrafast" | undefined;
   readonly strategy?: "netclass_astar" | "client" | "client_ultrafast" | "auto" | undefined;
   readonly tracksAdded?: number | undefined;
   readonly viasAdded?: number | undefined;
@@ -1182,6 +1221,7 @@ export interface EdaPcbTransactionResult {
   readonly rolledBack: boolean;
   readonly committed?: boolean | undefined;
   readonly saved?: boolean | undefined;
+  readonly confirmedCount?: number | undefined;
   readonly errors: readonly string[];
   readonly message: string;
 }
@@ -1259,6 +1299,9 @@ export interface EdaManufactureService {
       readonly strategy?: "netclass_astar" | "client" | "client_ultrafast" | "auto" | undefined;
       readonly clearExisting?: boolean | undefined;
       readonly fanoutFinePitch?: boolean | undefined;
+      readonly signal?: AbortSignal | undefined;
+      readonly verifyOnly?: boolean | undefined;
+      readonly resumePending?: boolean | undefined;
     }
   ): Promise<EdaAutoRouteResult>;
   captureScreenshots(projectDir: string, options: EdaScreenshotOptions): Promise<EdaScreenshotResult>;
@@ -1286,12 +1329,14 @@ export interface EdaConvergenceStatus {
 
 export interface EdaDeliveryReport {
   readonly ok: boolean;
+  readonly releaseStatus: "blocked" | "review-pending";
   readonly projectName: string;
   readonly projectDir: string;
   readonly summary: Eprj3ProjectSummary;
   readonly offlineVerify: EdaVerifyReport;
   readonly clientSchDrc?: EdaClientDrcResult | undefined;
   readonly clientPcbDrc?: EdaClientDrcResult | undefined;
+  readonly clientDfm?: EdaClientDfmResult | undefined;
   readonly screenshots?: readonly EdaScreenshotItem[] | undefined;
   readonly lastManufacturingExport?: EdaManufactureExportResult | undefined;
   readonly pendingChecks?: readonly string[] | undefined;

@@ -2,7 +2,7 @@
 
 基于 **LinCode**「牢固的基础框架 + 可插拔的业务插件」理念构建的本地 TypeScript **AI EDA Agent**，面向 **嘉立创EDA专业版 CLI（`lceda-pro` / `easyeda-pro`）** 与 **`.eprj3` 文件夹工程格式**，覆盖原理图设计、PCB 布局布线、多级电气与规则校验、多模态视觉自检与制造文件导出全流程。
 
-> **当前版本：1.2.1**。LinEDA 以「应用包 + LinCode 运行时依赖」形态发布：唯一运行时依赖为 `lincode`，八个 EDA 插件经 `lineda/eda/plugins/*` 公开子路径由 LinCode 宿主装配。已提供 `.eprj3` 离线引擎、嘉立创EDA CLI 桥接、六项离线校验、制造导出与 Web EDA 面板。可用样板见 [基准目录](docs/benchmarks/README.md) 与 [Type-C LDO 基准](examples/08-typec-ldo-benchmark/design.spec.json)，客户端和制造交付结果按每次运行的证据验收。
+> **当前版本：1.2.2**。LinEDA 以「应用包 + LinCode 运行时依赖」形态发布：唯一运行时依赖为 `lincode`，八个 EDA 插件经 `lineda/eda/plugins/*` 公开子路径由 LinCode 宿主装配。两套 TUI 配置通过 [LinEDA Logo 插件](src/tui/plugins/logo.ts) 加载欢迎页标志。已提供 `.eprj3` 离线引擎、嘉立创EDA CLI 桥接、六项离线校验、制造导出与 Web EDA 面板。可用样板见 [基准目录](docs/benchmarks/README.md) 与 [Type-C LDO 基准](examples/08-typec-ldo-benchmark/design.spec.json)，客户端和制造交付结果按每次运行的证据验收。
 
 ## 核心设计理念
 
@@ -19,13 +19,13 @@
 | :--- | :--- | :--- |
 | [docs/DESIGN_PROPOSAL.md](docs/DESIGN_PROPOSAL.md) | 总体架构设计、LinCode 复用策略、EDA 契约与 Phase 0–6 实施路线 | 已确认 |
 | [GEMINI.md](GEMINI.md) / [AGENTS.md](AGENTS.md) / [CONTRIBUTING.md](CONTRIBUTING.md) | 上下文路由、严格编码约束、验证分工与版本化提交规范 | 已完成 |
-| [deps/lincode-1.4.6.tgz](deps) / [src/sdk.ts](src/sdk.ts) | LinCode 运行时依赖（微内核、模型、工具、策略、TUI & Web UI）与公共 SDK 出口（`lineda/sdk` = `lincode/sdk` + EDA 契约） | 已完成 |
+| [deps/lincode-1.4.8.tgz](deps) / [src/sdk.ts](src/sdk.ts) | LinCode 运行时依赖（微内核、模型、工具、策略、TUI & Web UI）与公共 SDK 出口（`lineda/sdk` = `lincode/sdk` + EDA 契约） | 已完成 |
 | [bin/lineda.ts](bin/lineda.ts) / [configs](configs) | `lineda` CLI 入口（`lincode/host` 薄启动器）与五套 EDA 配置（Mock TUI/Web、DeepSeek TUI/Web、无人值守基准） | 已完成 |
 | [src/eda/eprj3](src/eda/eprj3) / [src/eda/design](src/eda/design) / [src/eda/plugins/eprj3.ts](src/eda/plugins/eprj3.ts) | `.eprj3` V3 日志无损引擎、双尺度坐标、写盘前连通性门禁、增量 Patch 与 5 个 EDA 工具 | 已完成（Phase 2） |
 | [src/eda/cli](src/eda/cli) / [src/eda/plugins/cli.ts](src/eda/plugins/cli.ts) / [src/eda/plugins/library.ts](src/eda/plugins/library.ts) | 嘉立创 CLI 探测与无头托管会话、官方器件库搜索与真实引脚/封装几何缓存 | 已完成（Phase 3） |
 | [src/eda/verify](src/eda/verify) / [src/eda/plugins/verify.ts](src/eda/plugins/verify.ts) | 六项离线校验（Format/ERC/Lint/Intent/Netlist/AABB DRC），交付时启用走线及过孔布通检查 | 已实现（Phase 4） |
 | [src/eda/manufacture](src/eda/manufacture) / [src/eda/workflow](src/eda/workflow) / [src/eda/plugins/manufacture.ts](src/eda/plugins/manufacture.ts) / [src/eda/plugins/workflow.ts](src/eda/plugins/workflow.ts) | 客户端网表/双端 DRC（含 PCB `checkDetailed`）、设计规则管理器（`eda_pcb_rules`）、增强铺铜（直连/发散）、规则驱动双层布线、多模态 PNG 截图、制造导出与权威硬件设计规范（`eda_design_rules`） | 已完成（Phase 5） |
-| [src/eda/skill](src/eda/skill) / [src/eda/plugins/jlc-skill.ts](src/eda/plugins/jlc-skill.ts) / [vendor/easyeda-eprj3-skill](vendor/easyeda-eprj3-skill) | 嘉立创官方 `easyeda-eprj3-skill` 原版同步与插件化适配（`eda_skill_guide` / `eda_skill_check` / `eda_skill_run` / `/eda-skill`） | 已完成 |
+| [src/eda/skill](src/eda/skill) / [src/eda/plugins/jlc-skill.ts](src/eda/plugins/jlc-skill.ts) / [vendor/easyeda-eprj3-skill](vendor/easyeda-eprj3-skill) | 嘉立创官方 `easyeda-eprj3-skill` 原版同步与插件化适配（`eda_skill_guide` / `eda_skill_check` / `/eda-skill`） | 已完成 |
 | [src/eda/plugins/web-panel.ts](src/eda/plugins/web-panel.ts) / [examples/08-typec-ldo-benchmark/design.spec.json](examples/08-typec-ldo-benchmark/design.spec.json) | Web UI EDA 控制面板（工程/BOM/校验/截图）与 Type-C 5V→3.3V LDO 样板基准 | 已完成（Phase 6） |
 
 ## 环境要求与验证命令
@@ -51,9 +51,29 @@ node bin/lineda.ts --config configs/eda-deepseek-tui.yaml
 node bin/lineda.ts --config configs/eda-deepseek-web.yaml
 ```
 
+启动时按顺序查找 `DEEPSEEK_API_KEY`、工作目录或安装目录的 `.env`、用户的 `~/.lincode/credentials.json`（可用 `LINCODE_CREDENTIALS_PATH` 指定）。TUI 中用 `/model` 选 DeepSeek 后可继续选思考档位，也可以用 `/thinking` 调整当前模型。用模型菜单中的 Ctrl+K 更新本地凭证。
+
 原厂资料可用 `eda_research` 按 URL 和关键词读取，直连取得的 PDF 由内置引擎提取。工作区已有的 PDF 可用 `read_document`，传入工作区相对路径。扫描版手册的图像需要另行识读。
 
-构建先在暂存目录生成和回读工程，再发布到目标目录。已有工程只能显式 `overwrite=true` 重建，局部改动使用 `eda_project_patch`。`eda_delivery_report` 显示已执行的离线检查、客户端复核状态和最近一次制造导出的缺项。投产前仍需在客户端核对真实 DRC、铺铜和制造资料。
+模型通过 `eda_project_build` 调用嘉立创EDA专业版 CLI 绘制原理图和 PCB。两类文档在暂存工程内保存成功并回读后才发布。CLI 不可用或保存失败会返回错误，保留已有工程。已有工程只能显式 `overwrite=true` 重建，局部改动通过原理图和 PCB 客户端工具完成。模型可使用离线只读预检、校验与预览。`eda_delivery_report` 显示已执行的离线检查、客户端复核状态和最近一次制造导出的缺项。投产前仍需在客户端核对真实 DRC、铺铜和制造资料。
+
+客户端工程发布使用单独的副本，避免 Windows 上的文件句柄阻止移动客户端写出的目录。若发布失败，修复目标占用后，将错误返回的 `stageDir` 交给 `eda_project_retry_publish`。重试仅发布已验证的成果，并检查暂存内容和目标工程是否发生改动。
+
+要局部修改已有工程，给 `eda_sch_replace_component`、`eda_pcb_transaction` 或 `eda_cli_invoke` 传入原工程的 `projectDir`。嘉立创 CLI 打开原工程，并可把修改保存回原文件。新建和整板重建才走暂存发布。官方库按名称放置失败时，构建可用同一器件的 UUID 继续尝试放置，并在客户端保留器件属性和位号。
+
+PCB 事务的每项操作用 `op` 指明类型，例如 `add_via` 的外径字段为 `diameterMil`。整批参数通过校验后才打开工程。带 `projectDir` 的 `eda_cli_invoke` 会等待工程就绪，可指定 `document: "pcb"` 或 `document: "schematic"` 等待唯一的对应图页就绪，多文档工程由脚本按 UUID 打开目标图页。官方异步布线超时时会请求取消作业并回滚命令组，保存结果以工具返回的 `saved` 为准。
+
+规则布线和 PCB 事务在客户端确认图元后才提交。保存后按走线覆盖和过孔位置回读磁盘。规则布线返回 `persistence: "pending"` 时，可在同一会话传 `verifyOnly: true` 回读。已提交但仅部分落盘时，传 `resumePending: true` 可基于当前铜线和过孔重新规划缺口。自动布线和事务都避让板上及封装内可解析的机械开槽，最终间距仍由客户端 DRC 复核。
+
+`eda_verify_erc` 可单独传入 `ncPins: {"U3":["4"]}` 声明有意悬空的引脚，工具会核对位号、引脚号和实际连接状态。
+
+工程预检要求已解析的引脚在 `nets` 中声明网络，或在对应器件的 `ncPins` 中声明有意悬空。常用标称值写法 `5K1`、`5k1` 和 `5.1k` 均解析为 5100 Ω。
+
+选型以立创商城料号核对规格和引脚，支持同规格替代。可用 `batteryCharging` 填写充电器位号、电芯允许的电压/电流和 USB 输入预算。已覆盖的充电器若存在型号、恒压或电流差异，会在预检与交付报告中提示复核。
+
+设置 `pcb.edgeAccess` 可校验已锁定接口的插口面位置和朝向。`pcb.autoPlace.proximity` 可用成对的 `pin` 与 `nearPin` 按焊盘中心约束距离。PCB 事务在打开客户端前拦截新增走线与异网过孔的间距冲突。本地 DRC 报告此类问题为 D017。
+
+交付报告分别展示客户端 DRC、DFM、当前工程版本的制造文件，以及仍待复核的投产事项。
 
 规则驱动布线写入、原生清线重布和 PCB 批量事务需要客户端提供命令组的开启、提交与回滚 API。工具会在 API 不可用时返回明确的失败信息。
 

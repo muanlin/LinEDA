@@ -5,7 +5,6 @@
  * 以标准 LinCode 插件形态挂载到微内核：
  * - 提供 `EdaJlcSkillServiceKey` 服务契约；
  * - 注册只读工具 `eda_skill_guide`（阅读官方 SKILL.md / docs / 18 套官方 Recipe）与 `eda_skill_check`（执行只读官方校验与检索脚本）；
- * - 注册写入/执行工具 `eda_skill_run`（在 path-guard 与 PluginScope 托管下直接运行原版官方脚本）；
  * - 注册 `/eda-skill` 斜杠命令查看上游版本、Recipe 与可用脚本清单。
  */
 
@@ -19,10 +18,7 @@ import {
   type ToolDefinition
 } from "lincode/sdk";
 import { EdaJlcSkillServiceKey, JlcCliServiceKey } from "../contracts/eda.ts";
-import {
-  ALLOWED_JLC_SKILL_SCRIPTS,
-  createEdaJlcSkillService
-} from "../skill/jlc-skill-adapter.ts";
+import { createEdaJlcSkillService } from "../skill/jlc-skill-adapter.ts";
 
 export interface EdaJlcSkillPluginConfig {
   readonly rootDir: string;
@@ -170,6 +166,9 @@ export function createEdaJlcSkillPlugin(): PluginDefinition<EdaJlcSkillPluginCon
         async execute(args, signal) {
           const script = String(args["script"] ?? "");
           const cliArgs = parseStringArray(args["args"]);
+          if (cliArgs.some((arg) => /^--(?:cli|out|out-dir|output|save)(?:=|$)/i.test(arg))) {
+            throw new Error("官方只读检查使用配置的嘉立创EDA CLI 并将结果返回给调用方，不接收 CLI 或写盘参数");
+          }
           const timeoutMs = typeof args["timeoutMs"] === "number" ? args["timeoutMs"] : undefined;
           const res = await service.runScript(
             {
@@ -184,48 +183,7 @@ export function createEdaJlcSkillPlugin(): PluginDefinition<EdaJlcSkillPluginCon
         }
       };
 
-      const runTool: ToolDefinition = {
-        name: "eda_skill_run",
-        description:
-          `在 LinCode path-guard 与 PluginScope 托管下直接运行嘉立创官方 easyeda-eprj3-skill 原版脚本（零改写保留上游完整能力，自动注入 --cli）。可用脚本: ${[...ALLOWED_JLC_SKILL_SCRIPTS].sort().join(", ")}。`,
-        parameters: {
-          type: "object",
-          properties: {
-            script: {
-              type: "string",
-              description: "官方脚本名（不含 .js 后缀），如 build / eda / autofix / init / intake / add-wire / pack"
-            },
-            args: {
-              type: "array",
-              items: { type: "string" },
-              description: "透传给官方脚本的参数数组，如 ['--design', 'MyProj/design.json', '--dir', 'MyProj', '--report', 'MyProj/build.json']"
-            },
-            timeoutMs: {
-              type: "number",
-              description: "可选超时（毫秒，默认 180000）"
-            }
-          },
-          required: ["script"],
-          additionalProperties: false
-        },
-        async execute(args, signal) {
-          const script = String(args["script"] ?? "");
-          const cliArgs = parseStringArray(args["args"]);
-          const timeoutMs = typeof args["timeoutMs"] === "number" ? args["timeoutMs"] : undefined;
-          const res = await service.runScript(
-            {
-              script,
-              args: cliArgs,
-              readOnlyOnly: false,
-              ...(timeoutMs !== undefined ? { timeoutMs } : {})
-            },
-            signal
-          );
-          return JSON.stringify(res, null, 2);
-        }
-      };
-
-      for (const tool of [guideTool, checkTool, runTool]) {
+      for (const tool of [guideTool, checkTool]) {
         ctx.onDispose(tools.register(tool));
       }
 

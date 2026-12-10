@@ -26,10 +26,10 @@ import { formatDesignRules, type EdaDesignRuleDomain } from "../workflow/design-
 import { readEdaSource, searchEdaSources } from "../workflow/research.ts";
 
 const DESIGN_STAGES = {
-  research: "先判断目标工况和拓扑。用 eda_research 查原厂资料，记录影响选型的工况、依据、原始 URL 和章节；用 eda_lib_search / eda_lib_resolve 批量核对型号、引脚和封装。搜索服务无法返回正文时，先从器件库获取候选型号，再用 eda_research(sourceUrl) 打开已知的原厂产品页或 PDF（如 TI 的 https://www.ti.com/product/<型号>）。型号或数据不足时保留具体待验证项。",
+  research: "以立创商城核对料号、订货型号、引脚和封装，允许经参数及引脚核对的同规格替代。查资料时记录影响选型的工况、原始 URL 和章节。资料有冲突时记录待复核项，勿用通用系列名掩盖不同电压后缀。为充电器声明电芯电压、电流和 USB 输入预算，打开原厂资料核对温控和 PROG 参数。",
   schematic: "根据选型证据给出逐脚网表、外围取值与功能分组。把关键证据写入 DesignSpec.evidence（位号、网址、章节、适用工况）。用 sch.autoPlaceGroups 表达顺序并启用 sch.autoWire，只有必要位置才提供 10 mil 坐标。先用 eda_design_plan 预检，再以 mode='client' 构建实机工程。",
-  pcb: "先表达接口锚点与器件相对位置，用 pcb.autoPlace.proximity 给关键器件提供最大原点距离（mil）。用 eda_route_design 下发网络类线宽与工艺间距并布线。根据实际失败网络和位置决定局部调整；需要铺铜时明确网络、层和连接方式。",
-  review: "核对逐脚网表、关键位距和线宽、原理图及 PCB 客户端 DRC。用客户端截图确认可读性，按用户目标导出并记录实际文件。要求制造资料时给 eda_delivery_report 传 requireManufacturingArtifacts=true。"
+  pcb: "插接器先用 pcb.edgeAccess 约束插口朝向和板边距离，并锁定落点。关键去耦用 pcb.autoPlace.proximity 的 pin/nearPin 约束焊盘距离。用 eda_route_design 下发网络类线宽与工艺间距并布线，按失败图元局部处理，保留已验证的制造规则。",
+  review: "逐脚校验并复核同一版原理图与 PCB 的客户端 DRC、DFM、丝印及机械可达性。出现 Import Changes 时查看差异，再用 CLI 同步、保存和回读后复跑，不因本地网表通过就忽略。制造文件按当前工程版本导出，requireManufacturingArtifacts=true 只核验产物，投产仍需人工检查与实测。"
 } as const;
 
 /**
@@ -39,7 +39,10 @@ const DESIGN_STAGES = {
 const EDA_WORKFLOW_INSTRUCTION =
   "在可用 EDA 工具完成板卡设计时，使用 eda_workflow_stage 查看当前阶段的决策与工具。" +
   "从用户需求与原厂资料判断拓扑和器件，表达网表及关键布局规则，由工具生成图纸。" +
-  "按实际工具反馈修正设计；遇到工程限制时定位具体对象、工况与取舍。";
+  "原理图和 PCB 的绘制及工程修改只能通过嘉立创EDA专业版 CLI 工具执行。CLI 断连或保存失败时报告具体错误，停止生成工程并等待恢复。" +
+  "修改已有工程时沿用原 projectDir，由 CLI 打开并保存同一个项目。器件改动用 eda_sch_replace_component，PCB 局部改动用 eda_pcb_transaction，其他原生操作可用 eda_cli_invoke。只有新建或用户要求整板重建时才调用 eda_project_build。" +
+  "按工具返回里的 ok、saved 和磁盘回读结果判断写入是否成功。布线 persistence=pending 时先用 verifyOnly=true 回读，确认已提交但只部分落盘后用 resumePending=true 从磁盘增量补线。飞线结果 hasMore=true 时，网络列表仅覆盖当前返回的飞线。" +
+  "按实际工具反馈修正设计；区分公式估算、软件校验和实测。没有波形或采样证据时只报告 555 频率、占空比和 LED 电流的设计目标。";
 
 function parseTrackRules(raw: unknown): EdaPcbTrackRuleSpec[] {
   if (!Array.isArray(raw) || raw.length === 0) throw new Error("trackRules 需要非空数组");
@@ -174,7 +177,7 @@ export function createEdaWorkflowPlugin(): PluginDefinition {
               },
               required: ["projectDir", "trackRules"], additionalProperties: false
             },
-            async execute(args) {
+            async execute(args, signal) {
               const projectDir = args["projectDir"];
               if (typeof projectDir !== "string" || !projectDir.trim()) throw new Error("projectDir 必须是非空字符串");
               const trackRules = parseTrackRules(args["trackRules"]);
@@ -182,7 +185,7 @@ export function createEdaWorkflowPlugin(): PluginDefinition {
               if (clearanceMil !== undefined && (typeof clearanceMil !== "number" || !Number.isFinite(clearanceMil) || clearanceMil <= 0)) {
                 throw new Error("clearanceMil 必须大于零");
               }
-              return JSON.stringify(await routeAndReviewDesign(eprj3, manufacture, projectDir.trim(), trackRules, clearanceMil));
+              return JSON.stringify(await routeAndReviewDesign(eprj3, manufacture, projectDir.trim(), trackRules, clearanceMil, signal));
             }
           })] : []),
           tools.register({
@@ -194,7 +197,7 @@ export function createEdaWorkflowPlugin(): PluginDefinition {
               properties: {
                 projectDir: { type: "string", description: "工作区内的 .eprj3 工程目录相对路径" },
                 designSpec: { type: "object", description: "可选：仅在未通过本会话 eda_project_build 构建时提供，否则请省略以自动复用缓存" },
-                runClientChecks: { type: "boolean", description: "是否同时运行客户端原理图与 PCB DRC（需客户端就绪）" },
+                runClientChecks: { type: "boolean", description: "同时运行客户端原理图/PCB DRC 和 DFM；DFM 不可用时列为待复核" },
                 requireManufacturingArtifacts: { type: "boolean", description: "要求当前版本的原生 Gerber、BOM 和 CPL 都能回读校验" },
                 screenshotOutDir: { type: "string", description: "可选：同时导出原理图/PCB PNG 截图的目录" }
               },

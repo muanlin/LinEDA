@@ -1,6 +1,6 @@
 # LinEDA 总体架构与分阶段实施方案
 
-> **实现基线**：LinEDA `1.2.1`（应用包形态：基座由 `lincode` 运行时依赖提供，仓库内仅保留 EDA 领域代码与插件）。本文保留 Phase 0–6 的设计路线与验收目标。实际入口与当前实现见 [README](../README.md) 与 [docs/MIGRATION_PROGRESS.md](MIGRATION_PROGRESS.md)，客户端能力按实机结果验收。
+> **实现基线**：LinEDA `1.2.2`（应用包形态：基座由 `lincode` 运行时依赖提供，仓库内仅保留 EDA 领域代码与插件）。本文保留 Phase 0–6 的设计路线与验收目标。实际入口与当前实现见 [README](../README.md) 与 [docs/MIGRATION_PROGRESS.md](MIGRATION_PROGRESS.md)，客户端能力按实机结果验收。
 > **基线参考**：
 > - 上游框架：[muanlin/LinCode](https://github.com/muanlin/LinCode)（v1.4.1 初始基线，文档工具同步自 v1.4.4）
 > - 工程格式：嘉立创EDA专业版 `.eprj3` 文件夹工程与 V3 日志记录规范（`easyeda-eprj3-format`）
@@ -254,7 +254,9 @@ MyBoard/                          # 工程根目录
    - **路径 ③（受控脚本布线）**：由 AI 编写只读焊盘查询 + 创建走线/过孔的受控 JS 脚本，经 `PolicyService` 审批后在客户端会话执行。
    - 无论采用哪条路径，完成后均强制执行统一本地 DRC（routed 模式）+ 网表审计，且若使用 ②/③ 需明确提示用户同步状态以免重建覆写。
 
-工程构建先暂存并回读，再替换 `.eprj3` 清单和工程目录项。`overwrite=false` 时目标已有工程会直接返回冲突，客户端失败后的 `auto` 回退沿用原覆盖权限。Patch 发布前核对原文档内容，失败时尝试恢复已替换的文件。若回滚遇到冲突，错误包含恢复文件所在位置。
+工程构建先暂存并回读，再替换 `.eprj3` 清单和工程目录项。`overwrite=false` 时目标已有工程会直接返回冲突，`auto` 和 `client` 均要求客户端绘制和保存成功方可发布。SDK 的增量 Patch 发布前核对原文档内容，失败时尝试恢复已替换的文件。若回滚遇到冲突，错误包含恢复文件所在位置。
+
+客户端工程使用校验过内容摘要的独立副本发布。发布失败时保留已验证的客户端成果和发布凭据，`eda_project_retry_publish` 仅对原目标重试。若暂存内容或原目标已发生改动，拒绝覆盖。
 
 ---
 
@@ -366,7 +368,7 @@ flowchart LR
 
 | 插件 ID | 源码入口 | 注册工具 / 命令示例 | 依赖服务 | 审批级别 |
 | :--- | :--- | :--- | :--- | :--- |
-| `eda-eprj3` | `src/plugins/eda-eprj3.ts` | `eda_project_inspect`, `eda_geometry_query`, `eda_project_build`, `eda_project_patch` | `ToolRegistryKey`, `PolicyServiceKey` | 读：Readonly；写：Build |
+| `eda-eprj3` | `src/plugins/eda-eprj3.ts` | `eda_project_inspect`, `eda_geometry_query`, `eda_design_plan`, `eda_project_build` | `ToolRegistryKey`, `PolicyServiceKey` | 读：Readonly；写：Build |
 | `eda-verify` | `src/plugins/eda-verify.ts` | `eda_verify_all`, `eda_verify_erc`, `eda_verify_netlist`, `eda_verify_drc` | `Eprj3EngineServiceKey`, `ToolRegistryKey` | Readonly |
 | `eda-cli` | `src/plugins/eda-cli.ts` | `eda_cli_doctor`, `eda_cli_doc_api`, `eda_cli_open_preview`, `eda_cli_invoke`；命令 `/eda-doctor` | `ToolRegistryKey`, `PolicyServiceKey`, `CommandRegistryKey` | 诊断只读；`invoke` 需人工审批 |
 | `eda-library` | `src/plugins/eda-library.ts` | `eda_lib_search`, `eda_lib_pins`, `eda_lib_footprint` | `JlcCliServiceKey`, `ToolRegistryKey` | Readonly |

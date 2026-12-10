@@ -3,12 +3,12 @@
  *
  * 提供 `Eprj3EngineServiceKey`，并向 `ToolRegistryKey` 注册 5 个强类型工具：
  * - 只读工具（Plan/Build 均放行）：`eda_project_inspect`、`eda_geometry_query`、`eda_design_plan`
- * - 写入工具（需 Build 模式与审批治理）：`eda_project_build`、`eda_project_patch`
+ * - 写入工具（需 Build 模式与审批治理）：`eda_project_build`、`eda_project_retry_publish`
  *
  * 公开入口：`lineda/eda/plugins/eprj3`（默认导出插件定义，供独立 LinCode 宿主装配）。
  */
 
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import {
   PLUGIN_API_VERSION,
   ToolRegistryKey,
@@ -20,7 +20,7 @@ import {
   Eprj3EngineServiceKey,
   JlcCliServiceKey,
   type EdaLibraryService,
-  type Eprj3PatchOperation
+  type Eprj3ProjectSummary
 } from "../contracts/eda.ts";
 import { createEprj3EngineService } from "../eprj3/service.ts";
 
@@ -30,135 +30,6 @@ export interface EdaEprj3PluginConfig {
 
 function isPlainObj(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function parsePatchOperations(raw: unknown): readonly Eprj3PatchOperation[] {
-  if (!Array.isArray(raw) || raw.length === 0) {
-    throw new Error("operations 必须是非空数组");
-  }
-  const ops: Eprj3PatchOperation[] = [];
-  for (let i = 0; i < raw.length; i += 1) {
-    const item = raw[i];
-    if (!isPlainObj(item) || typeof item["op"] !== "string") {
-      throw new Error(`operations[${i}] 必须是包含 op 字段的对象`);
-    }
-    const op = item["op"];
-    if (op === "move_pcb_component") {
-      if (
-        typeof item["ref"] !== "string" ||
-        typeof item["xMil"] !== "number" ||
-        typeof item["yMil"] !== "number"
-      ) {
-        throw new Error(`operations[${i}] move_pcb_component 缺少 ref/xMil/yMil`);
-      }
-      ops.push({
-        op,
-        ref: item["ref"],
-        xMil: item["xMil"],
-        yMil: item["yMil"],
-        ...(typeof item["pcbName"] === "string" ? { pcbName: item["pcbName"] } : {}),
-        ...(typeof item["angle"] === "number" ? { angle: item["angle"] } : {}),
-        ...(typeof item["allowMoveLocked"] === "boolean"
-          ? { allowMoveLocked: item["allowMoveLocked"] }
-          : {})
-      });
-    } else if (op === "move_sch_component") {
-      if (
-        typeof item["ref"] !== "string" ||
-        typeof item["x"] !== "number" ||
-        typeof item["y"] !== "number"
-      ) {
-        throw new Error(`operations[${i}] move_sch_component 缺少 ref/x/y`);
-      }
-      ops.push({
-        op,
-        ref: item["ref"],
-        x: item["x"],
-        y: item["y"],
-        ...(typeof item["sheetPath"] === "string" ? { sheetPath: item["sheetPath"] } : {}),
-        ...(typeof item["rotation"] === "number" ? { rotation: item["rotation"] } : {})
-      });
-    } else if (op === "add_pcb_track") {
-      if (
-        typeof item["net"] !== "string" ||
-        typeof item["layerId"] !== "number" ||
-        typeof item["widthMil"] !== "number" ||
-        typeof item["startXMil"] !== "number" ||
-        typeof item["startYMil"] !== "number" ||
-        typeof item["endXMil"] !== "number" ||
-        typeof item["endYMil"] !== "number"
-      ) {
-        throw new Error(
-          `operations[${i}] add_pcb_track 缺少必要字段（必填: net:string, layerId:number(1=Top|2=Bottom), widthMil:number, startXMil:number, startYMil:number, endXMil:number, endYMil:number）`
-        );
-      }
-      ops.push({
-        op,
-        net: item["net"],
-        layerId: item["layerId"],
-        widthMil: item["widthMil"],
-        startXMil: item["startXMil"],
-        startYMil: item["startYMil"],
-        endXMil: item["endXMil"],
-        endYMil: item["endYMil"],
-        ...(typeof item["pcbName"] === "string" ? { pcbName: item["pcbName"] } : {})
-      });
-    } else if (op === "add_pcb_via") {
-      if (
-        typeof item["net"] !== "string" ||
-        typeof item["xMil"] !== "number" ||
-        typeof item["yMil"] !== "number" ||
-        typeof item["holeMil"] !== "number" ||
-        typeof item["diameterMil"] !== "number"
-      ) {
-        throw new Error(
-          `operations[${i}] add_pcb_via 缺少必要字段（必填: net:string, xMil:number, yMil:number, holeMil:number, diameterMil:number）`
-        );
-      }
-      ops.push({
-        op,
-        net: item["net"],
-        xMil: item["xMil"],
-        yMil: item["yMil"],
-        holeMil: item["holeMil"],
-        diameterMil: item["diameterMil"],
-        ...(typeof item["pcbName"] === "string" ? { pcbName: item["pcbName"] } : {})
-      });
-    } else if (op === "update_attr") {
-      if (
-        typeof item["fileRelPath"] !== "string" ||
-        typeof item["ref"] !== "string" ||
-        typeof item["key"] !== "string" ||
-        typeof item["value"] !== "string"
-      ) {
-        throw new Error(`operations[${i}] update_attr 缺少 fileRelPath/ref/key/value`);
-      }
-      ops.push({
-        op,
-        fileRelPath: item["fileRelPath"],
-        ref: item["ref"],
-        key: item["key"],
-        value: item["value"]
-      });
-    } else if (op === "delete_record") {
-      if (
-        typeof item["fileRelPath"] !== "string" ||
-        typeof item["recordId"] !== "string" ||
-        typeof item["recordType"] !== "string"
-      ) {
-        throw new Error(`operations[${i}] delete_record 缺少 fileRelPath/recordId/recordType`);
-      }
-      ops.push({
-        op,
-        fileRelPath: item["fileRelPath"],
-        recordId: item["recordId"],
-        recordType: item["recordType"]
-      });
-    } else {
-      throw new Error(`operations[${i}] 不支持的操作类型 '${op}'`);
-    }
-  }
-  return ops;
 }
 
 async function hydrateDesignFromLibrary(
@@ -338,7 +209,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
       const geometryTool: ToolDefinition = {
         name: "eda_geometry_query",
         description:
-          "只读提取 `.eprj3` 工程几何信息。默认 detail='summary' 返回紧凑摘要（器件坐标/封装/板框/统计，节省 85%+ Token）；需要逐脚/逐焊盘坐标时传 detail='pins'，需要走线与过孔 recordId/坐标（供 eda_project_patch 局部删改）传 detail='routing'（可配合 net 过滤），全量原始几何传 detail='full'。",
+          "只读提取 `.eprj3` 工程几何信息。默认 detail='summary' 返回紧凑摘要（器件坐标/封装/板框/统计，节省 85%+ Token）；需要逐脚/逐焊盘坐标时传 detail='pins'，需要走线与过孔 recordId/坐标（供客户端工具定位）传 detail='routing'（可配合 net 过滤），全量原始几何传 detail='full'。",
         parameters: {
           type: "object",
           properties: {
@@ -450,13 +321,14 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
         "components: [{ ref, value, symbol, footprint, device?, lcsc, ncPins? }], " +
         "nets: { [netName]: ['U1.1','R1.2'] }, " +
         "evidence?: [{ ref, sourceUrl, locator, finding }], " +
+        "batteryCharging?: { chargerRef, cellMaxChargeVoltage, cellMaxChargeCurrentMa, usbInputLimitMa }, " +
         "sch: { autoWire: true, autoPlaceGroups?: [['J1','C1'],['U1','C2']], place?: [{ ref, sheet?, x, y, rotation? }], flags?, wires? }, " +
-        "pcb?: { autoPlace?: boolean | { marginMil?, clearanceMil?, proximity?: [{ ref, nearRef, maxDistanceMil }] }, place?: [{ ref, xMil, yMil, angle?, layer?, locked? }], tracks?, vias? }, " +
+        "pcb?: { autoPlace?: boolean | { marginMil?, clearanceMil?, proximity?: [{ ref, nearRef, pin?, nearPin?, maxDistanceMil }] }, edgeAccess?: [{ ref, edge, mouthXMil, mouthYMil, outwardAngle, maxInsetMil }], place?: [{ ref, xMil, yMil, angle?, layer?, locked? }], tracks?, vias? }, " +
         "intent?: [{ kind:'usb_c_cc'|'ldo_decoupling'|'voltage_divider'|'led_current_limit'|'diff_pair'|'buck_converter', description, refs, params? }] }。" +
         "铁律：① 所有器件必须先经 eda_lib_search + eda_lib_resolve 核验真实立创 C 编号与封装，填 lcsc 即可自动注入真实引脚/焊盘/封装外框；" +
         "② 设 sch.autoWire: true；以 autoPlaceGroups 按信号流提供位号分组，由工具生成默认落点，也可显式提供 10 mil 单位的落点；" +
-        "③ pcb.autoPlace: true 已升级为连通性驱动短走线分区布局（左输入→中主控→右输出、热回路紧贴、SW/FB 隔离），也可显式提供 pcb.place 锁定关键器件；" +
-        "④ 禁止在客户端在线时降级 mode='offline'。";
+        "③ 插接器先按机械图填写 edgeAccess，插口中心和出线角为封装本地坐标，同时锁定 pcb.place。关键去耦同时给出 pin/nearPin 以按焊盘中心约束；" +
+        "④ 工程绘制与保存必须使用嘉立创EDA专业版 CLI。";
 
       const normalizeProjectDirArg = (rawDir: string): string => {
         const trimmed = rawDir.trim().replace(/[\\/]+$/, "");
@@ -507,10 +379,21 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
         }
       };
 
+      const emitPublished = (summary: Eprj3ProjectSummary) => ctx.emit("eda:project:changed", {
+        projectDir: summary.projectDir,
+        projectName: summary.projectName,
+        action: "build",
+        modifiedFiles: [
+          basename(summary.manifestPath),
+          ...summary.sheets.map((s) => s.relPath),
+          ...summary.pcbs.map((p) => p.relPath)
+        ]
+      });
+
       const buildTool: ToolDefinition = {
         name: "eda_project_build",
         description:
-          "基于 DesignSpec 构建 `.eprj3` 工程。默认 mode='auto'：客户端在线时先核对官方器件并进行两阶段实例化，实例化失败时可按原覆盖权限回退为离线草稿。mode='client' 要求客户端实例化成功。",
+          "基于 DesignSpec 构建 `.eprj3` 工程。通过嘉立创EDA专业版 CLI 绘制并保存原理图和 PCB。客户端断连、实例化或保存失败时停止。若发布错误返回暂存路径，使用 eda_project_retry_publish 重试。",
         parameters: {
           type: "object",
           properties: {
@@ -523,8 +406,8 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
             overwrite: { type: "boolean", description: "是否允许覆盖已有工程（默认 false）" },
             mode: {
               type: "string",
-              enum: ["auto", "client", "offline"],
-              description: "构建模式：auto（默认，客户端在线强制官方实例化）、client（强制客户端官方实例化）、offline（仅离线草稿）"
+              enum: ["client", "auto"],
+              description: "默认 client，兼容旧值 auto，两者均要求嘉立创EDA CLI 成功保存"
             },
             includeGeometry: {
               type: "boolean",
@@ -535,30 +418,20 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
           additionalProperties: false
         },
         async execute(args) {
+          const mode = args["mode"];
+          if (mode !== undefined && mode !== "client" && mode !== "auto") {
+            throw new Error("工程构建仅支持嘉立创EDA CLI。需要预检时请使用 eda_design_plan。");
+          }
           const library = ctx.getOptional(EdaLibraryServiceKey);
           const { design: hydrated, footprintNotes } = await hydrateDesignFromLibrary(args["design"], library);
-          const modeRaw = args["mode"];
-          const mode =
-            modeRaw === "auto" || modeRaw === "client" || modeRaw === "offline"
-              ? modeRaw
-              : undefined;
           const result = await engine.buildDesign(hydrated, {
             projectDir: normalizeProjectDirArg(String(args["projectDir"] ?? "")),
             ...(typeof args["planOnly"] === "boolean" ? { planOnly: args["planOnly"] } : {}),
             ...(typeof args["overwrite"] === "boolean" ? { overwrite: args["overwrite"] } : {}),
-            ...(mode !== undefined ? { mode } : {})
+            mode: "client"
           });
           if (result.written && result.summary) {
-            await ctx.emit("eda:project:changed", {
-              projectDir: result.projectDir,
-              projectName: result.summary.projectName,
-              action: "build",
-              modifiedFiles: [
-                `${result.summary.projectName}.eprj3`,
-                ...result.summary.sheets.map((s) => s.relPath),
-                ...result.summary.pcbs.map((p) => p.relPath)
-              ]
-            });
+            await emitPublished(result.summary);
           }
           const includeGeometry = args["includeGeometry"] === true || !result.plan.ok;
           const compactPlan = includeGeometry
@@ -582,87 +455,31 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
             plan: compactPlan,
             ...(footprintNotes.length ? { footprintNotes } : {})
           };
-          if (result.instantiationMode === "offline") {
-            payload["offlineWarning"] =
-              "当前工程为离线草稿。投产交付前请使用 mode='client' 完成嘉立创官方实例化并复核结果。";
-          }
           return JSON.stringify(payload);
         }
       };
 
-      const patchTool: ToolDefinition = {
-        name: "eda_project_patch",
-        description:
-          "对已有 `.eprj3` 工程执行记录级无损增量 Patch，保留未修改行与手工成果。支持的操作及必填字段：" +
-          "(1) move_pcb_component: {op, ref, xMil, yMil, angle?, pcbName?, allowMoveLocked?}; " +
-          "(2) move_sch_component: {op, ref, x, y, rotation?, sheetPath?}; " +
-          "(3) add_pcb_track: {op, net, layerId(1=Top|2=Bottom), widthMil, startXMil, startYMil, endXMil, endYMil, pcbName?}; " +
-          "(4) add_pcb_via: {op, net, xMil, yMil, holeMil, diameterMil, pcbName?}; " +
-          "(5) update_attr: {op, fileRelPath, ref, key, value}; " +
-          "(6) delete_record: {op, fileRelPath, recordId, recordType}。",
+      const retryPublishTool: ToolDefinition = {
+        name: "eda_project_retry_publish",
+        description: "将嘉立创EDA CLI 已保存并经 LinEDA 回读验证的暂存工程重新发布到原目标。",
         parameters: {
           type: "object",
           properties: {
-            projectDir: { type: "string", description: "已有 .eprj3 工程目录路径（工作区内）" },
-            operations: {
-              type: "array",
-              description: "增量操作列表（move_pcb_component / move_sch_component / add_pcb_track / add_pcb_via / update_attr / delete_record）",
-              items: { type: "object" }
-            },
-            validateWithClient: {
-              type: "boolean",
-              description: "可选：落盘后是否自动调用官方 lceda-pro format validate 对改动文件做 Schema/引用完整性核验（默认 true，CLI 不可用时自动跳过）"
-            }
+            stageDir: { type: "string", description: "eda_project_build 发布失败时返回的暂存目录" }
           },
-          required: ["projectDir", "operations"],
+          required: ["stageDir"],
           additionalProperties: false
         },
         async execute(args) {
-          const ops = parsePatchOperations(args["operations"]);
-          const res = await engine.patchProject(String(args["projectDir"] ?? ""), ops);
-          if (res.modifiedFiles.length > 0) {
-            await ctx.emit("eda:project:changed", {
-              projectDir: res.projectDir,
-              projectName: res.summary.projectName,
-              action: "patch",
-              modifiedFiles: res.modifiedFiles
-            });
-          }
-          const cli = ctx.getOptional(JlcCliServiceKey);
-          const formatValidation = [];
-          for (const rel of res.modifiedFiles) {
-            if (!/\.(esch2|epcb2|epan2)$/i.test(rel)) continue;
-            if (args["validateWithClient"] === false) {
-              formatValidation.push({ file: rel, status: "skipped" });
-            } else if (cli?.validateFormatFile) {
-              try {
-                const v = await cli.validateFormatFile(resolve(res.projectDir, rel), { lenient: true, maxProblems: 10 });
-                formatValidation.push({
-                  file: rel,
-                  ok: v.ok,
-                  status: v.status ?? (v.ok ? "passed" : "failed"),
-                  errorCount: v.errorCount,
-                  warningCount: v.warningCount,
-                  message: v.message,
-                  problems: v.problems.slice(0, 5)
-                });
-              } catch (err: unknown) {
-                formatValidation.push({ file: rel, status: "unavailable", message: err instanceof Error ? err.message : String(err) });
-              }
-            } else {
-              formatValidation.push({ file: rel, status: "unavailable", message: "未启用嘉立创原生格式校验" });
-            }
-          }
-          return JSON.stringify({
-            ...res,
-            ok: res.ok && !formatValidation.some((check) => check.status === "failed"),
-            written: res.modifiedFiles.length > 0,
-            formatValidation
-          });
+          const stageDir = args["stageDir"];
+          if (typeof stageDir !== "string" || !stageDir.trim()) throw new Error("stageDir 必须是非空路径");
+          const summary = await engine.retryPublish(stageDir);
+          await emitPublished(summary);
+          return JSON.stringify({ ok: true, written: true, instantiationMode: "client", summary });
         }
       };
 
-      for (const tool of [inspectTool, geometryTool, planTool, buildTool, patchTool]) {
+      for (const tool of [inspectTool, geometryTool, planTool, buildTool, retryPublishTool]) {
         ctx.onDispose(tools.register(tool));
       }
     }

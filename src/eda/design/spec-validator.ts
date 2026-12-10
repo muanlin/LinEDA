@@ -157,7 +157,7 @@ export function parseEngineeringValue(raw: string): number | undefined {
   };
 
   // 欧式简写，例如 4k7 / 5R1 / 2M2 / 100n
-  const infixMatch = /^(\d+)([pnuµmrkMG])(\d+)$/.exec(cleaned);
+  const infixMatch = /^(\d+)([pnuµmRrKkMG])(\d+)$/.exec(cleaned);
   if (infixMatch) {
     const intPart = infixMatch[1]!;
     const unitKey = infixMatch[2]!;
@@ -167,7 +167,7 @@ export function parseEngineeringValue(raw: string): number | undefined {
     return Number(`${intPart}.${fracPart}`) * scale;
   }
 
-  const stdMatch = /^(\d+(?:\.\d+)?)([pnuµmrkMG])?$/.exec(cleaned);
+  const stdMatch = /^(\d+(?:\.\d+)?)([pnuµmRrKkMG])?$/.exec(cleaned);
   if (stdMatch) {
     const num = Number(stdMatch[1]!);
     const unitKey = stdMatch[2];
@@ -442,6 +442,25 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
   if (raw["pcb"] !== undefined) {
     if (!isRecord(raw["pcb"])) throw new Error("design.pcb 必须是对象");
     const pcbRaw = raw["pcb"];
+    let edgeAccess: NonNullable<DesignSpec["pcb"]>["edgeAccess"];
+    if (pcbRaw["edgeAccess"] !== undefined) {
+      if (!Array.isArray(pcbRaw["edgeAccess"])) throw new Error("design.pcb.edgeAccess 必须是数组");
+      edgeAccess = pcbRaw["edgeAccess"].map((entry: unknown, index) => {
+        const ctx = `design.pcb.edgeAccess[${index}]`;
+        if (!isRecord(entry)) throw new Error(`${ctx} 必须是对象`);
+        const ref = reqString(entry, "ref", ctx);
+        const edge = reqString(entry, "edge", ctx);
+        if (edge !== "left" && edge !== "right" && edge !== "top" && edge !== "bottom") {
+          throw new Error(`${ctx} 的 edge 必须是 left、right、top 或 bottom`);
+        }
+        const maxInsetMil = reqNumber(entry, "maxInsetMil", ctx);
+        if (maxInsetMil < 0 || !components.some((part) => part.ref === ref)) {
+          throw new Error(`${ctx} 需要有效位号及非负 maxInsetMil`);
+        }
+        return { ref, edge, maxInsetMil, mouthXMil: reqNumber(entry, "mouthXMil", ctx),
+          mouthYMil: reqNumber(entry, "mouthYMil", ctx), outwardAngle: reqNumber(entry, "outwardAngle", ctx) };
+      });
+    }
     let autoPlace: boolean | DesignPcbAutoPlaceOptions | undefined;
     if (typeof pcbRaw["autoPlace"] === "boolean") {
       autoPlace = pcbRaw["autoPlace"];
@@ -463,7 +482,10 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
             maxDistanceMil <= 0) {
           throw new Error(`${ctx} 需要两个不同的有效位号及大于零的 maxDistanceMil`);
         }
-        return { ref, nearRef, maxDistanceMil };
+        const pin = optString(entry, "pin", ctx);
+        const nearPin = optString(entry, "nearPin", ctx);
+        if (Boolean(pin) !== Boolean(nearPin)) throw new Error(`${ctx} 的 pin 和 nearPin 必须成对填写`);
+        return { ref, nearRef, maxDistanceMil, pin, nearPin };
       });
       autoPlace = {
         ...(marginMil !== undefined ? { marginMil } : {}),
@@ -543,6 +565,7 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
 
     pcb = {
       place: pcbPlace,
+      ...(edgeAccess !== undefined ? { edgeAccess } : {}),
       ...(tracks !== undefined ? { tracks } : {}),
       ...(vias !== undefined ? { vias } : {}),
       ...(autoPlace !== undefined ? { autoPlace } : {})
@@ -595,6 +618,21 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
     });
   }
 
+  let batteryCharging: DesignSpec["batteryCharging"];
+  const rawCharging = raw["batteryCharging"];
+  if (rawCharging !== undefined) {
+    const ctx = "design.batteryCharging";
+    if (!isRecord(rawCharging)) throw new Error(`${ctx} 必须是对象`);
+    const chargerRef = reqString(rawCharging, "chargerRef", ctx);
+    const cellMaxChargeVoltage = reqNumber(rawCharging, "cellMaxChargeVoltage", ctx);
+    const cellMaxChargeCurrentMa = reqNumber(rawCharging, "cellMaxChargeCurrentMa", ctx);
+    const usbInputLimitMa = reqNumber(rawCharging, "usbInputLimitMa", ctx);
+    if (!components.some((comp) => comp.ref === chargerRef) ||
+        [cellMaxChargeVoltage, cellMaxChargeCurrentMa, usbInputLimitMa].some((value) => value <= 0)) {
+      throw new Error(`${ctx} 需要有效充电器位号、电芯电压、电芯电流和 USB 输入预算`);
+    }
+    batteryCharging = { chargerRef, cellMaxChargeVoltage, cellMaxChargeCurrentMa, usbInputLimitMa };
+  }
   return {
     projectName,
     ...(schematicTitle !== undefined ? { schematicTitle } : {}),
@@ -604,6 +642,7 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
     components,
     nets,
     ...(evidence !== undefined ? { evidence } : {}),
+    ...(batteryCharging ? { batteryCharging } : {}),
     sch: {
       place: schPlace,
       wires: schWires,

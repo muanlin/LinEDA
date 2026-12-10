@@ -1,7 +1,7 @@
 /**
  * LinEDA - 离线草稿标记与客户端会话护栏 (offline-draft)
  *
- * 离线矢量构建（mode='offline' 或 auto 回退）产出的 `.eprj3` 中，器件/封装绑定为本地合成 UUID，
+ * 离线矢量构建（SDK mode='offline'）产出的 `.eprj3` 中，器件/封装绑定为本地合成 UUID，
  * 嘉立创EDA专业版客户端打开时必然报「器件/封装 属性有误」并拒绝保存（2026-12-09 实测）。
  * 因此离线草稿只允许离线校验工具消费，禁止进入客户端会话：
  * - 离线构建写盘成功后在工程目录落 `.lineda-offline-draft.json` 标记；
@@ -16,7 +16,7 @@ import { join } from "node:path";
 
 export const OFFLINE_DRAFT_MARKER = ".lineda-offline-draft.json";
 
-/** 离线构建写盘成功后落标记；reason 记录回退/显式离线原因，供排错追溯 */
+/** 离线构建写盘成功后落标记；reason 记录离线来源，供排错追溯 */
 export async function markOfflineDraft(projectDir: string, reason: string): Promise<void> {
   const payload = {
     marker: "lineda-offline-draft",

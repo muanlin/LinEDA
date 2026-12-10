@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { resolveSafeWritePath } from "lincode/workspace";
+import { cp, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { resolveSafeExistingPath, resolveSafeWritePath } from "lincode/workspace";
+import { assertNotOfflineDraft, OFFLINE_DRAFT_MARKER } from "./offline-draft.ts";
 import { loadEprj3Project, type LoadedEprj3Project } from "./project-loader.ts";
 
 const pendingWrites = new Map<string, Promise<void>>();
@@ -63,7 +65,7 @@ async function existingProjectEntries(projectDir: string, overwrite: boolean): P
   if (!existsSync(projectDir)) return [];
   const entries = (await readdir(projectDir)).filter(isProjectEntry);
   if (entries.length > 0 && !overwrite) {
-    throw new Error(`目标工程已存在 '${projectDir}'：请使用增量 Patch，或显式传 overwrite=true`);
+    throw new Error(`目标工程已存在 '${projectDir}'：请使用客户端工具修改已有工程，或显式传 overwrite=true 重建`);
   }
   return entries;
 }
@@ -82,28 +84,211 @@ async function projectSnapshot(projectDir: string, entries: readonly string[]): 
   return revisions.join("\n");
 }
 
+const PUBLISH_RECEIPT = "publish.json";
+
+interface ClientPublishReceipt {
+  readonly projectDir: string;
+  readonly overwrite: boolean;
+  readonly original: string;
+  readonly digest: string;
+}
+
+class PublishPendingError extends Error {
+  readonly stageDir: string;
+
+  constructor(stageDir: string, cause: unknown) {
+    super(
+      `嘉立创客户端已保存，工程发布失败：${cause instanceof Error ? cause.message : String(cause)}。已保留暂存成果，请调用 eda_project_retry_publish(${JSON.stringify({ stageDir })}) 重试发布。`,
+      { cause }
+    );
+    this.stageDir = stageDir;
+  }
+}
+
+async function moveProjectEntry(from: string, to: string): Promise<void> {
+  const present = await lstat(to).catch((err: unknown) => {
+    if (errorCodeOf(err) !== "ENOENT") throw err;
+    return undefined;
+  });
+  if (present) throw new Error(`工程发布路径已存在：${to}`);
+  await renameResilient(from, to);
+}
+
+async function verifyPublishCandidate(workspaceRoot: string, candidate: string): Promise<void> {
+  const loaded = await loadEprj3Project(workspaceRoot, candidate);
+  if (loaded.sheets.length === 0 || loaded.pcbs.length === 0) {
+    throw new Error("暂存工程回读失败：缺少原理图图页或 PCB 文档");
+  }
+}
+
+async function projectDigest(projectDir: string): Promise<string> {
+  const digest = createHash("sha256");
+  const visit = async (name: string): Promise<void> => {
+    const path = join(projectDir, name);
+    const stat = await lstat(path);
+    if (stat.isDirectory()) {
+      digest.update(JSON.stringify(["dir", name]));
+      for (const entry of (await readdir(path)).sort()) await visit(join(name, entry));
+    } else if (stat.isFile()) {
+      const content = await readFile(path);
+      digest.update(JSON.stringify(["file", name, content.length]));
+      digest.update(content);
+    } else {
+      throw new Error(`暂存工程包含链接或非普通文件：${path}`);
+    }
+  };
+  for (const name of (await readdir(projectDir)).filter(isProjectEntry).sort()) await visit(name);
+  return digest.digest("hex");
+}
+
+async function targetEntries(projectDir: string, overwrite: boolean, clientBuild: boolean): Promise<string[]> {
+  const entries = await existingProjectEntries(projectDir, overwrite);
+  if (clientBuild && existsSync(join(projectDir, OFFLINE_DRAFT_MARKER))) entries.push(OFFLINE_DRAFT_MARKER);
+  return entries;
+}
+
+async function replaceProjectEntries(
+  workspaceRoot: string,
+  projectDir: string,
+  source: string,
+  backup: string,
+  current: readonly string[]
+): Promise<LoadedEprj3Project> {
+  const next = (await readdir(source)).filter(isProjectEntry);
+  // 发布清单放在最后，避免新工程在图纸就位之前被客户端发现。
+  next.sort((a, b) => Number(a.toLowerCase().endsWith(".eprj3")) - Number(b.toLowerCase().endsWith(".eprj3")));
+  await mkdir(backup);
+  const created = await mkdir(projectDir, { recursive: true });
+  const backedUp: string[] = [];
+  const published: string[] = [];
+  try {
+    for (const name of current) {
+      await moveProjectEntry(join(projectDir, name), join(backup, name));
+      backedUp.push(name);
+    }
+    for (const name of next) {
+      await moveProjectEntry(join(source, name), join(projectDir, name));
+      published.push(name);
+    }
+    return await loadEprj3Project(workspaceRoot, projectDir);
+  } catch (err: unknown) {
+    const failures: unknown[] = [];
+    for (const name of published.reverse()) {
+      await moveProjectEntry(join(projectDir, name), join(source, name)).catch((error: unknown) => failures.push(error));
+    }
+    for (const name of backedUp.reverse()) {
+      await moveProjectEntry(join(backup, name), join(projectDir, name)).catch((error: unknown) => failures.push(error));
+    }
+    if (failures.length > 0) {
+      throw new AggregateError([err, ...failures], `工程发布与回滚失败，恢复文件保存在 '${dirname(backup)}'`);
+    }
+    if (created) await rmdir(projectDir).catch(() => {});
+    throw err;
+  }
+}
+
+async function publishVerifiedClientCopy(
+  workspaceRoot: string,
+  stageDir: string,
+  receipt: ClientPublishReceipt
+): Promise<LoadedEprj3Project> {
+  const { projectDir, original, overwrite, digest } = receipt;
+  const candidate = join(stageDir, "project");
+  if (!(await lstat(candidate)).isDirectory()) throw new Error("暂存工程目录无效");
+  assertNotOfflineDraft(candidate);
+  if (await projectDigest(candidate) !== digest) throw new Error("已验证的暂存工程内容已改变");
+
+  const attempt = await mkdtemp(join(stageDir, "publish-"));
+  let preserveAttempt = false;
+  try {
+    const copy = join(attempt, "project");
+    await mkdir(copy);
+    for (const name of (await readdir(candidate)).filter(isProjectEntry)) {
+      await cp(join(candidate, name), join(copy, name), { recursive: true, force: false, errorOnExist: true });
+    }
+    if (await projectDigest(copy) !== digest) throw new Error("发布副本与已验证的暂存工程不一致");
+
+    const current = await targetEntries(projectDir, overwrite, true);
+    if (await resolveSafeWritePath(workspaceRoot, projectDir) !== projectDir ||
+        await projectSnapshot(projectDir, current) !== original) {
+      throw new Error(`目标工程在构建或等待重试期间已改变：${projectDir}`);
+    }
+    try {
+      return await replaceProjectEntries(workspaceRoot, projectDir, copy, join(attempt, "backup"), current);
+    } catch (err: unknown) {
+      preserveAttempt = err instanceof AggregateError;
+      throw err;
+    }
+  } finally {
+    if (!preserveAttempt) await rm(attempt, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/** Retry a previously verified client build without opening the client or accepting a new destination. */
+export async function retryEprj3Publication(workspaceRoot: string, stageDirInput: string): Promise<LoadedEprj3Project> {
+  const stageDir = await resolveSafeExistingPath(workspaceRoot, stageDirInput);
+  if (!/^\.lineda-build-[a-z0-9]{6}$/i.test(basename(stageDir))) throw new Error("无效的工程发布暂存目录");
+  const file = join(stageDir, PUBLISH_RECEIPT);
+  if (!(await lstat(file)).isFile()) throw new Error("暂存目录没有可重试的客户端发布凭据");
+  const raw: unknown = JSON.parse(await readFile(file, "utf-8"));
+  if (!raw || typeof raw !== "object" ||
+      !("projectDir" in raw) || typeof raw.projectDir !== "string" ||
+      !("overwrite" in raw) || typeof raw.overwrite !== "boolean" ||
+      !("original" in raw) || typeof raw.original !== "string" ||
+      !("digest" in raw) || typeof raw.digest !== "string" || !/^[a-f0-9]{64}$/.test(raw.digest)) {
+    throw new Error("客户端发布凭据无效");
+  }
+  const projectDir = await resolveSafeWritePath(workspaceRoot, raw.projectDir);
+  if (projectDir !== raw.projectDir ||
+      ![projectDir, dirname(projectDir)].includes(dirname(stageDir))) {
+    throw new Error("暂存目录与原发布目标不匹配");
+  }
+  const receipt = { projectDir, overwrite: raw.overwrite, original: raw.original, digest: raw.digest };
+  return withProjectWrite(projectDir, async () => {
+    if (!existsSync(file)) throw new Error("客户端发布凭据已消耗或不存在");
+    try {
+      const loaded = await publishVerifiedClientCopy(workspaceRoot, stageDir, receipt);
+      await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+      return loaded;
+    } catch (err: unknown) {
+      throw new PublishPendingError(stageDir, err);
+    }
+  });
+}
+
 /** Build and read back an isolated project before replacing any live project entries. */
 export async function publishEprj3Build<T>(
   workspaceRoot: string,
   projectDirInput: string,
   overwrite: boolean,
-  build: (stagedProject: string) => Promise<T>
+  build: (stagedProject: string) => Promise<T>,
+  clientBuild = false
 ): Promise<{ readonly loaded: LoadedEprj3Project; readonly result: T }> {
   const projectDir = await resolveSafeWritePath(workspaceRoot, projectDirInput);
   return withProjectWrite(projectDir, async () => {
-    const original = await projectSnapshot(projectDir, await existingProjectEntries(projectDir, overwrite));
+    const original = await projectSnapshot(projectDir, await targetEntries(projectDir, overwrite, clientBuild));
     const stageParent = await resolveSafeWritePath(workspaceRoot,
       join(existsSync(projectDir) ? projectDir : dirname(projectDir), ".lineda-build-"));
     await mkdir(dirname(stageParent), { recursive: true });
     const stage = await mkdtemp(stageParent);
     const candidate = join(stage, "project");
-    const backup = join(stage, "backup");
     let preserveStage = false;
     try {
       const result = await build(candidate);
-      const staged = await loadEprj3Project(workspaceRoot, candidate);
-      if (staged.sheets.length === 0 || staged.pcbs.length === 0) {
-        throw new Error("暂存工程回读失败：缺少原理图图页或 PCB 文档");
+      const digest = clientBuild ? await projectDigest(candidate) : undefined;
+      await verifyPublishCandidate(workspaceRoot, candidate);
+      if (digest !== undefined) {
+        assertNotOfflineDraft(candidate);
+        const receipt: ClientPublishReceipt = { projectDir, overwrite, original, digest };
+        preserveStage = true;
+        await writeFile(join(stage, PUBLISH_RECEIPT), JSON.stringify(receipt), { flag: "wx" });
+        try {
+          const loaded = await publishVerifiedClientCopy(workspaceRoot, stage, receipt);
+          preserveStage = false;
+          return { loaded, result };
+        } catch (err: unknown) {
+          throw new PublishPendingError(stage, err);
+        }
       }
 
       const current = await existingProjectEntries(projectDir, overwrite);
@@ -112,33 +297,11 @@ export async function publishEprj3Build<T>(
       if (await projectSnapshot(projectDir, current) !== original) {
         throw new Error(`目标工程在构建期间已改变，发布已中止：'${projectDir}'`);
       }
-      const next = await readdir(candidate);
-      await mkdir(projectDir, { recursive: true });
-      await mkdir(backup);
-      const backedUp: string[] = [];
-      const published: string[] = [];
       try {
-        for (const name of current) {
-          await renameResilient(join(projectDir, name), join(backup, name));
-          backedUp.push(name);
-        }
-        for (const name of next.filter(isProjectEntry)) {
-          await renameResilient(join(candidate, name), join(projectDir, name));
-          published.push(name);
-        }
-        return { loaded: await loadEprj3Project(workspaceRoot, projectDir), result };
+        const loaded = await replaceProjectEntries(workspaceRoot, projectDir, candidate, join(stage, "backup"), current);
+        return { loaded, result };
       } catch (err: unknown) {
-        const failures: unknown[] = [];
-        for (const name of published.reverse()) {
-          await renameResilient(join(projectDir, name), join(candidate, name)).catch((error: unknown) => failures.push(error));
-        }
-        for (const name of backedUp.reverse()) {
-          await renameResilient(join(backup, name), join(projectDir, name)).catch((error: unknown) => failures.push(error));
-        }
-        if (failures.length > 0) {
-          preserveStage = true;
-          throw new AggregateError([err, ...failures], `工程发布与回滚失败，恢复文件保存在 '${stage}'`);
-        }
+        preserveStage = err instanceof AggregateError;
         throw err;
       }
     } finally {

@@ -150,7 +150,7 @@ function assertReadOnlyCall(script: string, args: readonly string[]): void {
     if (isPlanOrGeom && !args.includes("--force") && !args.includes("--report")) {
       return;
     }
-    throw new Error("只读模式下 build.js 仅允许携带 --geometry 或 --plan 预检，写入工程请使用 eda_skill_run");
+    throw new Error("只读模式下 build.js 仅允许携带 --geometry 或 --plan 预检；生成工程请使用嘉立创EDA CLI");
   }
   if (script === "eda") {
     const sub = args[0]?.trim() ?? "";
@@ -158,7 +158,7 @@ function assertReadOnlyCall(script: string, args: readonly string[]): void {
       return;
     }
     throw new Error(
-      `只读模式下 eda.js 仅允许只读子命令 (${[...READONLY_EDA_SUBCOMMANDS].join(", ")})，写操作请使用 eda_skill_run`
+      `只读模式下 eda.js 仅允许只读子命令 (${[...READONLY_EDA_SUBCOMMANDS].join(", ")})`
     );
   }
   if (script === "recipe") {
@@ -166,7 +166,7 @@ function assertReadOnlyCall(script: string, args: readonly string[]): void {
     if (sub === "list" || sub === "show" || sub === "devices") {
       return;
     }
-    throw new Error("只读模式下 recipe.js 仅允许 list / show / devices，apply 请使用 eda_skill_run");
+    throw new Error("只读模式下 recipe.js 仅允许 list / show / devices");
   }
   if (script === "intake") {
     const sub = args[0]?.trim() ?? "";
@@ -175,7 +175,7 @@ function assertReadOnlyCall(script: string, args: readonly string[]): void {
     }
   }
   throw new Error(
-    `脚本 '${script}' 可能修改磁盘或客户端工程，不允许通过只读入口执行；请改用 eda_skill_run`
+    `脚本 '${script}' 可能修改磁盘或客户端工程，不允许通过只读入口执行`
   );
 }
 

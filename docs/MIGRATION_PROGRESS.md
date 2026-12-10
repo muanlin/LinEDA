@@ -156,3 +156,10 @@
 | 版本横幅 | `node bin/lineda.ts --version` | `LinEDA v1.2.1 (LinCode runtime v1.4.6)` |
 
 本增量经用户确认以 **1.2.1** 提交推送（LinCode 侧以 1.4.6 提交推送）；版本号同步覆盖 package.json/锁文件/两套 TUI 配置 productVersion/README/GEMINI/DESIGN_PROPOSAL。
+
+## TUI Logo 插件化
+
+- `lineda/tui/plugins/logo` 提供 1.0.4、1.1.1 的四行半块字模与配色。Mock 和 DeepSeek 的 TUI 配置均加载此插件，产品名称与版本仍由 `cli-tui` 配置提供。
+- LinEDA 固定依赖本地打包的 LinCode 1.4.7。宿主通过公开 SDK 的 `TuiLogoKey` 读取欢迎页 Logo。默认取插件提供的非空行集，其次取原有 `logoLines` 配置，最后使用 LinCode 默认图形。后续升级宿主只需保留该服务契约，字模和配色继续由 LinEDA 插件维护。
+- 本地验证已逐字节对比两个历史版本的彩色和无色输出。LinEDA 的 105 项测试和打包安装验收通过，安装后的包可装配 Logo 插件。LinCode 的 TUI、服务契约、DSH 兼容层和应用宿主测试共 62 项通过。TUI 渲染由模拟终端测试覆盖，真实终端观感留待人工确认。打包脚本的 Type-C LDO 结果来自离线链路，嘉立创EDA客户端实机校验仍需复核。
+- LinCode 全量测试在当前 Windows 沙箱中通过 347 项，失败 11 项，失败涉及链接和文件权限、Git 更新模式检测及 PDF 子进程超时。

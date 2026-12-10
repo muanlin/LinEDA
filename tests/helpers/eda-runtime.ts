@@ -37,12 +37,12 @@ export const EDA_READ_ONLY_TOOLS: readonly string[] = [
 
 /** EDA 写入工具名单（与 configs/eda-*.yaml 的 additionalBuildTools 保持一致） */
 export const EDA_BUILD_TOOLS: readonly string[] = [
-  "eda_project_build", "eda_project_patch",
+  "eda_project_build", "eda_project_retry_publish",
   "eda_cli_open_preview", "eda_cli_invoke", "eda_cli_mode", "eda_cli_server",
   "eda_sch_replace_component", "eda_sch_auto_layout",
   "eda_pcb_stackup", "eda_pcb_rules", "eda_pcb_auto_layout", "eda_pcb_fanout", "eda_pcb_pour",
   "eda_pcb_autoroute", "eda_route_design", "eda_pcb_transaction", "eda_pcb_import_exchange",
-  "eda_export_mfg", "eda_skill_run"
+  "eda_export_mfg"
 ];
 
 function toStringList(value: unknown): string[] {

@@ -76,15 +76,45 @@ if (!schs.length || !pages.length) {
 }
 const projectId = schs[0].parentProjectUuid;
 const sys = await eda.lib_LibrariesList.getSystemLibraryUuid();
+async function placeByDeviceUuid(s, page, libraryUuid) {
+  if (!s.deviceUuid || !libraryUuid) throw new Error("缺少器件或来源库 UUID");
+  const tabId = await eda.dmt_EditorControl.openDocument(page.uuid);
+  if (!tabId || !await eda.dmt_EditorControl.waitForDocumentReady(tabId)) {
+    throw new Error("原理图页面未就绪：" + page.name);
+  }
+  const api = eda.sch_PrimitiveComponent;
+  // 与 CLI 官方放置示例一致：按器件 UUID 创建，再将位号和完整属性一并写回。
+  const component = await api.create(
+    { libraryType: "3", libraryUuid, uuid: s.deviceUuid },
+    s.x, s.y, s.subPartName, s.rotation || 0, s.isMirror === true, true, true
+  );
+  const id = component?.getState_PrimitiveId();
+  if (!id) throw new Error("按器件 UUID 放置未返回图元 ID");
+  const savedProperties = (await api.get(id))?.getState_OtherProperty();
+  if (!savedProperties || typeof savedProperties !== "object" || Array.isArray(savedProperties)) {
+    throw new Error("按 UUID 放置后无法读取完整器件属性");
+  }
+  const updated = await api.modify(id, { designator: s.designator, otherProperty: savedProperties });
+  if (updated?.getState_Designator() !== s.designator) throw new Error("客户端未确认位号写入");
+  const binding = updated.getState_Component();
+  if (binding?.uuid !== s.deviceUuid || binding.libraryUuid !== libraryUuid) {
+    throw new Error("客户端返回的器件绑定与原始库 UUID 不一致");
+  }
+  if (await eda.sch_Document.save() === false) throw new Error("按 UUID 放置后原理图保存返回 false");
+  return id;
+}
 for (const s of plan.sch || []) {
-  const page = pages.find((p) => p.name === s.pageName) || pages[0];
-  const sch = schs.find((x) => x.name === s.schematicName) || schs[0];
+  const page = pages.find((p) => p.name === s.pageName);
+  const sch = schs.find((x) => x.name === s.schematicName);
+  const libraryUuid = !s.libraryUuid || s.libraryUuid === "system" ? sys : s.libraryUuid;
+  const identity = [s.lcsc, s.deviceName, "library=" + libraryUuid, "device=" + s.deviceUuid].filter(Boolean).join(" · ");
   try {
+    if (!page || !sch) throw new Error("未找到指定原理图或图页：" + s.schematicName + "/" + s.pageName);
     const r = await eda.sch_SourcePrimitiveComponent.add({
       projectId,
       schematicName: sch.name,
       pageName: page.name,
-      libraryUuid: s.libraryUuid || sys,
+      libraryUuid,
       name: s.deviceName,
       ...(s.subPartName ? { subPartName: s.subPartName } : {}),
       x: s.x,
@@ -93,15 +123,24 @@ for (const s of plan.sch || []) {
       rotation: s.rotation || 0,
       ...(s.isMirror === true ? { mirror: true } : {})
     });
-    const ok = !!(r && r.ok !== false);
-    out.symbols.push({
-      ref: s.designator,
-      ok,
-      id: r && (r.primitiveId || (r.value && r.value.primitiveId)),
-      ...(ok ? {} : { error: r && r.error ? String(r.error.message || r.error) : "add failed" })
-    });
+    if (r && r.ok !== false) {
+      const id = r.primitiveId || r.value?.primitiveId;
+      if (!id) throw new Error("按名称放置未返回图元 ID");
+      out.symbols.push({ ref: s.designator, ok: true, id });
+    } else {
+      const error = r?.error;
+      const reason = String(error?.message || error || "add failed");
+      if (r?.ok !== false || (error?.code !== "DEVICE_NOT_FOUND" &&
+          !/来源库中不存在器件|device not found|device .*not found/i.test(reason))) throw new Error(reason);
+      try {
+        const id = await placeByDeviceUuid(s, page, libraryUuid);
+        out.symbols.push({ ref: s.designator, ok: true, id, placedByUuid: true });
+      } catch (err) {
+        throw new Error(reason + "；按 UUID 放置失败：" + String(err?.message || err));
+      }
+    }
   } catch (e) {
-    out.symbols.push({ ref: s.designator, ok: false, error: String((e && e.message) || e) });
+    out.symbols.push({ ref: s.designator, ok: false, error: identity + "：" + String((e && e.message) || e) });
   }
 }
 await eda.sch_Document.save().catch(() => {});
@@ -281,6 +320,7 @@ const STANDARDIZE_AND_VERIFY_SCH_SCRIPT = `
 ${READY_HELPER}
 const plan = __CLI__.args.plan || {};
 const pages = await pagesOf();
+if (!pages.length) throw new Error("未找到需要保存的原理图页");
 const out = {
   saved: true,
   saveError: null,
@@ -352,6 +392,24 @@ if (eda.sch_Drc && typeof eda.sch_Drc.check === "function") {
   } catch (e) {}
 }
 return out;
+`;
+
+const SAVE_CLIENT_DOCUMENTS_SCRIPT = `
+${READY_HELPER}
+const docs = __CLI__.args.pcb ? await pcbsOf() : await pagesOf();
+const kind = __CLI__.args.pcb ? "PCB" : "原理图";
+if (!docs.length) throw new Error("未找到需要保存的 " + kind + " 文档");
+for (const doc of docs) {
+  const tabId = await eda.dmt_EditorControl.openDocument(doc.uuid);
+  if (!tabId) throw new Error("无法打开 " + kind + " 文档 " + (doc.name || doc.uuid));
+  if (typeof eda.dmt_EditorControl.waitForDocumentReady === "function") {
+    await eda.dmt_EditorControl.waitForDocumentReady(tabId);
+  }
+  const documentApi = __CLI__.args.pcb ? eda.pcb_Document : eda.sch_Document;
+  const saved = await documentApi.save();
+  if (saved === false) throw new Error(kind + " 保存返回 false：" + (doc.name || doc.uuid));
+}
+return { documentsSaved: docs.length };
 `;
 
 const ADD_GROUP_BOXES_SCRIPT = `
@@ -958,7 +1016,7 @@ export async function instantiateDesignInClient(params: {
   const { loaded, result } = await publishEprj3Build(workspaceRoot, options.projectDir, options.overwrite === true,
     (projectDir) => instantiateInStagedProject(cli, workspaceRoot, spec, projectDir, devices).catch((err: unknown) => {
       throw new ClientInstantiationError(err instanceof Error ? err.message : String(err), { cause: err });
-    }));
+    }), true);
   return {
     ok: true,
     notes: result.notes,
@@ -989,6 +1047,8 @@ async function instantiateInStagedProject(
       schematicName: skeleton.schematicTitle,
       libraryUuid: geom.device.libraryUuid,
       deviceName: geom.device.name,
+      deviceUuid: geom.device.uuid,
+      lcsc: geom.device.supplierId ?? compByRef.get(p.ref)?.lcsc,
       designator: p.ref,
       x: roundCoord(p.x, 2),
       y: roundCoord(p.y, 2),
@@ -1419,6 +1479,7 @@ async function instantiateInStagedProject(
   const hiddenWireIdsByPage = new Map<string, Set<string>>();
   const visibleWireLabelPosByPage = new Map<string, Map<string, { readonly x: number; readonly y: number }>>();
   await runIsolatedHeadless(cli, skeleton.projectDir, async (session) => {
+    let placedByUuid = 0;
     for (const chunk of chunkByJsonSize(schItems, 9000)) {
       const res = await cli.invokeSession(session.sessionId, PLACE_SYMBOLS_SCRIPT, {
         args: { plan: { sch: chunk } },
@@ -1429,15 +1490,18 @@ async function instantiateInStagedProject(
       }
       const val = isPlainRecord(res.value) ? res.value : undefined;
       const syms = Array.isArray(val?.["symbols"]) ? val["symbols"] : [];
-      const failed = syms.filter((s) => isPlainRecord(s) && s["ok"] === false);
+      if (syms.length !== chunk.length) throw new Error("Session 1 客户端未确认全部器件的放置结果");
+      const failed = syms.filter((s) => !isPlainRecord(s) || s["ok"] !== true);
       if (failed.length > 0) {
         const msg = failed
-          .map((f) => `${String((f as Record<string, unknown>)["ref"])}: ${String((f as Record<string, unknown>)["error"] ?? "failed")}`)
+          .map((f) => isPlainRecord(f) ? `${String(f["ref"])}: ${String(f["error"] ?? "failed")}` : "客户端返回无效放置结果")
           .join("; ");
         throw new Error(`Session 1 部分官方符号放置失败: ${msg}`);
       }
+      placedByUuid += syms.filter((s) => isPlainRecord(s) && s["placedByUuid"] === true).length;
     }
     notes.push(`Session 1 已通过官方系统库放置 ${schItems.length} 颗真实原理图符号`);
+    if (placedByUuid > 0) notes.push(`${placedByUuid} 颗器件在名称查找失败后通过原器件 UUID 放置并保存`);
 
     for (const chunk of chunkByJsonSize(flagItems, 9000)) {
       const res = await cli.invokeSession(session.sessionId, ADD_FLAGS_SCRIPT, {
@@ -1761,7 +1825,7 @@ async function instantiateInStagedProject(
       throw new Error(`Session 2 原理图标准化与保存门禁执行失败: ${stdRes.error?.message ?? "unknown"}`);
     }
     const stdVal = isPlainRecord(stdRes.value) ? stdRes.value : {};
-    if (stdVal["saved"] === false) {
+    if (stdVal["saved"] !== true) {
       throw new Error(
         `原理图客户端保存失败，已阻断进入 PCB 阶段：${String(stdVal["saveError"] ?? "存在异常器件属性")}`
       );
@@ -1809,8 +1873,8 @@ async function instantiateInStagedProject(
       if (impVal["importError"]) {
         throw new Error(`Session 2 importChanges 报错: ${String(impVal["importError"])}`);
       }
-      if (Number(impVal["created"] ?? 0) === 0) {
-        throw new Error("Session 2 importChanges 未创建任何 PCB 封装（请检查原理图器件是否绑定有效官方封装）");
+      if (impVal["created"] !== pcbPlan.length || missing.length > 0) {
+        throw new Error(`Session 2 importChanges 未完整导入 PCB 封装（${String(impVal["created"] ?? 0)}/${pcbPlan.length}）：${missing.join(", ")}`);
       }
 
       let movedTotal = 0;
@@ -1819,9 +1883,11 @@ async function instantiateInStagedProject(
           args: { moves: chunk },
           timeoutMs: 120_000
         });
-        if (mvRes.ok && isPlainRecord(mvRes.value)) {
-          movedTotal += Number(mvRes.value["moved"] ?? 0);
+        const mvVal = isPlainRecord(mvRes.value) ? mvRes.value : {};
+        if (!mvRes.ok || mvVal["moved"] !== chunk.length) {
+          throw new Error(`Session 2 PCB 定位失败：${mvRes.error?.message ?? JSON.stringify(mvVal)}`);
         }
+        movedTotal += chunk.length;
       }
       notes.push(`Session 2 已定位 ${movedTotal}/${pcbPlan.length} 颗官方 PCB 封装（含丝印与 3D 模型）`);
 
@@ -1830,11 +1896,11 @@ async function instantiateInStagedProject(
           args: { tracks: pcbTrackSegs, vias: pcbViaItems },
           timeoutMs: 120_000
         });
-        if (geomRes.ok && isPlainRecord(geomRes.value)) {
-          notes.push(
-            `Session 2 已写入 ${String(geomRes.value["tracks"] ?? 0)} 段显式走线与 ${String(geomRes.value["vias"] ?? 0)} 颗过孔`
-          );
+        const geomVal = isPlainRecord(geomRes.value) ? geomRes.value : {};
+        if (!geomRes.ok || geomVal["tracks"] !== pcbTrackSegs.length || geomVal["vias"] !== pcbViaItems.length) {
+          throw new Error(`Session 2 PCB 走线或过孔绘制失败：${geomRes.error?.message ?? JSON.stringify(geomVal)}`);
         }
+        notes.push(`Session 2 已写入 ${pcbTrackSegs.length} 段显式走线与 ${pcbViaItems.length} 颗过孔`);
       }
     }
 
@@ -1869,6 +1935,17 @@ async function instantiateInStagedProject(
         args: { plan: { items: ncPlan } },
         timeoutMs: 120_000
       });
+    }
+    for (const pcb of [false, true]) {
+      const kind = pcb ? "PCB" : "原理图";
+      const expected = pcb ? 1 : skeleton.sheetNames.length;
+      const save = await cli.invokeSession(session.sessionId, SAVE_CLIENT_DOCUMENTS_SCRIPT, {
+        args: { pcb },
+        timeoutMs: 120_000
+      });
+      if (!save.ok || !isPlainRecord(save.value) || save.value["documentsSaved"] !== expected) {
+        throw new Error(`${kind} 客户端最终保存失败：${save.error?.message ?? "客户端未确认全部文档保存"}`);
+      }
     }
   });
 

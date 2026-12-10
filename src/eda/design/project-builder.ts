@@ -1158,7 +1158,7 @@ export function materializeDesignSpec(rawSpec: unknown): DesignSpec {
 /** 仅运行 DesignSpec 校验、自动连线/布局物化、双尺度几何解析与写盘前连通性预检，绝不触碰磁盘 */
 export function planDesignSpec(rawSpec: unknown): Eprj3PlanReport {
   const spec = materializeDesignSpec(rawSpec);
-  return runPrewriteConnectivityGate(spec);
+  return runPrewriteConnectivityGate(spec, true);
 }
 
 /** 清洗原理图/PCB/图页标题中的路径非法字符，防止在 Windows/POSIX 下拆分出嵌套子目录破坏表页发现 */

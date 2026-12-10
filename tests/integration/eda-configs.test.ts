@@ -7,7 +7,7 @@
  * 3. 产品默认 Build 模式放行 EDA 只读与写入工具，切回 Plan 后写入工具拒绝；
  * 4. 会话存储路径显式保留 .lineda（宿主默认 .lincode 不生效）；
  * 5. 硬件工作流提示词经 AgentInstructionRegistry 动态注入（宿主自动装配 agent-instructions）；
- * 6. TUI 配置产品品牌（productName/productVersion/logoLines）与包版本同步。
+ * 6. TUI 产品版本与包版本同步，欢迎页 Logo 由应用插件提供。
  *
  * Web 配置的固定端口在测试中替换为随机高位端口，避免与运行中的工作台冲突。
  * 前置：需要 dist 构建产物（缺失或过期时自动执行 scripts/build.mjs）。
@@ -31,7 +31,9 @@ import {
   ModeServiceKey,
   PermissionServiceKey,
   PluginManagerKey,
-  PolicyServiceKey
+  PolicyServiceKey,
+  TuiLogoKey,
+  ToolRegistryKey
 } from "lincode/sdk";
 import { resolveLinEdaPackageRoot } from "../../src/eda/shared/package-root.ts";
 import { APP_VERSION } from "../../src/version.ts";
@@ -59,7 +61,7 @@ function ensureDistBuilt(): void {
   const entries = [
     "eda/plugins/eprj3", "eda/plugins/verify", "eda/plugins/cli", "eda/plugins/library",
     "eda/plugins/manufacture", "eda/plugins/workflow", "eda/plugins/web-panel",
-    "eda/plugins/jlc-skill", "eda/contracts/eda"
+    "eda/plugins/jlc-skill", "eda/contracts/eda", "tui/plugins/logo"
   ];
   const stale = entries.some((rel) => {
     const distFile = resolve(APP_ROOT, "dist/src", `${rel}.js`);
@@ -112,13 +114,13 @@ for (const expectation of EXPECTATIONS) {
       }
 
       // TUI 产品品牌化：productName 固定 LinEDA，productVersion 与包版本同步（防漂移）
-      if (expectation.file.endsWith("-tui.yaml")) {
+      const isTui = expectation.file.endsWith("-tui.yaml");
+      if (isTui) {
         const tui = appConfig.plugins.find((p) => p.id === "cli-tui");
         assert.ok(tui, "TUI 配置缺少 cli-tui");
         const brand = tui.config as Record<string, unknown>;
         assert.equal(brand["productName"], "LinEDA");
         assert.equal(brand["productVersion"], APP_VERSION, "cli-tui productVersion 须与 package.json 版本同步");
-        assert.ok(Array.isArray(brand["logoLines"]) && (brand["logoLines"] as string[]).length === 4, "自定义 logo 应为 4 行");
       }
 
       runtime = await startFromAppConfig(withTestWebPort(appConfig), {
@@ -129,6 +131,26 @@ for (const expectation of EXPECTATIONS) {
         silentLogger: true,
         persistPluginState: false
       });
+
+      assert.equal(runtime.hasService(TuiLogoKey), isTui);
+      if (isTui) {
+        const logo = runtime.getService(TuiLogoKey);
+        const plainLines = logo.renderLines(false);
+        const colorLines = logo.renderLines(true);
+        assert.equal(plainLines.length, 4);
+        assert.ok(plainLines.every((line) => /^[ █▀▄]{41}$/.test(line)));
+        assert.deepEqual(colorLines.map((line) => line.replace(/\x1b\[[0-9;]+m/g, "")), plainLines);
+        const coloredLogo = colorLines.join("\n");
+        assert.ok(coloredLogo.includes("\x1b[38;5;246m"));
+        assert.ok(coloredLogo.includes("\x1b[97m"));
+        assert.ok(coloredLogo.includes(";48;5;238m"));
+      }
+
+      const toolRegistry = runtime.getService(ToolRegistryKey);
+      assert.ok(toolRegistry.get("eda_project_retry_publish"));
+      for (const name of ["eda_project_patch", "eda_skill_run", "run_command", "write_file", "edit_file"]) {
+        assert.equal(toolRegistry.get(name), undefined, `${expectation.file} 不应注册绕开客户端的 ${name}`);
+      }
 
       // EDA 插件数量与来源（基准配置不装配 plugin-manager，来源断言仅在服务可用时执行）
       const runtimeEda = runtime.listPlugins().filter((p) => p.id.startsWith("eda-"));
@@ -158,6 +180,7 @@ for (const expectation of EXPECTATIONS) {
         design: { projectName: "x" }
       });
       assert.equal(writeDecision.decision, "allow", "产品默认 build 模式应放行写入（auto-safe/allow-all）");
+      assert.equal((await policy.evaluate("eda_project_retry_publish", { stageDir: ".lineda-build-Abc123" })).decision, "allow");
       // Plan 门禁回归：切回 Plan 后写入工具必须拒绝
       const modeService = runtime.getService(ModeServiceKey);
       await modeService.setMode("plan");
@@ -166,6 +189,7 @@ for (const expectation of EXPECTATIONS) {
         design: { projectName: "x" }
       });
       assert.equal(planWrite.decision, "deny");
+      assert.equal((await policy.evaluate("eda_project_retry_publish", { stageDir: ".lineda-build-Abc123" })).decision, "deny");
       await modeService.setMode(expectation.mode);
 
       // 硬件工作流提示词经宿主动态上下文接口注入

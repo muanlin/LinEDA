@@ -1,0 +1,63 @@
+import type { DesignBatteryCharging, DesignSpec } from "../contracts/eda.ts";
+import { parseEngineeringValue } from "./spec-validator.ts";
+
+// 原厂订货表与 PROG 特性。商城搜索摘要可能把 -435 标成 4.20 V。
+export const TP4056X_DATASHEET = "https://www.toppwr.com/uploadfile/file/20240130/65b892cad921f.pdf";
+
+export function checkTp4056xCharging(
+  ref: string,
+  names: readonly string[],
+  lcsc: string | undefined,
+  requirements: DesignBatteryCharging | undefined,
+  programmingOhms: number | undefined
+): string | undefined {
+  const code = lcsc?.trim().toUpperCase();
+  const catalogVoltage = code === "C3294513" ? 4.35 : code === "C2763448" ? 4.20 : undefined;
+  const voltages = new Set(catalogVoltage === undefined ? [] : [catalogVoltage]);
+  const isFamily = names.some((name) => /\bTP4056X\b/i.test(name));
+  for (const name of names) {
+    const part = /\bTP4056X[-_ ]*(435|42)(?!\d)/i.exec(name);
+    if (part) voltages.add(part[1] === "435" ? 4.35 : 4.20);
+  }
+  if (!isFamily && !voltages.size && requirements?.chargerRef !== ref) return undefined;
+  if (voltages.size !== 1) return `${ref} 充电器料号未能唯一对应原厂恒压版本，请核对完整 MPN 与订货表`;
+  const voltage = [...voltages][0]!;
+  if (requirements?.chargerRef !== ref) {
+    return `${ref} 原厂恒压 ${voltage.toFixed(2)} V，需要 batteryCharging 声明电芯允许充电电压、电流和 USB 输入预算`;
+  }
+  if (voltage > requirements.cellMaxChargeVoltage + 0.0001) {
+    return `${ref} 原厂恒压 ${voltage.toFixed(2)} V，高于电芯允许的 ${requirements.cellMaxChargeVoltage.toFixed(2)} V`;
+  }
+  if (programmingOhms === undefined || programmingOhms <= 0) return `${ref} 的 PROG 到 GND 需要可确认的设定电阻`;
+  const currentMa = 1_100_000 / programmingOhms;
+  if (currentMa > requirements.cellMaxChargeCurrentMa || currentMa >= requirements.usbInputLimitMa) {
+    return `${ref} 按 PROG 计算典型 ${Math.round(currentMa)} mA，超出电芯上限或未给 USB 其余负载留余量`;
+  }
+  return undefined;
+}
+
+export function findProgrammingOhms(
+  charger: string,
+  pinToNet: ReadonlyMap<string, string>,
+  resistors: readonly { readonly ref: string; readonly value: string }[]
+): number | undefined {
+  const prog = pinToNet.get(`${charger}.2`);
+  const gnd = pinToNet.get(`${charger}.3`);
+  if (!prog || !gnd || prog === gnd) return undefined;
+  const matches = resistors.filter(({ ref }) => {
+    const a = pinToNet.get(`${ref}.1`);
+    const b = pinToNet.get(`${ref}.2`);
+    return (a === prog && b === gnd) || (a === gnd && b === prog);
+  });
+  return matches.length === 1 ? parseEngineeringValue(matches[0]!.value) : undefined;
+}
+
+export function checkDesignBatteryCharging(spec: DesignSpec): readonly { ref: string; message: string }[] {
+  const netByPin = new Map(Object.entries(spec.nets).flatMap(([net, pins]) => pins.map((pin) => [pin, net] as const)));
+  const resistors = spec.components.filter(({ ref }) => /^R\d/i.test(ref));
+  return spec.components.flatMap(({ ref, device, symbol, value, lcsc }) => {
+    const message = checkTp4056xCharging(ref, [device ?? "", symbol, value], lcsc, spec.batteryCharging,
+      spec.batteryCharging?.chargerRef === ref ? findProgrammingOhms(ref, netByPin, resistors) : undefined);
+    return message ? [{ ref, message }] : [];
+  });
+}

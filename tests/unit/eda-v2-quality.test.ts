@@ -10,7 +10,7 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -360,6 +360,7 @@ describe("V2 工程品质全链路回归测试 (Phase 1–4)", () => {
     try {
       const invokedStages: string[] = [];
       let sessionOpens = 0;
+      let savePcbFails = false;
 
       const mockCli: JlcCliService = {
         doctor: async () => ({
@@ -379,7 +380,7 @@ describe("V2 工程品质全链路回归测试 (Phase 1–4)", () => {
           headless: false,
           openedAt: Date.now()
         }),
-        invokeSession: async (_sid, code) => {
+        invokeSession: async (_sid, code, options) => {
           if (code.includes("sch_SourcePrimitiveComponent.add(")) {
             invokedStages.push("PLACE_SYMBOLS");
             return { ok: true, value: { symbols: [{ ref: "R1", ok: true }, { ref: "R2", ok: true }] } };
@@ -391,6 +392,15 @@ describe("V2 工程品质全链路回归测试 (Phase 1–4)", () => {
           if (code.includes("sch_SourcePrimitiveWire.add")) {
             invokedStages.push("DRAW_WIRES");
             return { ok: true, value: { wires: [{ net: "MID", ok: true }] } };
+          }
+          if (code.includes("documentsSaved")) {
+            if (savePcbFails && options?.args?.["pcb"] === true) {
+              return { ok: false, error: { code: "SAVE_FAILED", message: "模拟 PCB 保存返回 false" } };
+            }
+            return { ok: true, value: { documentsSaved: 1 } };
+          }
+          if (code.includes("unstandardized")) {
+            return { ok: true, value: { saved: true, unstandardized: [], drcErrors: [] } };
           }
           if (code.includes("pcb_Document.importChanges")) {
             invokedStages.push("IMPORT_PCB");
@@ -483,6 +493,18 @@ describe("V2 工程品质全链路回归测试 (Phase 1–4)", () => {
       const originalPcb = await readFile(protectedPcb);
       const originalManifest = await readFile(protectedBuild.manifestPath);
       const engine = createEprj3EngineService(workDir, { getCli: () => mockCli, getLibrary: () => mockLib });
+      const disconnected = createEprj3EngineService(workDir, {
+        getCli: () => ({
+          ...mockCli,
+          doctor: async () => ({ ...(await mockCli.doctor()), connected: false, message: "模拟断连" })
+        }),
+        getLibrary: () => mockLib
+      });
+      await assert.rejects(
+        () => disconnected.buildDesign(spec, { projectDir: "disconnected", mode: "auto" }),
+        /CLI 不可用，工程未生成：模拟断连/
+      );
+      await assert.rejects(() => stat(join(workDir, "disconnected")), { code: "ENOENT" });
       await assert.rejects(() => engine.buildDesign(spec, { projectDir: "protected", mode: "auto" }), /目标工程已存在/);
       assert.equal(sessionOpens, 0, "保护已有工程时不应打开客户端实例化会话");
       assert.deepEqual(await readFile(protectedPcb), originalPcb);
@@ -512,6 +534,17 @@ describe("V2 工程品质全链路回归测试 (Phase 1–4)", () => {
         "ADD_PCB_GEOM",
         "UPDATE_ATTRS"
       ]);
+
+      savePcbFails = true;
+      for (const projectDir of ["protected", "new-project"]) {
+        await assert.rejects(
+          () => engine.buildDesign(spec, { projectDir, mode: "auto", overwrite: true }),
+          /PCB 客户端最终保存失败：模拟 PCB 保存返回 false/
+        );
+      }
+      assert.deepEqual(await readFile(protectedBuild.manifestPath), originalManifest);
+      assert.deepEqual(await readFile(protectedPcb), originalPcb);
+      await assert.rejects(() => stat(join(workDir, "new-project")), { code: "ENOENT" });
 
       // 验证 stripEmptyShells 清理空壳记录
       const pcbPath = join(workDir, "TwoPhaseMock", "pcb", "PCB1.epcb2");

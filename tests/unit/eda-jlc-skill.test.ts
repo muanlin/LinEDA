@@ -40,7 +40,7 @@ describe("eda-jlc-skill 官方 Skill 适配插件", () => {
 
       assert.ok(tools.get("eda_skill_guide"));
       assert.ok(tools.get("eda_skill_check"));
-      assert.ok(tools.get("eda_skill_run"));
+      assert.equal(tools.get("eda_skill_run"), undefined);
       assert.ok(commands.get("/eda-skill"));
 
       const info = await skill.getInfo();

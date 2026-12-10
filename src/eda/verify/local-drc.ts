@@ -138,7 +138,7 @@ function indexBoxes<T>(items: readonly T[], getBox: (item: T) => BoundingBox2D) 
   };
 }
 
-function pointToAabbDist(px: number, py: number, box: BoundingBox2D): number {
+export function pointToAabbDist(px: number, py: number, box: BoundingBox2D): number {
   const dx = Math.max(0, Math.max(box.minX - px, px - box.maxX));
   const dy = Math.max(0, Math.max(box.minY - py, py - box.maxY));
   return Math.hypot(dx, dy);
@@ -206,7 +206,7 @@ function segmentToSegmentDist(
 }
 
 /** 精确计算线段到轴对齐矩形 AABB 的最短距离 */
-function segmentToAabbDist(
+export function segmentToAabbDist(
   x1: number,
   y1: number,
   x2: number,
@@ -281,9 +281,8 @@ function flattenPads(pcb: Eprj3PcbGeometry): FlatPad[] {
   })));
 }
 
-/** Read back only the copper-connectivity check after applying a route. */
-export function checkPcbCopperConnectivity(pcb: Eprj3PcbGeometry, flatPads = flattenPads(pcb)): readonly EdaVerifyFinding[] {
-  const findings: EdaVerifyFinding[] = [];
+function groupCopperPads(pcb: Eprj3PcbGeometry, flatPads: readonly FlatPad[]): Map<string, FlatPad[][]> {
+  const groupsByNet = new Map<string, FlatPad[][]>();
   const uf = new CopperUnionFind();
   const padsByNet = new Map<string, FlatPad[]>();
   for (const fp of flatPads) {
@@ -366,22 +365,75 @@ export function checkPcbCopperConnectivity(pcb: Eprj3PcbGeometry, flatPads = fla
       }
     }
 
-    const root0 = uf.find(`PAD:${pads[0]!.copperId}`);
-    const unroutedPads = pads.filter((p) => uf.find(`PAD:${p.copperId}`) !== root0);
+    groupsByNet.set(netName, [...Map.groupBy(pads, (pad) => uf.find(`PAD:${pad.copperId}`)).values()]);
+  }
+  return groupsByNet;
+}
+
+/** 同网铜线与过孔已经连接的焊盘分组。铜皮填充仍由客户端复核。 */
+export function getPcbCopperPadGroups(pcb: Eprj3PcbGeometry): ReadonlyMap<Eprj3PadGeometry, object> {
+  const groupByPad = new Map<Eprj3PadGeometry, object>();
+  for (const groups of groupCopperPads(pcb, flattenPads(pcb)).values()) {
+    for (const group of groups) for (const pad of group) groupByPad.set(pad.pad, group);
+  }
+  return groupByPad;
+}
+
+export function checkPcbCopperConnectivity(pcb: Eprj3PcbGeometry, flatPads = flattenPads(pcb)): readonly EdaVerifyFinding[] {
+  const findings: EdaVerifyFinding[] = [];
+  for (const [netName, [connected, ...otherGroups]] of groupCopperPads(pcb, flatPads)) {
+    const anchor = connected?.[0];
+    if (!anchor) continue;
+    const unroutedPads = otherGroups.flat();
     if (unroutedPads.length > 0) {
       findings.push({
         gate: "drc",
         code: "D011",
         severity: "error",
-        message: `网络 '${netName}' 存在未布通飞线：${unroutedPads.map((p) => p.key).join(", ")} 未与 '${pads[0]!.key}' 形成铜层连通`,
+        message: `网络 '${netName}' 存在未布通飞线：${unroutedPads.map((p) => p.key).join(", ")} 未与 '${anchor.key}' 形成铜层连通`,
         location: {
           file: pcb.relPath,
           x: unroutedPads[0]!.pad.pcbAt.x,
           y: unroutedPads[0]!.pad.pcbAt.y,
           unit: "pcb_mil"
         },
-        objects: [netName, pads[0]!.key, ...unroutedPads.map((p) => p.key)],
+        objects: [netName, anchor.key, ...unroutedPads.map((p) => p.key)],
         fixHint: `请为网络 '${netName}' 补全走线或过孔连接上述焊盘（若为地网络且计划铺铜，请在客户端铺铜并复核）`
+      });
+    }
+  }
+  return findings;
+}
+
+export function checkTrackViaClearance(
+  pcb: Eprj3PcbGeometry,
+  minClearanceMil = 6,
+  minHoleClearanceMil = minClearanceMil
+): readonly EdaVerifyFinding[] {
+  const findings: EdaVerifyFinding[] = [];
+  if (!pcb.vias.length) return findings;
+  const adjacent = indexBoxes(pcb.tracks, trackBox);
+  for (const via of pcb.vias) {
+    const { x, y } = via.center;
+    const viaBox = {
+      minX: x - via.viaDiameter / 2, maxX: x + via.viaDiameter / 2,
+      minY: y - via.viaDiameter / 2, maxY: y + via.viaDiameter / 2
+    };
+    for (const track of adjacent(viaBox, Math.max(minClearanceMil, minHoleClearanceMil))) {
+      if (track.netName && track.netName === via.netName) continue;
+      const centerDistance = pointToSegmentDist(x, y, track.start.x, track.start.y, track.end.x, track.end.y);
+      const copperGap = centerDistance - (track.width + via.viaDiameter) / 2;
+      const holeGap = centerDistance - (track.width + via.holeDiameter) / 2;
+      if (copperGap >= minClearanceMil && holeGap >= minHoleClearanceMil) continue;
+      const copper = copperGap < minClearanceMil;
+      const measured = roundCoord(copper ? copperGap : holeGap, 2);
+      const threshold = copper ? minClearanceMil : minHoleClearanceMil;
+      findings.push({
+        gate: "drc", code: "D017", severity: "error",
+        message: `走线 '${track.recordId}'(${track.netName}) 与异网过孔 '${via.recordId}'(${via.netName}) 的${copper ? "铜间距" : "孔边间距"} ${measured} mil < ${threshold} mil`,
+        location: { file: pcb.relPath, x, y, unit: "pcb_mil" },
+        objects: [track.recordId, via.recordId], measured, threshold,
+        fixHint: "移动该过孔或改走线，使异网铜与钻孔都满足间距"
       });
     }
   }
@@ -395,6 +447,7 @@ function checkPcbDrc(
 ): readonly EdaVerifyFinding[] {
   const findings: EdaVerifyFinding[] = [];
   const outlineBox = pcb.outline?.bbox;
+  findings.push(...checkTrackViaClearance(pcb, rules.minClearanceMil));
 
   const flatPads = flattenPads(pcb);
   const nearbyPads = indexBoxes(flatPads, (pad) => pad.box);

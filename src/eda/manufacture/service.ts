@@ -8,6 +8,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type {
   EdaAutoRouteResult,
   EdaClientDfmIssue,
@@ -33,6 +34,7 @@ import type {
   EdaPcbStackupResult,
   EdaPcbTransactionRequest,
   EdaPcbTransactionResult,
+  EdaPcbTransactionOp,
   EdaSchAutoLayoutRequest,
   EdaSchAutoLayoutResult,
   EdaSchComponentEditRequest,
@@ -41,13 +43,19 @@ import type {
   EdaScreenshotOptions,
   EdaScreenshotResult,
   Eprj3EngineService,
+  Eprj3PcbGeometry,
   JlcCliService
 } from "../contracts/eda.ts";
 import { resolveSafeExistingPath, resolveSafeWritePath } from "lincode/workspace";
-import { autoRoutePcbGeometry, type AutoRoutePcbOptions } from "../design/auto-route.ts";
+import { autoRoutePcbGeometry, type AutoRoutePcbOptions, type AutoRoutePcbResult } from "../design/auto-route.ts";
+import {
+  isRouteTrackCovered, isRouteViaPresent, POSITION_TOLERANCE_MIL, SLOT_CLEARANCE_MIL,
+  trackSlotConflict, uncoveredRouteSegments, viaSlotConflict
+} from "../design/route-readback.ts";
 import { withProjectWrite } from "../eprj3/project-write.ts";
 import { loadEprj3Project } from "../eprj3/project-loader.ts";
-import { checkPcbCopperConnectivity } from "../verify/local-drc.ts";
+import { asPcbMil, pcbPoint } from "../eprj3/units.ts";
+import { checkPcbCopperConnectivity, checkTrackViaClearance } from "../verify/local-drc.ts";
 import { renderOfflinePcbPng, renderOfflineSchematicPng } from "./offline-preview.ts";
 
 /** 使用独立无头会话执行（避免 Live Watch 附着未刷新的桌面窗口导致旧画布覆盖磁盘或截图阻塞） */
@@ -68,10 +76,56 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function transactionDiskMismatches(
+  operations: readonly EdaPcbTransactionOp[],
+  board: Eprj3PcbGeometry
+): string[] {
+  const issues: string[] = [];
+  const lastClear = operations.findLastIndex((op) => op.op === "clear_routing");
+  const tracks = operations.slice(lastClear + 1).filter((op) => op.op === "add_track");
+  const vias = operations.slice(lastClear + 1).filter((op) => op.op === "add_via");
+  if (lastClear >= 0) {
+    const knownTracks = tracks.map((op) => ({
+      netName: op.net, layerId: op.layerId, width: op.widthMil,
+      start: { x: op.startX, y: op.startY }, end: { x: op.endX, y: op.endY }
+    }));
+    const remainingTracks = board.tracks.filter((t) =>
+      uncoveredRouteSegments({
+        net: t.netName, layerId: t.layerId, widthMil: t.width, startX: t.start.x, startY: t.start.y,
+        endX: t.end.x, endY: t.end.y
+      }, knownTracks).length > 0);
+    const remainingVias = board.vias.filter((v) => !vias.some((op) => isRouteViaPresent(op, [v])));
+    if (remainingTracks.length || remainingVias.length) issues.push("清空后仍有未确认的原走线或过孔");
+  }
+  for (const t of tracks) {
+    if (isRouteTrackCovered(t, board.tracks)) continue;
+    issues.push(`走线 ${t.net} L${t.layerId} (${t.startX},${t.startY})→(${t.endX},${t.endY}) 未落盘`);
+  }
+  for (const via of vias) {
+    if (!isRouteViaPresent(via, board.vias)) issues.push(`过孔 ${via.net} (${via.xMil},${via.yMil}) 未落盘`);
+  }
+  const moves = Map.groupBy(operations.filter((op) => op.op === "move_component"), (op) => op.ref);
+  for (const [ref, changes] of moves) {
+    const component = board.components.find((candidate) => candidate.designator === ref);
+    const close = (actual: number, expected: number | undefined) =>
+      expected === undefined || Math.abs(actual - expected) <= POSITION_TOLERANCE_MIL;
+    const angle = changes.findLast((op) => op.angle !== undefined)?.angle;
+    const layer = changes.findLast((op) => op.layer !== undefined)?.layer;
+    if (!component ||
+        !close(component.origin.x, changes.findLast((op) => op.xMil !== undefined)?.xMil) ||
+        !close(component.origin.y, changes.findLast((op) => op.yMil !== undefined)?.yMil) ||
+        (angle !== undefined && Math.abs(((component.angle - angle) % 360 + 540) % 360 - 180) > POSITION_TOLERANCE_MIL) ||
+        (layer && component.layerId !== (layer === "top" ? 1 : 2))) {
+      issues.push(`器件 ${ref} 的修改未落盘`);
+    }
+  }
+  return issues;
+}
+
 const WAIT_LIST_HELPER = `
 async function waitList(fn) {
   for (let i = 0; i < 35; i++) {
-    await eda.dmt_Project.waitForReady().catch(() => {});
+    await eda.dmt_Project.waitForReady(undefined, 500).catch(() => {});
     const arr = await fn().catch(() => []);
     if (Array.isArray(arr) && arr.length > 0) return arr;
     await new Promise((r) => setTimeout(r, 300));
@@ -670,7 +724,75 @@ async function beginGroup(name) {
     throw new Error("当前客户端不支持完整的 PCB 命令组事务");
   }
   const result = await requireSuccess("beginCommandGroup", () => document.beginCommandGroup(name));
-  return result?.groupId == null ? undefined : String(result.groupId);
+  const id = result?.groupId;
+  if (typeof id !== "string" || !id.trim()) throw new Error("beginCommandGroup 未返回有效 groupId，已停止写入");
+  return id;
+}
+function commitGroup(id) {
+  return requireSuccess("commitCommandGroup", () => document.commitCommandGroup(id));
+}
+function rollbackGroup(id) {
+  return requireSuccess("rollbackCommandGroup", () => document.rollbackCommandGroup(id));
+}
+`;
+
+const PCB_COPPER_WRITE_HELPER = `
+const POSITION_TOLERANCE_MIL = ${POSITION_TOLERANCE_MIL};
+${uncoveredRouteSegments.toString()}
+${isRouteTrackCovered.toString()}
+${isRouteViaPresent.toString()}
+const lines = eda.pcb_PrimitiveLine;
+const holes = eda.pcb_PrimitiveVia;
+async function readTracks() {
+  return (await lines.getAll()).map((line) => ({
+    netName: line.getState_Net(), layerId: line.getState_Layer(), width: line.getState_LineWidth(),
+    start: { x: line.getState_StartX(), y: line.getState_StartY() },
+    end: { x: line.getState_EndX(), y: line.getState_EndY() }
+  }));
+}
+async function readVias() {
+  return (await holes.getAll()).map((via) => ({
+    netName: via.getState_Net(), center: { x: via.getState_X(), y: via.getState_Y() },
+    holeDiameter: via.getState_HoleDiameter(), viaDiameter: via.getState_Diameter()
+  }));
+}
+function trackLabel(track) {
+  return "走线 " + track.net + " L" + track.layerId + " (" + track.startX + "," + track.startY +
+    ")→(" + track.endX + "," + track.endY + ")";
+}
+function viaLabel(via) {
+  return "过孔 " + via.net + " (" + via.xMil + "," + via.yMil + ")";
+}
+async function createTrack(t) {
+  const result = await requireSuccess(trackLabel(t),
+    () => eda.pcb_PrimitiveLine.create(t.net, t.layerId, t.startX, t.startY, t.endX, t.endY, t.widthMil));
+  const id = result?.getState_PrimitiveId?.();
+  if (!id && !isRouteTrackCovered(t, await readTracks())) throw new Error(trackLabel(t) + " 未出现在客户端");
+  return id;
+}
+async function createVia(v) {
+  const result = await requireSuccess(viaLabel(v),
+    () => eda.pcb_PrimitiveVia.create(v.net, v.xMil, v.yMil, v.holeMil, v.diameterMil));
+  const id = result?.getState_PrimitiveId?.();
+  if (!id && !isRouteViaPresent(v, await readVias())) throw new Error(viaLabel(v) + " 未出现在客户端");
+  return id;
+}
+async function verifyCopper(tracks, vias) {
+  const actualTracks = tracks.length ? await readTracks() : [];
+  const actualVias = vias.length ? await readVias() : [];
+  const missingTrack = tracks.find((track) => !isRouteTrackCovered(track, actualTracks));
+  const missingVia = vias.find((via) => !isRouteViaPresent(via, actualVias));
+  if (missingTrack || missingVia) {
+    throw new Error((missingTrack ? trackLabel(missingTrack) : viaLabel(missingVia)) + " 未通过提交前回读");
+  }
+}
+async function waitForPcbPersist() {
+  if (typeof eda.sch_SourceDocument?.waitForPersistReady === "function") {
+    const project = await eda.dmt_Project.getCurrentProjectInfo?.();
+    await eda.sch_SourceDocument.waitForPersistReady({
+      ...(project?.uuid ? { projectId: project.uuid } : {}), timeoutMs: 8000
+    });
+  }
 }
 `;
 
@@ -681,8 +803,9 @@ if (pcbs.length === 0) {
   throw new Error("工程中未找到 PCB 文档");
 }
 const tabId = await eda.dmt_EditorControl.openDocument(pcbs[0].uuid);
-if (tabId && typeof eda.dmt_EditorControl.waitForDocumentReady === "function") {
-  await eda.dmt_EditorControl.waitForDocumentReady(tabId).catch(() => {});
+if (!tabId || (typeof eda.dmt_EditorControl.waitForDocumentReady === "function" &&
+    !await eda.dmt_EditorControl.waitForDocumentReady(tabId, 15_000))) {
+  throw new Error("目标 PCB 文档未就绪，已停止写入");
 }
 await new Promise((r) => setTimeout(r, 1200));
 
@@ -696,27 +819,47 @@ const {
 } = __CLI__.args || {};
 ${PCB_COMMAND_GROUP_HELPER}
 
-const pollJob = async (jobId, maxWaitMs = 90000) => {
-  if (!jobId || typeof eda.pcb_Document.getAutoJobStatus !== "function") return null;
+const terminalJobState = /^(completed|failed|canceled)$/;
+async function pollJob(jobId, maxWaitMs) {
   const deadline = Date.now() + maxWaitMs;
-  let lastStatus = null;
-  while (Date.now() < deadline) {
+  do {
+    const status = await document.getAutoJobStatus(jobId);
+    if (terminalJobState.test(status?.state)) return status;
     await new Promise((r) => setTimeout(r, 800));
-    lastStatus = await eda.pcb_Document.getAutoJobStatus(jobId).catch(() => null);
-    const st = lastStatus && (lastStatus.status || lastStatus.state || "");
-    if (/done|finish|complete|success|fail|error|cancel/i.test(String(st))) {
-      break;
-    }
+  } while (Date.now() < deadline);
+}
+async function waitForJob(jobId, maxWaitMs) {
+  let failure;
+  let status;
+  try {
+    status = await pollJob(jobId, maxWaitMs);
+    failure = new Error("客户端布线作业超时");
+  } catch (error) {
+    failure = error;
   }
-  return lastStatus;
-};
+  if (status?.state === "completed") return;
+  if (status) {
+    const detail = status.error?.message;
+    throw new Error("客户端布线作业未完成（" + status.state + "）" + (detail ? "：" + detail : ""));
+  }
+  try {
+    const stopped = await document.cancelAutoJob(jobId);
+    // 作业可能已在超时与取消之间进入终态，仍需查询确认。
+    status = await pollJob(jobId, 8000);
+    if (!status) throw new Error("作业未进入终态（cancelAutoJob=" + stopped + "）");
+  } catch (error) {
+    throw new Error(messageOf(failure) + "；无法确认作业已停止（jobId=" + jobId + "）：" + messageOf(error));
+  }
+  throw failure;
+}
 
-let groupOpen = false;
+if (typeof document.startAutoRouting === "function" &&
+    (typeof document.getAutoJobStatus !== "function" || typeof document.cancelAutoJob !== "function")) {
+  throw new Error("客户端缺少作业状态或取消接口");
+}
+const groupId = await beginGroup("LinEDA_AutoRoute");
+let groupOpen = true;
 try {
-  if (clearExisting || save === false) {
-    await beginGroup("LinEDA_AutoRoute");
-    groupOpen = true;
-  }
   if (clearExisting) {
     await requireSuccess("clearRouting", document.clearRouting);
     await new Promise((r) => setTimeout(r, 500));
@@ -724,35 +867,28 @@ try {
 
   let fanoutApplied = false;
   if (fanoutFinePitch && typeof eda.pcb_Document.fanout === "function") {
-    try {
-      const comps = await eda.pcb_PrimitiveComponent.getAll().catch(() => []);
-      const fineIds = [];
-      for (const c of comps || []) {
-        const id = c && typeof c.getState_PrimitiveId === "function" ? c.getState_PrimitiveId() : null;
-        if (!id) continue;
-        const pins = await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(id).catch(() => []);
-        if (Array.isArray(pins) && pins.length >= 6) {
-          fineIds.push(id);
-        }
-      }
-      if (fineIds.length > 0) {
-        const fRes = await eda.pcb_Document.fanout({ componentIds: fineIds }).catch(() => null);
-        if (fRes && fRes.jobId) {
-          await pollJob(fRes.jobId, 45000);
-          fanoutApplied = true;
-        } else if (fRes && fRes.accepted !== false) {
-          fanoutApplied = true;
-        }
-      }
-    } catch {}
+    const comps = await eda.pcb_PrimitiveComponent.getAll();
+    const fineIds = [];
+    for (const c of comps || []) {
+      const id = c?.getState_PrimitiveId?.();
+      if (!id) continue;
+      const pins = await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(id);
+      if (Array.isArray(pins) && pins.length >= 6) fineIds.push(id);
+    }
+    if (fineIds.length > 0) {
+      const fanout = await document.fanout({ componentIds: fineIds, fanoutType: "Outward" });
+      if (fanout?.accepted !== true) throw new Error("客户端拒绝扇出作业");
+      if (fanout.jobId) await waitForJob(fanout.jobId, 30_000);
+      fanoutApplied = true;
+    }
   }
 
   const beforeLines = (await eda.pcb_PrimitiveLine.getAll().catch(() => [])).length;
   let ret = false;
   let usedEngine = "classic";
 
-  if (useUltraFast && typeof eda.pcb_Document.startAutoRouting === "function") {
-    usedEngine = "ultra_fast";
+  if (typeof document.startAutoRouting === "function") {
+    usedEngine = useUltraFast ? "ultra_fast" : "classic";
     const classes = [];
     if (netTrackWidthsMil && typeof netTrackWidthsMil === "object") {
       const grouped = new Map();
@@ -774,19 +910,14 @@ try {
       }
     }
     const props = {
-      optimization: "ULTRA_FAST",
+      ...(useUltraFast ? { optimization: "ULTRA_FAST" } : {}),
       existingPrimitiveMode: clearExisting ? "REMOVE" : "KEEP",
-      ...(classes.length > 0 ? { engineConfig: { classes } } : {})
+      ...(useUltraFast && classes.length > 0 ? { engineConfig: { classes } } : {})
     };
-    const job = await eda.pcb_Document.startAutoRouting(props).catch(() => null);
-    if (job && job.jobId) {
-      const status = await pollJob(job.jobId, 120000);
-      if (!/done|finish|complete|success/i.test(String(status?.status || status?.state || "")) ||
-          /fail|error|cancel/i.test(String(status?.status || status?.state || ""))) {
-        throw new Error("客户端原生布线作业未确认完成");
-      }
-      ret = true;
-    }
+    const job = await document.startAutoRouting(props);
+    if (typeof job?.jobId !== "string" || !job.jobId) throw new Error("客户端未返回布线作业 ID");
+    await waitForJob(job.jobId, 100_000);
+    ret = true;
   }
 
   if (!ret) {
@@ -815,14 +946,14 @@ try {
   const routed = afterLines > beforeLines || ret === true;
   if (groupOpen) {
     if (!routed || ratlinesRemaining !== 0 || save === false) {
-      await requireSuccess("rollbackCommandGroup", document.rollbackCommandGroup);
+      await rollbackGroup(groupId);
       groupOpen = false;
       return { routed: routed && ratlinesRemaining === 0, saved: false, usedEngine, fanoutApplied, ratlinesRemaining, beforeLines, afterLines };
     }
-    await requireSuccess("commitCommandGroup", document.commitCommandGroup);
+    await commitGroup(groupId);
     groupOpen = false;
   }
-  const saved = save !== false && routed;
+  const saved = save !== false && routed && ratlinesRemaining === 0;
   if (saved) await requireSuccess("save", document.save);
   return {
     routed,
@@ -836,7 +967,7 @@ try {
 } catch (error) {
   if (groupOpen) {
     try {
-      await requireSuccess("rollbackCommandGroup", document.rollbackCommandGroup);
+      await rollbackGroup(groupId);
     } catch (rollbackError) {
       throw new Error(messageOf(error) + "；回滚失败，PCB 状态待核对：" + messageOf(rollbackError));
     }
@@ -849,39 +980,50 @@ function buildApplyRoutesScript(payload: unknown): string {
   return `
 ${WAIT_LIST_HELPER}
 ${PCB_COMMAND_GROUP_HELPER}
+${PCB_COPPER_WRITE_HELPER}
 const { tracks, vias, save, clearExisting } = ${JSON.stringify(payload)};
 const pcbs = await waitList(() => eda.dmt_Pcb.getAllPcbsInfo());
 if (pcbs.length === 0) {
   throw new Error("工程中未找到 PCB 文档");
 }
 const tabId = await eda.dmt_EditorControl.openDocument(pcbs[0].uuid);
-if (tabId && typeof eda.dmt_EditorControl.waitForDocumentReady === "function") {
-  await eda.dmt_EditorControl.waitForDocumentReady(tabId).catch(() => {});
+if (!tabId || (typeof eda.dmt_EditorControl.waitForDocumentReady === "function" &&
+    !await eda.dmt_EditorControl.waitForDocumentReady(tabId, 15_000))) {
+  throw new Error("目标 PCB 文档未就绪，已停止写入");
 }
 await new Promise((r) => setTimeout(r, 800));
-await beginGroup("LinEDA_ApplyRoutes");
+const groupId = await beginGroup("LinEDA_ApplyRoutes");
 let groupOpen = true;
+let committed = false;
+let saved = false;
+const primitiveIds = [];
 try {
   if (clearExisting) await requireSuccess("clearRouting", document.clearRouting);
-  for (const t of tracks) {
-    await requireSuccess("track(" + t.net + ")", () => eda.pcb_PrimitiveLine.create(t.net, t.layerId, t.startX, t.startY, t.endX, t.endY, t.widthMil));
+  for (const t of tracks) primitiveIds.push(await createTrack(t));
+  for (const v of vias) primitiveIds.push(await createVia(v));
+  await verifyCopper(tracks, vias);
+  if (save) {
+    await commitGroup(groupId);
+    committed = true;
   }
-  for (const v of vias) {
-    await requireSuccess("via(" + v.net + ")", () => eda.pcb_PrimitiveVia.create(v.net, v.xMil, v.yMil, v.holeMil, v.diameterMil));
-  }
-  await requireSuccess(save ? "commitCommandGroup" : "rollbackCommandGroup", save ? document.commitCommandGroup : document.rollbackCommandGroup);
+  else await rollbackGroup(groupId);
   groupOpen = false;
-  if (save) await requireSuccess("save", document.save);
-  return { tracks: tracks.length, vias: vias.length, saved: save, errors: [] };
+  if (save) {
+    await requireSuccess("save", document.save);
+    saved = true;
+    await waitForPcbPersist();
+  }
+  return { tracks: tracks.length, vias: vias.length, committed, saved, primitiveIds, errors: [] };
 } catch (error) {
   if (groupOpen) {
     try {
-      await requireSuccess("rollbackCommandGroup", document.rollbackCommandGroup);
+      await rollbackGroup(groupId);
+      return { rolledBack: true, committed, saved, errors: [messageOf(error)] };
     } catch (rollbackError) {
       throw new Error(messageOf(error) + "；回滚失败，PCB 状态待核对：" + messageOf(rollbackError));
     }
   }
-  throw error;
+  return { committed, saved, errors: [messageOf(error)] };
 }
 `;
 }
@@ -1118,7 +1260,18 @@ const pages = await waitList(() => eda.dmt_Schematic.getAllSchematicPagesInfo())
 if (!schs.length || !pages.length) throw new Error("工程中未找到原理图或图页");
 const sch = schs[0];
 const projectId = sch.parentProjectUuid;
-const page = req.pageName ? (pages.find((p) => p.name === req.pageName) || pages[0]) : pages[0];
+const page = req.pageName ? pages.find((p) => p.name === req.pageName) : pages[0];
+if (!page) throw new Error("未找到指定原理图页 '" + req.pageName + "'");
+const tabId = await eda.dmt_EditorControl.openDocument(page.uuid);
+if (!tabId || !await eda.dmt_EditorControl.waitForDocumentReady(tabId)) {
+  throw new Error("原理图页面未就绪：" + page.name);
+}
+async function saveSchematicEdit() {
+  if (eda.sch_SourceDocument && typeof eda.sch_SourceDocument.waitForPersistReady === "function") {
+    await eda.sch_SourceDocument.waitForPersistReady();
+  }
+  if (await eda.sch_Document.save() === false) throw new Error("原理图原地修改后保存返回 false");
+}
 if (!eda.sch_SourcePrimitiveComponent || typeof eda.sch_SourcePrimitiveComponent.get !== "function") {
   throw new Error("当前客户端未暴露 eda.sch_SourcePrimitiveComponent Source API");
 }
@@ -1167,10 +1320,7 @@ if (req.action === "replace") {
   if (!rep || rep.ok === false) {
     throw new Error("replace 失败: " + String(rep && rep.error ? rep.error.message || rep.error : "unknown"));
   }
-  if (eda.sch_SourceDocument && typeof eda.sch_SourceDocument.waitForPersistReady === "function") {
-    await eda.sch_SourceDocument.waitForPersistReady().catch(() => {});
-  }
-  await eda.sch_Document.save().catch(() => {});
+  await saveSchematicEdit();
   return { ok: true, action: "replace", designator: req.designator, primitiveId, targetDevice: targetName };
 }
 const updPayload = {
@@ -1188,10 +1338,7 @@ const upd = await eda.sch_SourcePrimitiveComponent.update(updPayload);
 if (!upd || upd.ok === false) {
   throw new Error("update 失败: " + String(upd && upd.error ? upd.error.message || upd.error : "unknown"));
 }
-if (eda.sch_SourceDocument && typeof eda.sch_SourceDocument.waitForPersistReady === "function") {
-  await eda.sch_SourceDocument.waitForPersistReady().catch(() => {});
-}
-await eda.sch_Document.save().catch(() => {});
+await saveSchematicEdit();
 return { ok: true, action: "update", designator: req.newDesignator || req.designator, primitiveId };
 `;
 
@@ -1300,13 +1447,21 @@ const CLIENT_PCB_TRANSACTION_SCRIPT = `
 ${WAIT_LIST_HELPER}
 const pcbs = await waitList(() => eda.dmt_Pcb.getAllPcbsInfo());
 if (!pcbs.length) throw new Error("工程中未找到 PCB 文档");
-await openAndActivateDoc(pcbs[0].uuid, 3);
-await new Promise((r) => setTimeout(r, 800));
+const tabId = await eda.dmt_EditorControl.openDocument(pcbs[0].uuid);
+if (!tabId || (typeof eda.dmt_EditorControl.waitForDocumentReady === "function" &&
+    !await eda.dmt_EditorControl.waitForDocumentReady(tabId, 15_000))) {
+  throw new Error("目标 PCB 文档未就绪，已停止写入");
+}
 const { action = "execute", name = "LinEDA_Tx", operations = [], rollbackOnError = true, save = true } = __CLI__.args || {};
 ${PCB_COMMAND_GROUP_HELPER}
+${PCB_COPPER_WRITE_HELPER}
 
 const errors = [];
 let appliedCount = 0;
+const appliedIndexes = [];
+const primitiveIds = [];
+const tracks = [];
+const vias = [];
 let rolledBack = false;
 let committed = false;
 let saved = false;
@@ -1319,6 +1474,7 @@ if (action === "undo" || action === "redo") {
     if (save !== false) {
       await requireSuccess("save", document.save);
       saved = true;
+      await waitForPcbPersist();
     }
   } catch (error) {
     errors.push(messageOf(error));
@@ -1335,8 +1491,9 @@ for (const c of allComps || []) {
   if (id && des) compIdByRef.set(des, id);
 }
 
+if (operations.length === 0) throw new Error("execute 至少需要一项 PCB 操作");
 const groupId = await beginGroup(name);
-for (const op of operations) {
+for (const [index, op] of operations.entries()) {
   try {
     if (op.op === "move_component") {
       const id = compIdByRef.get(op.ref);
@@ -1348,28 +1505,31 @@ for (const op of operations) {
       if (op.layer === "bottom") patch.layer = 2;
       else if (op.layer === "top") patch.layer = 1;
       await requireSuccess("move_component", () => eda.pcb_PrimitiveComponent.modify(id, patch));
-      appliedCount += 1;
     } else if (op.op === "add_track") {
-      await requireSuccess("add_track", () => eda.pcb_PrimitiveLine.create(op.net, op.layerId, op.startX, op.startY, op.endX, op.endY, op.widthMil));
-      appliedCount += 1;
+      primitiveIds.push(await createTrack(op));
+      tracks.push(op);
     } else if (op.op === "add_via") {
-      await requireSuccess("add_via", () => eda.pcb_PrimitiveVia.create(op.net, op.xMil, op.yMil, op.holeMil, op.diameterMil));
-      appliedCount += 1;
+      primitiveIds.push(await createVia(op));
+      vias.push(op);
     } else if (op.op === "clear_routing") {
       await requireSuccess("clearRouting", document.clearRouting);
-      appliedCount += 1;
+      tracks.length = 0;
+      vias.length = 0;
     } else {
       throw new Error("未知 PCB 事务操作 '" + op.op + "'");
     }
+    appliedCount += 1;
+    appliedIndexes.push(index);
   } catch (e) {
     errors.push(String((e && e.message) || e));
     if (rollbackOnError) break;
   }
 }
 
-if (errors.length === 0 || !rollbackOnError) {
+if (appliedCount > 0 && (errors.length === 0 || !rollbackOnError)) {
   try {
-    await requireSuccess("commitCommandGroup", document.commitCommandGroup);
+    await verifyCopper(tracks, vias);
+    await commitGroup(groupId);
     committed = true;
   } catch (error) {
     errors.push("提交失败：" + messageOf(error));
@@ -1377,7 +1537,7 @@ if (errors.length === 0 || !rollbackOnError) {
 }
 if (!committed) {
   try {
-    await requireSuccess("rollbackCommandGroup", document.rollbackCommandGroup);
+    await rollbackGroup(groupId);
     rolledBack = true;
     appliedCount = 0;
   } catch (error) {
@@ -1387,11 +1547,13 @@ if (!committed) {
   try {
     await requireSuccess("save", document.save);
     saved = true;
+    await waitForPcbPersist();
   } catch (error) {
     errors.push("已提交命令组，但保存失败：" + messageOf(error));
   }
 }
-return { ok: committed && errors.length === 0, action: "execute", ...(groupId ? { groupId } : {}), appliedCount, rolledBack, committed, saved, errors };
+return { ok: committed && errors.length === 0, action: "execute", groupId, appliedCount, appliedIndexes,
+  primitiveIds, rolledBack, committed, saved, errors };
 `;
 
 const CLIENT_PCB_IMPORT_EXCHANGE_SCRIPT = `
@@ -1731,6 +1893,12 @@ export function createEdaManufactureService(
 ): EdaManufactureService {
   // 缓存经 eda_pcb_rules 配置的线宽/间距规则，自动同步给 netclass_astar 布线器，保持客户端规则管理器与本地布线器一致
   const routeOptionsByProject = new Map<string, AutoRoutePcbOptions>();
+  const pendingRoutes = new Map<string, {
+    readonly relPath: string;
+    readonly plan: AutoRoutePcbResult;
+    committed?: boolean | undefined;
+    clientError?: string | undefined;
+  }>();
   const lastExports = new Map<string, { readonly fingerprint: string; readonly result: EdaManufactureExportResult }>();
 
   async function fingerprintProject(projectDir: string): Promise<string> {
@@ -1977,10 +2145,29 @@ export function createEdaManufactureService(
               : undefined;
         const designator =
           typeof item["designator"] === "string" ? item["designator"] : undefined;
+        const position = isRecord(item["position"]) ? item["position"] : undefined;
+        const x = position?.["x"];
+        const y = position?.["y"];
+        const objects = [1, 2].flatMap((index) => {
+          const id = item[`obj${index}`];
+          const type = item[`obj${index}Type`];
+          return typeof id === "string" && id ? [{ id, type: typeof type === "string" ? type : undefined }] : [];
+        });
+        const layerIds = Array.isArray(item["layerIds"]) ? item["layerIds"].filter(
+          (id: unknown): id is number => typeof id === "number" && Number.isInteger(id)) : [];
         violations.push({
           rule: ruleStr,
           severity: sev,
           message: msg,
+          ...(typeof item["errorType"] === "string" ? { category: item["errorType"] } : {}),
+          ...(objects.length ? { objects } : {}),
+          ...(layerIds.length ? { layerIds } : {}),
+          ...(typeof x === "number" && Number.isFinite(x) && typeof y === "number" && Number.isFinite(y)
+            ? { nativePosition: { x, y } } : {}),
+          ...(typeof item["minDistance"] === "number" && Number.isFinite(item["minDistance"])
+            ? { nativeDistance: item["minDistance"] } : {}),
+          ...(typeof item["clearance"] === "number" && Number.isFinite(item["clearance"])
+            ? { nativeClearance: item["clearance"] } : {}),
           ...(net ? { net } : {}),
           ...(designator ? { designator } : {})
         });
@@ -2216,7 +2403,7 @@ export function createEdaManufactureService(
         message:
           total === 0
             ? "PCB 剩余飞线为 0，全部网络已完成物理连通"
-            : `PCB 当前剩余 ${total} 条未连飞线，涉及网络: ${unroutedNets.slice(0, 12).join(", ") || "(未知)"}`
+            : `PCB 当前剩余 ${total} 条未连飞线，${hasMore || unroutedNets.length > 12 ? "部分" : ""}涉及网络：${unroutedNets.slice(0, 12).join(", ") || "(未知)"}`
       };
     },
 
@@ -2374,7 +2561,8 @@ export function createEdaManufactureService(
       projectDir: string,
       req: EdaSchComponentEditRequest
     ): Promise<EdaSchComponentEditResult> {
-      const value = await runIsolatedHeadless(cli, projectDir, async (sess) => {
+      const projectKey = await resolveSafeWritePath(workspaceRoot, projectDir);
+      const value = await withProjectWrite(projectKey, () => runIsolatedHeadless(cli, projectDir, async (sess) => {
         const res = await cli.invokeSession(sess.sessionId, CLIENT_SCH_EDIT_COMPONENT_SCRIPT, {
           args: { ...req },
           timeoutMs: 90_000
@@ -2383,7 +2571,7 @@ export function createEdaManufactureService(
           throw new Error(`原理图器件 ${req.action} 失败: ${res.error?.message ?? "未知错误"}`);
         }
         return res.value;
-      });
+      }));
       const rec = isRecord(value) ? value : {};
       const primitiveId = typeof rec["primitiveId"] === "string" ? rec["primitiveId"] : undefined;
       const targetDevice = typeof rec["targetDevice"] === "string" ? rec["targetDevice"] : undefined;
@@ -2460,46 +2648,92 @@ export function createEdaManufactureService(
       projectDir: string,
       req: EdaPcbTransactionRequest
     ): Promise<EdaPcbTransactionResult> {
+      if (req.action === "execute" && !req.operations?.length) {
+        throw new Error("execute 至少需要一项 PCB 操作");
+      }
       const projectKey = await resolveSafeWritePath(workspaceRoot, projectDir);
-      const value = await withProjectWrite(projectKey, () => runIsolatedHeadless(cli, projectDir, async (sess) => {
-        const res = await cli.invokeSession(sess.sessionId, CLIENT_PCB_TRANSACTION_SCRIPT, {
-          args: {
-            action: req.action,
-            ...(req.name ? { name: req.name } : {}),
-            ...(req.operations ? { operations: req.operations } : {}),
-            rollbackOnError: req.rollbackOnError !== false,
-            save: req.save !== false
-          },
-          timeoutMs: 120_000
-        });
-        if (!res.ok) {
-          throw new Error(`PCB 事务命令组 ${req.action} 失败: ${res.error?.message ?? "未知错误"}`);
+      return withProjectWrite(projectKey, async () => {
+        const original = (await eprj3.queryGeometry(projectDir)).pcbs[0];
+        if (!original) throw new Error("工程中未找到 PCB 文档");
+        const operations = req.operations ?? [];
+        const clearance = Math.max(SLOT_CLEARANCE_MIL, routeOptionsByProject.get(projectKey)?.boardEdgeMarginMil ?? 0);
+        const moveWithSlots = operations.find((op) => op.op === "move_component" &&
+          original.slots?.some(({ id }) => original.components.some((c) => c.designator === op.ref && id.startsWith(c.recordId + ":"))));
+        if (moveWithSlots && operations.some((op) => op.op === "add_track" || op.op === "add_via")) {
+          throw new Error("带机械开槽的器件移动后需重新回读位置，请单独提交移动，再布线");
         }
-        return res.value;
-      }));
-      const rec = isRecord(value) ? value : {};
-      const groupId = typeof rec["groupId"] === "string" ? rec["groupId"] : undefined;
-      const appliedCount = typeof rec["appliedCount"] === "number" ? rec["appliedCount"] : 0;
-      const rolledBack = rec["rolledBack"] === true;
-      const errors = Array.isArray(rec["errors"]) ? rec["errors"].map((e) => String(e)) : [];
-      const committed = rec["committed"] === true;
-      const saved = rec["saved"] === true;
-      const ok = rec["ok"] === true && committed && (req.save === false || saved) && errors.length === 0;
-      return {
-        ok,
-        action: req.action,
-        ...(groupId ? { groupId } : {}),
-        appliedCount,
-        rolledBack,
-        committed,
-        saved,
-        errors,
-        message: rolledBack
-          ? `PCB 事务执行出错并已原子回滚（错误: ${errors.join("; ")}）`
-          : ok
-            ? `PCB 事务 ${req.action} 完成（生效 ${appliedCount} 项${groupId ? `, groupId=${groupId}` : ""}）`
-            : `PCB 事务 ${req.action} 未完成：${errors.join("，") || "缺少提交或保存确认"}`
-      };
+        for (const [index, op] of operations.entries()) {
+          if (op.op === "add_track" && op.layerId !== 1 && op.layerId !== 2 && (op.layerId < 15 || op.layerId > 46)) {
+            throw new Error(`operations[${index}] 需要铜层 ID`);
+          }
+          const slot = op.op === "add_track" ? trackSlotConflict(op, original.slots, clearance) :
+            op.op === "add_via" ? viaSlotConflict(op, original.slots, clearance) : undefined;
+          if (slot) throw new Error(`operations[${index}] 与机械开槽 ${slot.id} 的间距不足 ${clearance} mil`);
+        }
+        const tracks = [...original.tracks];
+        const vias = [...original.vias];
+        for (const [index, op] of operations.entries()) {
+          const recordId = `operations[${index}]`;
+          if (op.op === "clear_routing") {
+            tracks.length = 0;
+            vias.length = 0;
+          } else if (op.op === "add_track") {
+            tracks.push({ recordId, netName: op.net, layerId: op.layerId, width: asPcbMil(op.widthMil),
+              start: pcbPoint(op.startX, op.startY), end: pcbPoint(op.endX, op.endY), locked: false });
+          } else if (op.op === "add_via") {
+            vias.push({ recordId, netName: op.net, center: pcbPoint(op.xMil, op.yMil),
+              holeDiameter: asPcbMil(op.holeMil), viaDiameter: asPcbMil(op.diameterMil), locked: false });
+          }
+        }
+        const copperClearance = routeOptionsByProject.get(projectKey)?.clearanceMil ?? 6;
+        const newConflict = checkTrackViaClearance({ ...original, tracks, vias }, copperClearance)
+          .find((finding) => finding.objects?.some((id) => id.startsWith("operations[")));
+        if (newConflict) throw new Error(newConflict.message);
+        const value = await runIsolatedHeadless(cli, projectDir, async (sess) => {
+          const res = await cli.invokeSession(sess.sessionId, CLIENT_PCB_TRANSACTION_SCRIPT, {
+            args: { action: req.action, name: req.name, operations, rollbackOnError: req.rollbackOnError !== false, save: req.save !== false },
+            timeoutMs: 120_000
+          });
+          if (!res.ok) throw new Error(`PCB 事务命令组 ${req.action} 失败: ${res.error?.message ?? "未知错误"}`);
+          return res.value;
+        });
+        const rec = isRecord(value) ? value : {};
+        const groupId = typeof rec["groupId"] === "string" ? rec["groupId"] : undefined;
+        const appliedCount = typeof rec["appliedCount"] === "number" ? rec["appliedCount"] : 0;
+        const rolledBack = rec["rolledBack"] === true;
+        const errors = Array.isArray(rec["errors"]) ? rec["errors"].map(String) : [];
+        const committed = rec["committed"] === true;
+        let saved = false;
+        if (committed && rec["saved"] === true && req.save !== false) {
+          const applied = Array.isArray(rec["appliedIndexes"])
+            ? rec["appliedIndexes"].flatMap((i: unknown) => typeof i === "number" && operations[i] ? [operations[i]] : [])
+            : [];
+          let mismatches: string[] = [];
+          for (const waitMs of [0, 400, 1000]) {
+            if (waitMs) await delay(waitMs);
+            try {
+              const board = (await eprj3.queryGeometry(projectDir)).pcbs.find((item) => item.relPath === original.relPath);
+              if (!board) throw new Error("无法从磁盘回读目标 PCB");
+              mismatches = req.action === "execute"
+                ? applied.length === appliedCount && appliedCount > 0
+                  ? transactionDiskMismatches(applied, board) : ["缺少客户端操作索引，无法核对落盘"]
+                : JSON.stringify(original) === JSON.stringify(board) ? ["磁盘未确认撤销或重做后的变化"] : [];
+            } catch (error: unknown) {
+              mismatches = [error instanceof Error ? error.message : String(error)];
+            }
+            if (!mismatches.length) { saved = true; break; }
+          }
+          errors.push(...mismatches);
+        }
+        const ok = rec["ok"] === true && committed && (req.save === false || saved) && errors.length === 0;
+        return {
+          ok, action: req.action, ...(groupId ? { groupId } : {}), appliedCount, rolledBack, committed, saved,
+          ...(saved ? { confirmedCount: appliedCount } : {}), errors,
+          message: rolledBack ? `PCB 事务已回滚：${errors.join("；")}`
+            : ok ? `PCB 事务 ${req.action} 完成（${saved ? "磁盘确认" : "客户端确认"} ${appliedCount} 项）`
+            : `PCB 事务 ${req.action} 未完成：${errors.join("；") || "缺少提交或保存确认"}`
+        };
+      });
     },
 
     async importPcbExchangeFile(
@@ -2544,24 +2778,91 @@ export function createEdaManufactureService(
         readonly strategy?: "netclass_astar" | "client" | "client_ultrafast" | "auto" | undefined;
         readonly clearExisting?: boolean | undefined;
         readonly fanoutFinePitch?: boolean | undefined;
+        readonly signal?: AbortSignal | undefined;
+        readonly verifyOnly?: boolean | undefined;
+        readonly resumePending?: boolean | undefined;
       }
     ): Promise<EdaAutoRouteResult> {
+      const signal = options?.signal;
+      signal?.throwIfAborted();
       const save = options?.save !== false;
       // 默认策略为 "netclass_astar"（自研优先）：先采用 LinEDA 规则驱动双层正交 A* 布线器
       // （功率加粗、敏感 FB 避让 SW、自动 EP 散热过孔、24mil 合规过孔），再经官方 API 原生写入客户端；
       // 嘉立创自带自动布线（client_ultrafast / client）偏机械，保留为显式可选策略，或作为 auto 降级兜底。
-      const strategy = options?.strategy ?? "netclass_astar";
+      const resume = options?.resumePending === true;
+      if (resume && (options?.verifyOnly || options?.clearExisting || !save ||
+          options?.strategy === "client" || options?.strategy === "client_ultrafast")) {
+        throw new Error("resumePending 只支持保存增量规则布线，不能清空铜线或与 verifyOnly 同用");
+      }
+      const strategy = resume ? "netclass_astar" : options?.strategy ?? "netclass_astar";
       const clearExisting = options?.clearExisting === true;
       const fanoutFinePitch = options?.fanoutFinePitch === true;
       const resolvedRouteKey = await resolveSafeWritePath(workspaceRoot, projectDir);
+      const pendingKey = process.platform === "win32" ? resolvedRouteKey.toLowerCase() : resolvedRouteKey;
       return withProjectWrite(resolvedRouteKey, async () => {
+        signal?.throwIfAborted();
         const cachedRules = routeOptionsByProject.get(resolvedRouteKey);
+        const verifyPendingRoute = async (
+          pending: NonNullable<ReturnType<typeof pendingRoutes.get>>, allowResume = false
+        ): Promise<EdaAutoRouteResult> => {
+          let missingTracks = pending.plan.tracks.length;
+          let missingVias = pending.plan.vias.length;
+          let readbackError: string | undefined;
+          for (const waitMs of [0, 400, 1000]) {
+            signal?.throwIfAborted();
+            if (waitMs) await delay(waitMs, undefined, { signal });
+            try {
+              const board = (await eprj3.queryGeometry(projectDir)).pcbs.find((pcb) => pcb.relPath === pending.relPath);
+              if (!board) throw new Error("无法回读目标 PCB");
+              missingTracks = pending.plan.tracks.filter((track) => !isRouteTrackCovered(track, board.tracks)).length;
+              missingVias = pending.plan.vias.filter((via) => !isRouteViaPresent(via, board.vias)).length;
+              readbackError = undefined;
+              if (missingTracks || missingVias) continue;
+              const warnings = checkPcbCopperConnectivity(board).map((finding) => finding.message);
+              const ok = pending.plan.ok && warnings.length === 0;
+              if (pending.clientError) warnings.push(pending.clientError);
+              pendingRoutes.delete(pendingKey);
+              return {
+                ok, saved: true, committed: pending.committed,
+                persistence: "verified", strategy: "netclass_astar", tracksAdded: pending.plan.tracks.length,
+                viasAdded: pending.plan.vias.length, routedNets: pending.plan.routedNets,
+                unroutedNets: pending.plan.unroutedNets, warnings, message: "规则驱动布线已在磁盘回读确认"
+              };
+            } catch (error: unknown) {
+              readbackError = error instanceof Error ? error.message : String(error);
+            }
+          }
+          if (allowResume && pending.committed === true && !readbackError) {
+            pendingRoutes.delete(pendingKey);
+            const message = `上一批已部分落盘（未确认走线 ${missingTracks} 条、过孔 ${missingVias} 个），按当前磁盘重新规划缺口`;
+            return {
+              ok: false, saved: null, committed: true, persistence: "partial", strategy: "netclass_astar",
+              missingTracks, missingVias, message, warnings: [message]
+            };
+          }
+          const message = `布线已发起写入，落盘待核对（未确认走线 ${missingTracks} 条、过孔 ${missingVias} 个）。使用 verifyOnly=true 回读，或在已提交后使用 resumePending=true 继续补线`;
+          return {
+            ok: false, saved: null, committed: pending.committed, persistence: "pending",
+            strategy: "netclass_astar", missingTracks, missingVias, message,
+            warnings: [message, ...[pending.clientError, readbackError].filter((err) => err !== undefined)]
+          };
+        };
+        const pendingRoute = pendingRoutes.get(pendingKey);
+        let resumed: EdaAutoRouteResult | undefined;
+        if (pendingRoute) {
+          const checked = await verifyPendingRoute(pendingRoute, resume);
+          if (checked.persistence !== "partial") return checked;
+          resumed = checked;
+        } else if (options?.verifyOnly || resume) {
+          return { ok: false, saved: false, warnings: [], message: "当前会话没有待核对的布线批次" };
+        }
 
         const runClientBuiltinRoute = async (useUltraFast: boolean): Promise<EdaAutoRouteResult> => {
           let resValue: unknown;
           let clientAutoRouteErr: string | undefined;
           try {
             resValue = await runIsolatedHeadless(cli, projectDir, async (sess) => {
+              signal?.throwIfAborted();
               const res = await cli.invokeSession(sess.sessionId, CLIENT_AUTOROUTE_SCRIPT, {
                 args: {
                   save,
@@ -2571,14 +2872,17 @@ export function createEdaManufactureService(
                   ...(cachedRules?.netTrackWidthsMil ? { netTrackWidthsMil: cachedRules.netTrackWidthsMil } : {}),
                   ...(typeof cachedRules?.clearanceMil === "number" ? { clearanceMil: cachedRules.clearanceMil } : {})
                 },
-                timeoutMs: 180_000
+                timeoutMs: 175_000,
+                signal
               });
+              signal?.throwIfAborted();
               if (!res.ok) {
                 throw new Error(res.error?.message ?? "未知错误");
               }
               return res.value;
             });
           } catch (err: unknown) {
+            signal?.throwIfAborted();
             clientAutoRouteErr = err instanceof Error ? err.message : String(err);
           }
 
@@ -2588,8 +2892,9 @@ export function createEdaManufactureService(
           const fanoutApplied = val["fanoutApplied"] === true;
           const ratlinesRemaining =
             typeof val["ratlinesRemaining"] === "number" ? val["ratlinesRemaining"] : undefined;
-          const usedStrategy: "client" | "client_ultrafast" =
-            useUltraFast && val["usedEngine"] === "ultra_fast" ? "client_ultrafast" : "client";
+          const requestedStrategy = useUltraFast ? "client_ultrafast" : "client";
+          const usedStrategy = val["usedEngine"] === "ultra_fast" ? "client_ultrafast" :
+            val["usedEngine"] === "classic" ? "client" : undefined;
           const clientRouted = clientAutoRouteErr === undefined && val["routed"] === true;
           const saved = val["saved"] === true;
 
@@ -2598,12 +2903,13 @@ export function createEdaManufactureService(
               ok: ratlinesRemaining === 0 && (!save || saved),
               saved,
               strategy: usedStrategy,
+              requestedStrategy,
               ...(afterLines !== undefined ? { tracksAdded: Math.max(0, afterLines - beforeLines) } : {}),
               ...(fanoutApplied ? { fanoutApplied: true } : {}),
               ...(ratlinesRemaining !== undefined ? { ratlinesRemaining } : {}),
               warnings: [
                 ...(ratlinesRemaining && ratlinesRemaining > 0
-                  ? [`客户端自动布线后尚余 ${ratlinesRemaining} 条未连飞线，请结合 eda_geometry_query(detail='routing') 与 eda_project_patch 局部补线`]
+                  ? [`客户端自动布线后尚余 ${ratlinesRemaining} 条未连飞线，请结合 eda_geometry_query(detail='routing') 与 eda_pcb_transaction 在客户端局部补线`]
                   : []),
                 ...(ratlinesRemaining === undefined ? ["客户端未确认剩余飞线数量，布通状态待复核"] : []),
                 ...(saved ? ["铜线已保存至 .epcb2，请运行 eda_verify_drc (checkRouted=true) 与 eda_client_drc 复核。"] : [])
@@ -2615,6 +2921,7 @@ export function createEdaManufactureService(
             ok: false,
             saved: false,
             strategy: usedStrategy,
+            requestedStrategy,
             ...(fanoutApplied ? { fanoutApplied: true } : {}),
             ...(ratlinesRemaining !== undefined ? { ratlinesRemaining } : {}),
             warnings: [clientAutoRouteErr ?? "客户端自带自动布线未生成新走线"],
@@ -2641,63 +2948,56 @@ export function createEdaManufactureService(
         }
 
         const routed = autoRoutePcbGeometry(clearExisting ? { ...pcb, tracks: [], vias: [] } : pcb, cachedRules);
+        signal?.throwIfAborted();
         const hasNewCopper = routed.tracks.length > 0 || routed.vias.length > 0;
         if ((!hasNewCopper && !routed.ok) || (clearExisting && !routed.ok)) {
           if (strategy === "auto") return runClientBuiltinRoute(true);
           const message = `规则驱动布线方案未完成，未布通网络：${routed.unroutedNets.join(", ")}`;
-          return { ok: false, saved: false, strategy, unroutedNets: routed.unroutedNets, warnings: [message], message };
+          return { ...resumed, ok: false, saved: false, strategy, unroutedNets: routed.unroutedNets,
+            warnings: [...(resumed?.warnings ?? []), message], message };
         }
 
-        const warnings: string[] = [];
-        let saved = false;
-        try {
-          if (hasNewCopper) {
-            const code = buildApplyRoutesScript({ tracks: routed.tracks, vias: routed.vias, save, clearExisting });
-            const result = await runIsolatedHeadless(cli, projectDir, (sess) =>
-              cli.invokeSession(sess.sessionId, code, { timeoutMs: 180_000 }));
-            const acknowledgedSave = isRecord(result.value) && result.value["saved"] === true;
-            if (!result.ok || !isRecord(result.value) || result.value["tracks"] !== routed.tracks.length ||
-                result.value["vias"] !== routed.vias.length || acknowledgedSave !== save ||
-                !Array.isArray(result.value["errors"]) || result.value["errors"].length > 0) {
-              throw new Error(result.error?.message ?? "客户端未确认全部走线、过孔与保存状态");
-            }
-          }
-          if (save || !hasNewCopper) {
-            const wroteCopper = save && hasNewCopper;
-            const readback = wroteCopper ? await eprj3.queryGeometry(projectDir) : geom;
-            const board = readback.pcbs.find((candidate) => candidate.relPath === pcb.relPath);
-            if (!board) {
-              throw new Error("无法回读刚布线的 PCB 文档");
-            }
-            if (wroteCopper) {
-              const expectedTracks = (clearExisting ? 0 : pcb.tracks.length) + routed.tracks.length;
-              const expectedVias = (clearExisting ? 0 : pcb.vias.length) + routed.vias.length;
-              if (board.tracks.length < expectedTracks || board.vias.length < expectedVias) {
-                throw new Error("PCB 回读的走线或过孔数量少于已确认写入数量");
-              }
-              saved = true;
-            }
-            const disconnected = checkPcbCopperConnectivity(board);
-            warnings.push(...disconnected.map((finding) => finding.message));
-          }
-        } catch (err: unknown) {
-          const message = `规则驱动布线写入或回读失败：${err instanceof Error ? err.message : String(err)}`;
-          return { ok: false, saved, strategy, warnings: [message], message };
+        if (!hasNewCopper) {
+          const warnings = checkPcbCopperConnectivity(pcb).map((finding) => finding.message);
+          return {
+            ok: routed.ok && warnings.length === 0, saved: false, strategy: "netclass_astar",
+            tracksAdded: 0, viasAdded: 0, routedNets: routed.routedNets, unroutedNets: routed.unroutedNets,
+            warnings: [...(resumed?.warnings ?? []), ...warnings], message: "无需新增走线或过孔"
+          };
         }
-        if (!routed.ok) warnings.push(`规划尚有未完全布通网络：${routed.unroutedNets.join(", ")}`);
-        const ok = routed.ok && warnings.length === 0;
-        if (saved) warnings.push("铜线已保存至 .epcb2，请保留增量结果并运行客户端 PCB DRC 复核。");
-        return {
-          ok,
-          saved,
-          strategy: "netclass_astar",
-          tracksAdded: saved ? routed.tracks.length : 0,
-          viasAdded: saved ? routed.vias.length : 0,
-          routedNets: routed.routedNets,
-          unroutedNets: routed.unroutedNets,
-          warnings,
-          message: saved ? "规则驱动布线已保存并回读 PCB" : "规则驱动布线未产生保存变更"
-        };
+
+        const pending: NonNullable<ReturnType<typeof pendingRoutes.get>> = { relPath: pcb.relPath, plan: routed };
+        const code = buildApplyRoutesScript({ tracks: routed.tracks, vias: routed.vias, save, clearExisting });
+        try {
+          const result = await runIsolatedHeadless(cli, projectDir, (sess) => {
+            signal?.throwIfAborted();
+            if (save) pendingRoutes.set(pendingKey, pending);
+            return cli.invokeSession(sess.sessionId, code, { timeoutMs: 175_000, signal });
+          });
+          signal?.throwIfAborted();
+          const value = isRecord(result.value) ? result.value : {};
+          const errors = Array.isArray(value["errors"]) ? value["errors"].map(String) : [];
+          if (typeof value["committed"] === "boolean") pending.committed = value["committed"];
+          if (value["rolledBack"] === true) pendingRoutes.delete(pendingKey);
+          if (!result.ok || errors.length || value["tracks"] !== routed.tracks.length ||
+              value["vias"] !== routed.vias.length || value["saved"] !== save) {
+            throw new Error(result.error?.message ?? (errors.join("；") || "客户端未确认全部走线、过孔与保存状态"));
+          }
+          if (save) return verifyPendingRoute(pending);
+          return {
+            ok: routed.ok, saved: false, strategy: "netclass_astar", tracksAdded: 0, viasAdded: 0,
+            routedNets: routed.routedNets, unroutedNets: routed.unroutedNets, warnings: [],
+            message: "布线预演已结束，试画已回滚"
+          };
+        } catch (error: unknown) {
+          signal?.throwIfAborted();
+          const detail = error instanceof Error ? error.message : String(error);
+          if (pendingRoutes.has(pendingKey)) {
+            pending.clientError = detail;
+            return verifyPendingRoute(pending);
+          }
+          return { ok: false, saved: false, strategy: "netclass_astar", warnings: [detail], message: "规则驱动布线失败：" + detail };
+        }
       });
     },
 

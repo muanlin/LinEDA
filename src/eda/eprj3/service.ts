@@ -36,7 +36,8 @@ import { validateDesignSpec } from "../design/spec-validator.ts";
 import { extractProjectGeometry } from "./geometry.ts";
 import { applyEprj3Patch } from "./patcher.ts";
 import { loadEprj3Project, summarizeLoadedProject } from "./project-loader.ts";
-import { clearOfflineDraftMark, markOfflineDraft } from "./offline-draft.ts";
+import { markOfflineDraft } from "./offline-draft.ts";
+import { retryEprj3Publication } from "./project-write.ts";
 
 export interface Eprj3EngineServiceDeps {
   readonly getCli?: (() => JlcCliService | undefined) | undefined;
@@ -56,7 +57,7 @@ function injectResolvedGeometry(
       const hasPads = comp.customPads !== undefined && comp.customPads.length > 0;
       return {
         ...comp,
-        ...(!comp.device ? { device: geom.device.name } : {}),
+        device: geom.device.name || comp.device,
         ...(geom.device.footprintName && comp.footprint !== geom.device.footprintName
           ? { footprint: geom.device.footprintName }
           : {}),
@@ -99,99 +100,69 @@ export function createEprj3EngineService(
       rawSpec: unknown,
       options: Eprj3BuildOptions
     ): Promise<Eprj3BuildResult> {
-      const mode = options.mode ?? "auto";
-      if (options.planOnly === true || mode === "offline") {
+      if (options.planOnly === true || options.mode === "offline") {
         const res = await buildEprj3Project(workspaceRoot, rawSpec, options);
         if (res.written) {
-          designSpecCache.set(cacheKeyFor(res.projectDir), validateDesignSpec(rawSpec));
           await markOfflineDraft(res.projectDir, "离线矢量构建（mode='offline'）");
+          designSpecCache.set(cacheKeyFor(res.projectDir), validateDesignSpec(rawSpec));
         }
         return res;
       }
 
       const cli = deps?.getCli?.();
       const library = deps?.getLibrary?.();
+      if (!cli || !library) {
+        throw new Error("工程构建需要同时启用 eda-cli 与 eda-library 插件");
+      }
       const validated = validateDesignSpec(rawSpec);
       const missingBindingRefs = validated.components
         .filter((c) => !c.lcsc?.trim() && !c.device?.trim())
         .map((c) => c.ref);
-
-      if (cli && library) {
-        const doctor = await cli.doctor({ bootIfDisconnected: true });
-        if (doctor.ok && doctor.connected) {
-          if (missingBindingRefs.length > 0) {
-            throw new Error(
-              `嘉立创客户端在线（mode='${mode}'），严禁静默生成未入库假封装！以下位号缺少立创商城 lcsc 或官方 device 绑定：${missingBindingRefs.join(", ")}。请先使用 eda_lib_search 与 eda_lib_resolve 核验真实器件与封装后再构建（仅离线草稿可显式传 mode='offline'）。`
-            );
-          }
-
-          const { resolvedByRef, unresolvedRefs } = await resolveSpecDevicesFromLibrary(
-            validated,
-            library
-          );
-          if (unresolvedRefs.length > 0) {
-            throw new Error(
-              `以下位号未在嘉立创官方系统库/立创商城中匹配到真实器件，已阻止回退假封装：${unresolvedRefs.join(", ")}。请使用 eda_lib_search 重新检索有效立创 C 编号并用 eda_lib_resolve 确认封装。`
-            );
-          }
-
-          const enriched = injectResolvedGeometry(validated, resolvedByRef);
-          const materialized = materializeDesignSpec(enriched);
-          const plan = runPrewriteConnectivityGate(materialized);
-          const projectDir = await resolveSafeWritePath(workspaceRoot, options.projectDir);
-          if (!plan.ok) {
-            return {
-              ok: false,
-              written: false,
-              projectDir,
-              plan
-            };
-          }
-          try {
-            const inst = await instantiateDesignInClient({ cli, library, workspaceRoot, spec: materialized, options, resolvedByRef });
-            if (!inst.ok) throw new ClientInstantiationError(inst.fallbackReason);
-            const { loaded } = inst;
-            designSpecCache.set(cacheKeyFor(loaded.projectDir), materialized);
-            await clearOfflineDraftMark(loaded.projectDir);
-            return {
-              ok: true,
-              written: true,
-              projectDir: loaded.projectDir,
-              manifestPath: loaded.manifestPath,
-              plan,
-              summary: summarizeLoadedProject(loaded),
-              instantiationMode: "client",
-              clientNotes: inst.notes
-            };
-          } catch (err: unknown) {
-            if (mode === "client" || !(err instanceof ClientInstantiationError)) {
-              throw err;
-            }
-            const offline = await buildEprj3Project(workspaceRoot, enriched, options);
-            if (offline.written) {
-              designSpecCache.set(cacheKeyFor(offline.projectDir), materialized);
-              await markOfflineDraft(offline.projectDir, `客户端两阶段实例化失败，auto 回退离线草稿: ${err.message}`);
-            }
-            return {
-              ...offline,
-              clientNotes: [`客户端两阶段实例化异常，已回退为离线草稿: ${err.message}`]
-            };
-          }
-        } else if (mode === "client") {
-          throw new Error(
-            `mode='client' 需要嘉立创EDA专业版 CLI 可用，当前状态: ok=${String(doctor.ok)}, connected=${String(doctor.connected)} (${doctor.message})`
-          );
-        }
-      } else if (mode === "client") {
-        throw new Error("mode='client' 需要同时启用 eda-cli 与 eda-library 插件");
+      if (missingBindingRefs.length > 0) {
+        throw new Error(
+          `以下位号缺少立创商城 lcsc 或官方 device 绑定：${missingBindingRefs.join(", ")}。请先使用 eda_lib_search 与 eda_lib_resolve 核验真实器件与封装。`
+        );
       }
 
-      const offlineRes = await buildEprj3Project(workspaceRoot, rawSpec, options);
-      if (offlineRes.written) {
-        designSpecCache.set(cacheKeyFor(offlineRes.projectDir), validated);
-        await markOfflineDraft(offlineRes.projectDir, "客户端不可用或未启用，离线矢量构建");
+      const doctor = await cli.doctor({ bootIfDisconnected: true });
+      if (!doctor.ok || !doctor.connected) {
+        throw new Error(`嘉立创EDA专业版 CLI 不可用，工程未生成：${doctor.message}`);
       }
-      return offlineRes;
+
+      const { resolvedByRef, unresolvedRefs } = await resolveSpecDevicesFromLibrary(validated, library);
+      if (unresolvedRefs.length > 0) {
+        throw new Error(
+          `以下位号未在嘉立创官方系统库或立创商城中匹配到真实器件：${unresolvedRefs.join(", ")}。请使用 eda_lib_search 重新检索有效立创 C 编号并用 eda_lib_resolve 确认封装。`
+        );
+      }
+
+      const materialized = materializeDesignSpec(injectResolvedGeometry(validated, resolvedByRef));
+      const plan = runPrewriteConnectivityGate(materialized, true);
+      if (!plan.ok) {
+        const projectDir = await resolveSafeWritePath(workspaceRoot, options.projectDir);
+        return { ok: false, written: false, projectDir, plan };
+      }
+
+      const inst = await instantiateDesignInClient({ cli, library, workspaceRoot, spec: materialized, options, resolvedByRef });
+      if (!inst.ok) throw new ClientInstantiationError(inst.fallbackReason);
+      const { loaded } = inst;
+      designSpecCache.set(cacheKeyFor(loaded.projectDir), materialized);
+      return {
+        ok: true,
+        written: true,
+        projectDir: loaded.projectDir,
+        manifestPath: loaded.manifestPath,
+        plan,
+        summary: summarizeLoadedProject(loaded),
+        instantiationMode: "client",
+        clientNotes: inst.notes
+      };
+    },
+
+    async retryPublish(stageDir: string): Promise<Eprj3ProjectSummary> {
+      const loaded = await retryEprj3Publication(workspaceRoot, stageDir);
+      designSpecCache.delete(cacheKeyFor(loaded.projectDir));
+      return summarizeLoadedProject(loaded);
     },
 
     async patchProject(

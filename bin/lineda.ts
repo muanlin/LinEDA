@@ -9,9 +9,11 @@
  * - 其余启动选项（--config/--print/--web/--continue/--doctor 等）全部委托 lincode/host。
  */
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { homedir } from "node:os";
 import { resolve } from "node:path";
+import { parseEnv } from "node:util";
 import { runBootstrap } from "lincode/host";
 import { resolveLinEdaPackageRoot } from "../src/eda/shared/package-root.ts";
 import { APP_VERSION } from "../src/version.ts";
@@ -32,6 +34,30 @@ function installedLinCodeVersion(): string {
     return typeof pkg["version"] === "string" ? pkg["version"] : "unknown";
   } catch {
     return "unknown";
+  }
+}
+
+function loadDeepSeekKey(): void {
+  const name = "DEEPSEEK_API_KEY";
+  if (process.env[name]?.trim()) return;
+
+  const envFiles = new Set([resolve(".env"), resolve(applicationRootDir, ".env")]);
+  for (const path of envFiles) {
+    if (!existsSync(path)) continue;
+    const key = parseEnv(readFileSync(path, "utf-8"))[name]?.trim();
+    if (key) {
+      process.env[name] = key;
+      return;
+    }
+  }
+
+  const credentials = process.env["LINCODE_CREDENTIALS_PATH"] ||
+    resolve(homedir(), ".lincode", "credentials.json");
+  try {
+    const key = readJsonRecord(credentials)[name];
+    if (typeof key === "string" && key.trim()) process.env[name] = key.trim();
+  } catch {
+    // 模型启动与切换命令会按现有流程提示缺少密钥。
   }
 }
 
@@ -112,6 +138,7 @@ async function main(): Promise<void> {
     await checkLinCodeDependencyUpdate();
     return;
   }
+  loadDeepSeekKey();
   await runBootstrap({
     applicationRootDir,
     workspaceStateDir: ".lineda",

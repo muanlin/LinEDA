@@ -13,6 +13,7 @@ import {
   CommandRegistryKey,
   definePlugin,
   EdaManufactureServiceKey,
+  Eprj3EngineServiceKey,
   EdaWorkflowServiceKey,
   ModeServiceKey,
   PLUGIN_API_VERSION,
@@ -237,13 +238,11 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
         assert.ok(registry.get(tool), `应注册工具 ${tool}`);
       }
 
-      // 构建测试工程
-      const built = await executor.execute({
-        id: "p5-build",
-        name: "eda_project_build",
-        rawArguments: JSON.stringify({ projectDir: "demo", design: SIMPLE_SPEC })
+      const built = await runtime.getService(Eprj3EngineServiceKey).buildDesign(SIMPLE_SPEC, {
+        projectDir: "demo",
+        mode: "offline"
       });
-      assert.equal(built.ok, true);
+      assert.equal(built.written, true);
       // mock 客户端闭环：工程视同已官方实例化（清除离线草稿标记）；
       // 真机护栏语义（客户端拒绝打开离线草稿）由 eda-publish-resilience 测试覆盖
       await clearOfflineDraftMark(join(workDir, "demo"));
@@ -302,6 +301,8 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
       assert.match(reportRes.output, /嘉立创EDA客户端已复核/);
       assert.match(reportRes.output, /必须交由嘉立创EDA客户端与人工复核/);
       assert.match(reportRes.output, /本次请求的原生产物齐全/);
+      assert.match(reportRes.output, /投产状态.*阻塞/);
+      assert.match(reportRes.output, /客户端 DFM/);
 
       await writeFile(join(workDir, "mfg-out", "gerber.zip"), "changed after export");
       const staleReport = await executor.execute({
@@ -310,6 +311,7 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
         rawArguments: JSON.stringify({ projectDir: "demo", requireManufacturingArtifacts: true })
       });
       assert.match(staleReport.output, /当前工程版本缺少已校验的原生制造产物/);
+      assert.match(staleReport.output, /投产状态.*阻塞/);
 
       const logs: string[] = [];
       const io: SlashCommandIo = {

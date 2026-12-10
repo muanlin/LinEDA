@@ -10,6 +10,7 @@
  * - `PRE006`：PCB 器件位号不存在、焊盘/器件越出安全板框（D014）、同面器件重叠（D013）或异网焊盘间距不足（D004）
  * - `PRE007`：原理图不同声明网络因导线/端口碰撞而发生电气短路（写盘前拦截整板短接）
  * - `PRE008`：原理图同页器件间距过密（写盘前预警符号/位号/旗标重叠风险）
+ * - `PRE010`：已解析引脚既无网表声明，也未标为有意悬空
  */
 
 import type {
@@ -27,6 +28,7 @@ import {
   symbolPinToSheet
 } from "../eprj3/units.ts";
 import { resolveFootprintPads, resolveSymbolPins } from "./presets.ts";
+import { checkDesignBatteryCharging, TP4056X_DATASHEET } from "./battery-charging.ts";
 
 const SNAP_EPSILON = 0.5; // 原理图 0.5 unit = 5 mil 吸附容差
 
@@ -98,26 +100,15 @@ interface ResolvedPinEntry {
 /**
  * 解析 DesignSpec 全部原理图引脚与 PCB 焊盘绝对坐标，并执行写盘前连通性预检。
  */
-export function runPrewriteConnectivityGate(spec: DesignSpec): Eprj3PlanReport {
+export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarations = false): Eprj3PlanReport {
   const defaultSheet = spec.sheets?.[0] ?? "P1";
   const compByRef = new Map(spec.components.map((c) => [c.ref, c]));
   const errors: ConnectivityIssue[] = [];
   const warnings: ConnectivityIssue[] = [];
-  if (typeof spec.pcb?.autoPlace === "object" && spec.pcb.autoPlace.proximity?.length) {
-    const placements = new Map(spec.pcb.place.map((item) => [item.ref, item]));
-    for (const constraint of spec.pcb.autoPlace.proximity) {
-      const a = placements.get(constraint.ref);
-      const b = placements.get(constraint.nearRef);
-      const distance = a && b ? Math.hypot(a.xMil - b.xMil, a.yMil - b.yMil) : undefined;
-      if (distance !== undefined && distance <= constraint.maxDistanceMil) continue;
-      errors.push({
-        code: "PRE009", severity: "error", ref: constraint.ref,
-        message: `${constraint.ref} 与 ${constraint.nearRef} 原点距离：实测 ${distance === undefined ? "缺少落点" : `${roundCoord(distance, 2)} mil`}，要求 ≤ ${constraint.maxDistanceMil} mil`,
-        fixHint: "调整相关器件锚点或移动附近器件，再预检布局；核对间距要求的资料来源。"
-      });
-    }
+  for (const failure of checkDesignBatteryCharging(spec)) {
+    warnings.push({ code: "PRE011", severity: "warning", ...failure,
+      fixHint: `按原厂订货表锁定完整型号，并复核电芯、PROG 电阻和 USB 预算：${TP4056X_DATASHEET}` });
   }
-
   // 1. 解析全部原理图引脚绝对坐标
   const resolvedPinsRecord: Record<
     string,
@@ -125,6 +116,7 @@ export function runPrewriteConnectivityGate(spec: DesignSpec): Eprj3PlanReport {
   > = {};
   const allPins: ResolvedPinEntry[] = [];
   const pinByKey = new Map<string, ResolvedPinEntry>();
+  const declaredPins = new Set(Object.values(spec.nets).flat());
 
   for (const place of spec.sch.place) {
     const comp = compByRef.get(place.ref);
@@ -160,7 +152,15 @@ export function runPrewriteConnectivityGate(spec: DesignSpec): Eprj3PlanReport {
         isNc: ncSet.has(p.number)
       };
       allPins.push(entry);
-      pinByKey.set(`${comp.ref}.${p.number}`, entry);
+      const endpoint = `${comp.ref}.${p.number}`;
+      if (requirePinDeclarations && !pinByKey.has(endpoint) && !entry.isNc && !declaredPins.has(endpoint)) {
+        errors.push({
+          code: "PRE010", severity: "error", sheet, ref: comp.ref, pin: p.number,
+          message: `引脚 '${endpoint}'（${p.name}）未出现在设计网表中，也未声明为 NC`,
+          fixHint: "补充该引脚的目标网络，或核对器件资料后将有意悬空的脚加入 ncPins"
+        });
+      }
+      pinByKey.set(endpoint, entry);
     }
     resolvedPinsRecord[comp.ref] = refMap;
   }
@@ -409,6 +409,50 @@ export function runPrewriteConnectivityGate(spec: DesignSpec): Eprj3PlanReport {
         });
       }
     }
+  }
+
+  const placements = new Map(spec.pcb?.place.map((item) => [item.ref, item]));
+  const proximity = typeof spec.pcb?.autoPlace === "object" ? spec.pcb.autoPlace.proximity ?? [] : [];
+  for (const constraint of proximity) {
+    const a = constraint.pin ? resolvedPadsRecord[constraint.ref]?.[constraint.pin] : placements.get(constraint.ref);
+    const b = constraint.nearPin ? resolvedPadsRecord[constraint.nearRef]?.[constraint.nearPin] : placements.get(constraint.nearRef);
+    const distance = a && b ? Math.hypot(a.xMil - b.xMil, a.yMil - b.yMil) : undefined;
+    if (distance !== undefined && distance <= constraint.maxDistanceMil) continue;
+    const label = constraint.pin ? constraint.ref + "." + constraint.pin + " → " + constraint.nearRef + "." + constraint.nearPin :
+      constraint.ref + " 与 " + constraint.nearRef;
+    errors.push({ code: "PRE009", severity: "error", ref: constraint.ref,
+      message: label + " 实测 " + (distance === undefined ? "缺少落点或焊盘" : roundCoord(distance, 2) + " mil") + "，要求 ≤ " + constraint.maxDistanceMil + " mil",
+      fixHint: "调整器件落点或旋转角，再预检关键焊盘距离" });
+  }
+  const accesses = spec.pcb?.edgeAccess ?? [];
+  if (spec.batteryCharging) {
+    for (const comp of spec.components) {
+      if (!/TYPE[ -]C|USB[_ -]?C/i.test([comp.device, comp.symbol, comp.value].join(" "))) continue;
+      if (!accesses.some(({ ref }) => ref === comp.ref)) warnings.push({
+        code: "PRE009", severity: "warning", ref: comp.ref, message: comp.ref + " 缺少 USB-C 插口板边约束",
+        fixHint: "以机械图标注 pcb.edgeAccess 的插口面中心、板边和本地出线方向，并锁定器件落点" });
+    }
+  }
+  const edgeNormal = { left: 180, right: 0, bottom: 270, top: 90 };
+  for (const access of accesses) {
+    const place = placements.get(access.ref);
+    const origin = place && pcbPoint(place.xMil, place.yMil);
+    const layerId = place?.layer === "bottom" ? 2 : 1;
+    const turn = place?.angle ?? 0;
+    if (origin && place?.locked === true) {
+      const mouth = footprintPadToPcb(origin, pcbPoint(access.mouthXMil, access.mouthYMil), turn, layerId);
+      const angle = access.outwardAngle * Math.PI / 180;
+      const axis = footprintPadToPcb(origin, pcbPoint(access.mouthXMil + Math.cos(angle) * 100, access.mouthYMil + Math.sin(angle) * 100), turn, layerId);
+      const heading = normalizeAngleDeg(Math.atan2(axis.y - mouth.y, axis.x - mouth.x) * 180 / Math.PI);
+      const error = Math.abs(((heading - edgeNormal[access.edge] + 540) % 360) - 180);
+      const inset = { left: mouth.x - boardMinX, right: boardMaxX - mouth.x, bottom: mouth.y - boardMinY, top: boardMaxY - mouth.y }[access.edge];
+      const spanOk = access.edge === "left" || access.edge === "right" ? mouth.y >= boardMinY && mouth.y <= boardMaxY :
+        mouth.x >= boardMinX && mouth.x <= boardMaxX;
+      if (inset <= access.maxInsetMil && error <= 0.1 && spanOk) continue;
+    }
+    errors.push({ code: "PRE009", severity: "error", ref: access.ref,
+      message: access.ref + " 插口落点未锁定，或插口面位置/方向不符合 " + access.edge + " 板边约束",
+      fixHint: "按连接器机械图修正锁定坐标、旋转及本地插口面数据，再检查插头和外壳净空" });
   }
 
   // 3. 构建每页的几何连接图（Union-Find）并检查 PRE001 / PRE005

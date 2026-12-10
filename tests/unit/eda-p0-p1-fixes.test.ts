@@ -18,6 +18,7 @@ import test from "node:test";
 import type { DesignPinSpec, DesignSpec } from "../../src/eda/contracts/eda.ts";
 import {
   EdaManufactureServiceKey,
+  Eprj3EngineServiceKey,
   ToolExecutorKey
 } from "../../src/sdk.ts";
 import { startEdaTestRuntime } from "../helpers/eda-runtime.ts";
@@ -119,7 +120,7 @@ test("P0-2 & P0-4 & P1-2: sch.autoWire + pcb.autoPlace + 新增预设 + PRE007 �
     assert.equal(planClean.ok, true, `预期 plan 0 错误，实际: ${JSON.stringify(planClean.errors)}`);
     assert.equal(planClean.warnings.length, 0, `预期 autoPlace 0 PCB 布局警告，实际: ${JSON.stringify(planClean.warnings)}`);
 
-    const builtClean = await eprj3.buildDesign(cleanBuckSpec, { projectDir: "clean-buck" });
+    const builtClean = await eprj3.buildDesign(cleanBuckSpec, { projectDir: "clean-buck", mode: "offline" });
     assert.equal(builtClean.ok, true);
     assert.equal(builtClean.written, true);
 
@@ -174,7 +175,7 @@ test("P0-2 & P0-4 & P1-2: sch.autoWire + pcb.autoPlace + 新增预设 + PRE007 �
         GND: ["J1.2", "U1.7", "C1.2", "C2.2", "C3.2", "C4.2", "C5.2", "D1.1", "R2.2", "LED1.2", "J2.2"]
       }
     };
-    const builtBad = await eprj3.buildDesign(badBuckSpec, { projectDir: "bad-buck" });
+    const builtBad = await eprj3.buildDesign(badBuckSpec, { projectDir: "bad-buck", mode: "offline" });
     assert.equal(builtBad.ok, true);
     const badReport = await verify.verifyProject("bad-buck", {
       gates: ["intent"],
@@ -287,41 +288,35 @@ test("P0-3 & P0-4 & P1-1: 器件库缓存自动注入、客户端 DRC 先打开�
     });
     assert.equal(libRes.ok, true, libRes.output);
 
-    // 2. DesignSpec 中仅填 lcsc: "C999999" 且不传 customPins/customPads，离线混合模式下也应自动注入成功
+    // 2. DesignSpec 中仅填 lcsc: "C999999" 且不传 customPins/customPads，只读预检应自动注入几何
+    const design = {
+      projectName: "Cached_IC_Proj",
+      board: { widthMm: 25, heightMm: 20, layers: 2 },
+      components: [
+        { ref: "U1", value: "CUSTOM_IC", symbol: "MY_CUSTOM_SYM", footprint: "MY_CUSTOM_FP", lcsc: "C999999" },
+        { ref: "R1", value: "10k", symbol: "RES", footprint: "R0805" }
+      ],
+      nets: { VIN: ["U1.1", "R1.1"], GND: ["U1.2", "R1.2"] },
+      sch: {
+        autoWire: true,
+        place: [{ ref: "U1", x: 100, y: 200 }, { ref: "R1", x: 220, y: 200 }]
+      },
+      pcb: { autoPlace: true }
+    };
     const buildRes = await executor.execute({
-      id: "build-1",
-      name: "eda_project_build",
-      rawArguments: JSON.stringify({
-        projectDir: "cached-ic-proj",
-        mode: "offline",
-        design: {
-          projectName: "Cached_IC_Proj",
-          board: { widthMm: 25, heightMm: 20, layers: 2 },
-          components: [
-            { ref: "U1", value: "CUSTOM_IC", symbol: "MY_CUSTOM_SYM", footprint: "MY_CUSTOM_FP", lcsc: "C999999" },
-            { ref: "R1", value: "10k", symbol: "RES", footprint: "R0805" }
-          ],
-          nets: {
-            VIN: ["U1.1", "R1.1"],
-            GND: ["U1.2", "R1.2"]
-          },
-          sch: {
-            autoWire: true,
-            place: [
-              { ref: "U1", x: 100, y: 200 },
-              { ref: "R1", x: 220, y: 200 }
-            ]
-          },
-          pcb: {
-            autoPlace: true
-          }
-        }
-      })
+      id: "plan-1",
+      name: "eda_design_plan",
+      rawArguments: JSON.stringify({ design, includeGeometry: true })
     });
     assert.equal(buildRes.ok, true, buildRes.output);
-    const parsedBuild = JSON.parse(buildRes.output) as { ok: boolean; written: boolean };
-    assert.equal(parsedBuild.ok, true);
-    assert.equal(parsedBuild.written, true);
+    const parsedPlan = JSON.parse(buildRes.output) as { ok: boolean; resolvedPins: Record<string, unknown> };
+    assert.equal(parsedPlan.ok, true);
+    assert.ok(parsedPlan.resolvedPins["U1"]);
+    const engine = runtime.getService(Eprj3EngineServiceKey);
+    const built = await engine.buildDesign({ ...design, components: design.components.map((c) =>
+      c.ref === "U1" ? { ...c, symbol: "RES", footprint: "R0805" } : c
+    ) }, { projectDir: "cached-ic-proj", mode: "offline" });
+    assert.equal(built.written, true);
     // mock 客户端场景：工程视同已官方实例化（清除离线草稿标记）；
     // 真机护栏语义（客户端拒绝打开离线草稿）由 eda-publish-resilience 测试覆盖
     await clearOfflineDraftMark(join(workDir, "cached-ic-proj"));

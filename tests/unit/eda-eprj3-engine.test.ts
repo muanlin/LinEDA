@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DesignSpec } from "../../src/eda/contracts/eda.ts";
@@ -168,7 +168,7 @@ test("Phase 2: DesignSpec 校验、写盘前连通性预检、构建、几何提
       assert.equal(plan.errors.length, 0);
       assert.deepEqual(plan.resolvedPins["U1"]?.["3"], { sheet: "P1", x: 300, y: 370 });
 
-      const buildRes = await engine.buildDesign(spec, { projectDir: "boards/typec-ldo" });
+      const buildRes = await engine.buildDesign(spec, { projectDir: "boards/typec-ldo", mode: "offline" });
       assert.equal(buildRes.ok, true);
       assert.equal(buildRes.written, true);
       assert.ok(buildRes.summary);
@@ -182,7 +182,7 @@ test("Phase 2: DesignSpec 校验、写盘前连通性预检、构建、几何提
 
       // 再次构建默认拒绝覆写，防止误删手工成果
       await assert.rejects(
-        () => engine.buildDesign(spec, { projectDir: "boards/typec-ldo" }),
+        () => engine.buildDesign(spec, { projectDir: "boards/typec-ldo", mode: "offline" }),
         /目标工程已存在/
       );
 
@@ -323,7 +323,7 @@ test("Phase 2: DesignSpec 校验、写盘前连通性预检、构建、几何提
         assert.ok(registry.get("eda_geometry_query"));
         assert.ok(registry.get("eda_design_plan"));
         assert.ok(registry.get("eda_project_build"));
-        assert.ok(registry.get("eda_project_patch"));
+        assert.equal(registry.get("eda_project_patch"), undefined);
 
         // Plan 模式下允许只读 inspect，拒绝 build 写入
         const inspectRes = await executor.execute({
@@ -346,18 +346,22 @@ test("Phase 2: DesignSpec 校验、写盘前连通性预检、构建、几何提
         assert.equal(deniedBuild.ok, false);
         assert.match(deniedBuild.output, /Plan 只读模式/);
 
-        // 切换 Build 模式后允许构建并派发 eda:project:changed
         mode.setMode("build");
-        const okBuild = await executor.execute({
-          id: "c3",
-          name: "eda_project_build",
-          rawArguments: JSON.stringify({
-            projectDir: "boards/from-tool",
-            design: createTypeCLdoDesignSpec()
-          })
-        });
-        assert.equal(okBuild.ok, true);
-        assert.ok(events.includes("changed:build:TypeC_3V3_LDO"));
+        for (const buildMode of [undefined, "auto", "offline"]) {
+          const build = await executor.execute({
+            id: "c3-" + String(buildMode),
+            name: "eda_project_build",
+            rawArguments: JSON.stringify({
+              projectDir: "boards/from-tool",
+              design: createTypeCLdoDesignSpec(),
+              mode: buildMode
+            })
+          });
+          assert.equal(build.ok, false, build.output);
+          assert.match(build.output, buildMode === "offline" ? /mode|仅支持/ : /启用 eda-cli 与 eda-library/);
+          assert.equal(existsSync(join(workspaceRoot, "boards", "from-tool")), false);
+        }
+        assert.ok(!events.includes("changed:build:TypeC_3V3_LDO"));
       } finally {
         await runtime.shutdown();
       }

@@ -119,7 +119,7 @@ test("Phase 4: 五级离线校验引擎正反例与 eda-verify 插件集成", as
     try {
       const spec = buildCleanTypeCLdoSpec();
       const eprj3 = createEprj3EngineService(workDir);
-      const buildRes = await eprj3.buildDesign(spec, { projectDir: "clean-ldo" });
+      const buildRes = await eprj3.buildDesign(spec, { projectDir: "clean-ldo", mode: "offline" });
       assert.equal(buildRes.ok, true, JSON.stringify(buildRes.plan.errors));
 
       const verify = createEdaVerifyService(workDir);
@@ -196,7 +196,7 @@ test("Phase 4: 五级离线校验引擎正反例与 eda-verify 插件集成", as
       };
 
       const eprj3 = createEprj3EngineService(workDir);
-      const built = await eprj3.buildDesign(badIntentSpec, { projectDir: "bad-intent" });
+      const built = await eprj3.buildDesign(badIntentSpec, { projectDir: "bad-intent", mode: "offline" });
       assert.equal(built.ok, true, JSON.stringify(built.plan.errors));
 
       const verify = createEdaVerifyService(workDir);
@@ -261,13 +261,14 @@ test("Phase 4: 五级离线校验引擎正反例与 eda-verify 插件集成", as
           ],
           vias: [
             // D008 (hole 8 < 11.8) + D009 (annular 2 < 5)
-            { net: "GND", xMil: 500, yMil: 500, holeMil: 8, diameterMil: 12 }
+            { net: "GND", xMil: 500, yMil: 500, holeMil: 8, diameterMil: 12 },
+            { net: "GND", xMil: 145, yMil: 490, holeMil: 12, diameterMil: 24 }
           ]
         }
       };
 
       const eprj3 = createEprj3EngineService(workDir);
-      const built = await eprj3.buildDesign(badDrcSpec, { projectDir: "bad-drc" });
+      const built = await eprj3.buildDesign(badDrcSpec, { projectDir: "bad-drc", mode: "offline" });
       assert.equal(built.ok, true, JSON.stringify(built.plan.errors));
 
       const verify = createEdaVerifyService(workDir);
@@ -277,7 +278,7 @@ test("Phase 4: 五级离线校验引擎正反例与 eda-verify 插件集成", as
       });
       assert.equal(report.ok, false);
       const codes = new Set(report.findings.map((f) => f.code));
-      for (const expected of ["D001", "D002", "D008", "D009", "D011", "D012", "D013", "D014"]) {
+      for (const expected of ["D001", "D002", "D008", "D009", "D011", "D012", "D013", "D014", "D017"]) {
         assert.ok(codes.has(expected), `预期触发规则 ${expected}，实际规则集合: ${[...codes].join(",")}`);
       }
     } finally {
@@ -313,7 +314,7 @@ test("Phase 4: 五级离线校验引擎正反例与 eda-verify 插件集成", as
     try {
       const spec = buildCleanTypeCLdoSpec();
       const eprj3 = createEprj3EngineService(workDir);
-      await eprj3.buildDesign(spec, { projectDir: "clean-ldo" });
+      await eprj3.buildDesign(spec, { projectDir: "clean-ldo", mode: "offline" });
 
       assert.equal(runtime.hasService(EdaVerifyServiceKey), true);
       const registry = runtime.getService(ToolRegistryKey);
@@ -330,6 +331,29 @@ test("Phase 4: 五级离线校验引擎正反例与 eda-verify 插件集成", as
       assert.equal(res.ok, true);
       assert.match(res.output, /"errorCount":\s*0/);
       assert.ok(verifyEvents.includes("Clean_TypeC_LDO:true:0"));
+
+      const floating = {
+        ...spec, projectName: "Floating_Pin",
+        components: [...spec.components, { ref: "R99", value: "1k", symbol: "RES", footprint: "R0603" }],
+        sch: { ...spec.sch, place: [...(spec.sch.place ?? []), { ref: "R99", x: 950, y: 500 }] },
+        pcb: { ...spec.pcb, place: [...(spec.pcb?.place ?? []), { ref: "R99", xMil: 1200, yMil: 220 }] }
+      };
+      const built = await eprj3.buildDesign(floating, { projectDir: "floating", mode: "offline" });
+      assert.equal(built.written, true);
+      const erc = (ncPins?: Record<string, string[]>) => executor.execute({
+        id: "erc-nc", name: "eda_verify_erc",
+        rawArguments: JSON.stringify({ projectDir: "floating", ncPins })
+      });
+      assert.match((await erc()).output, /R99\.1/);
+      const accepted = await erc({ R99: ["1", "2"] });
+      assert.equal(accepted.ok, true);
+      assert.doesNotMatch(accepted.output, /R99\.1|R99\.2/);
+      const unknown = await erc({ R99: ["99"] });
+      assert.equal(unknown.ok, false);
+      assert.match(unknown.output, /没有引脚 'R99\.99'/);
+      const connected = await erc({ R1: ["1"] });
+      assert.equal(connected.ok, false);
+      assert.match(connected.output, /R1\.1.*已连接/);
     } finally {
       await runtime.shutdown();
       await rm(workDir, { recursive: true, force: true });

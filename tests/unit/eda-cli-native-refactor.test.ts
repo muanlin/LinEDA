@@ -27,6 +27,7 @@ import { buildEprj3Project } from "../../src/eda/design/project-builder.ts";
 import { validateDesignSpec } from "../../src/eda/design/spec-validator.ts";
 import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
 import { createEdaManufactureService } from "../../src/eda/manufacture/service.ts";
+import { pcbPoint } from "../../src/eda/eprj3/units.ts";
 import { startEdaTestRuntime } from "../helpers/eda-runtime.ts";
 import edaEprj3Plugin from "../../src/eda/plugins/eprj3.ts";
 import edaManufacturePlugin from "../../src/eda/plugins/manufacture.ts";
@@ -157,7 +158,7 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
         projectName: "SixLayerNative",
         board: { widthMm: 50, heightMm: 40, layers: 6 },
         components: [
-          { ref: "R1", value: "10k", symbol: "RES", footprint: "R0603", lcsc: "C25804" }
+          { ref: "R1", value: "100", symbol: "RES", footprint: "R0603", lcsc: "C2889384" }
         ],
         nets: { VIN: ["R1.1"], GND: ["R1.2"] },
         sch: {
@@ -183,6 +184,11 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       let sawMirrorTrue = false;
       let sawGroupBoxScript = false;
       let sawCopperLayers6 = false;
+      let uuidPlacementCount = 0;
+      let rejectOtherSourceError = false;
+      const libraryUuid = "0819f05c4eef4c71ace90d822a990e87";
+      const deviceUuid = "ace995110694432f91673b72068671e0";
+      const properties = { Value: "100Ω", "Supplier Part": "C2889384" };
 
       const mockCli: JlcCliService = {
         async doctor() {
@@ -203,9 +209,48 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
         async invokeSession(_sid, code, opts) {
           const plan = (opts?.args?.["plan"] ?? {}) as Record<string, unknown>;
           if (code.includes("sch_SourcePrimitiveComponent.add(")) {
-            const sch = Array.isArray(plan["sch"]) ? (plan["sch"] as Record<string, unknown>[]) : [];
-            if (sch.some((s) => s["isMirror"] === true)) sawMirrorTrue = true;
-            return { ok: true, value: { symbols: [{ ref: "R1", ok: true, id: "c1" }] } };
+            const value: unknown = await runInNewContext(`(async () => {\n${code}\n})()`, {
+              __CLI__: { args: opts?.args },
+              setTimeout: (fn: () => void) => fn(),
+              eda: {
+                dmt_Project: { waitForReady: async () => {} },
+                dmt_Schematic: {
+                  getAllSchematicPagesInfo: async () => [{ name: "P1", uuid: "page-1" }],
+                  getAllSchematicsInfo: async () => [{ name: "Schematic1", parentProjectUuid: "project-1" }]
+                },
+                lib_LibrariesList: { getSystemLibraryUuid: async () => libraryUuid },
+                sch_SourcePrimitiveComponent: {
+                  add: async (arg: { name: string; mirror: boolean }) => {
+                    assert.equal(arg.name, "0603 ±1% 100Ω");
+                    sawMirrorTrue = arg.mirror;
+                    return { ok: false, error: { message: rejectOtherSourceError ? "工程写入失败" : "来源库中不存在器件: 0603 ±1% 100Ω" } };
+                  }
+                },
+                dmt_EditorControl: {
+                  openDocument: async (uuid: string) => { assert.equal(uuid, "page-1"); return "tab-1"; },
+                  waitForDocumentReady: async () => true
+                },
+                sch_PrimitiveComponent: {
+                  create: async (entry: { libraryUuid: string; uuid: string }) => {
+                    uuidPlacementCount++;
+                    assert.equal(entry.libraryUuid, libraryUuid);
+                    assert.equal(entry.uuid, deviceUuid);
+                    return { getState_PrimitiveId: () => "c1" };
+                  },
+                  get: async () => ({ getState_OtherProperty: () => properties }),
+                  modify: async (_id: string, change: { designator: string; otherProperty: unknown }) => {
+                    assert.equal(change.designator, "R1");
+                    assert.equal(change.otherProperty, properties);
+                    return {
+                      getState_Designator: () => "R1",
+                      getState_Component: () => ({ uuid: deviceUuid, libraryUuid })
+                    };
+                  }
+                },
+                sch_Document: { save: async () => true }
+              }
+            });
+            return { ok: true, value };
           }
           if (code.includes("sch_SourcePrimitiveRectangle")) {
             sawGroupBoxScript = true;
@@ -220,10 +265,11 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
           if (code.includes("unstandardized")) {
             return { ok: true, value: { saved: true, unstandardized: [], overlaps: 0, drcErrors: [], drcWarnings: 0 } };
           }
-          if (code.includes("importChanges")) {
+          if (code.includes("pcb_Document.importChanges")) {
             if (plan["copperLayers"] === 6) sawCopperLayers6 = true;
             return { ok: true, value: { imported: true, schematicParts: 1, created: 1, missing: [], anonNets: [] } };
           }
+          if (code.includes("documentsSaved")) return { ok: true, value: { documentsSaved: 1 } };
           return { ok: true, value: { moved: 1, updated: 2, failed: [] } };
         },
         async closeSession() {},
@@ -249,10 +295,10 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
 
       const geom: EdaLibraryDeviceGeometry = {
         device: {
-          uuid: "dev-r1",
-          libraryUuid: "sys",
-          name: "0603WAF1002T5E",
-          supplierId: "C25804",
+          uuid: deviceUuid,
+          libraryUuid,
+          name: "0603 ±1% 100Ω",
+          supplierId: "C2889384",
           symbolName: "RES",
           footprintName: "R0603"
         },
@@ -285,9 +331,17 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
         options: { projectDir: "SixLayerNative", overwrite: true }
       });
       assert.equal(res.ok, true, res.ok ? undefined : res.fallbackReason);
+      assert.equal(uuidPlacementCount, 1);
+      assert.ok(res.notes.some((note) => note.includes("原器件 UUID 放置并保存")));
       assert.equal(sawMirrorTrue, true, "PLACE_SYMBOLS_SCRIPT 必须透传 isMirror: true -> mirror: true");
       assert.equal(sawGroupBoxScript, true, "sch.groups 必须调用官方 SCH_SourcePrimitiveRectangle + Text");
       assert.equal(sawCopperLayers6, true, "6 层板必须在 Session 2 自动设置 copperLayers=6");
+      rejectOtherSourceError = true;
+      await assert.rejects(() => instantiateDesignInClient({
+        cli: mockCli, library: mockLib, workspaceRoot: dir, spec: validated,
+        options: { projectDir: "OtherSourceError" }
+      }), /C2889384.*工程写入失败/);
+      assert.equal(uuidPlacementCount, 1, "非确定性放置失败时不应重复创建图元");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -390,7 +444,9 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
                 groups: [
                   {
                     items: [
-                      { ruleName: "Clearance", severity: "error", message: "gap 4mil < 6mil", net: "USB_DP" }
+                      { ruleName: "Clearance", severity: "error", message: "gap 4mil < 6mil", net: "USB_DP",
+                        errorType: "Safe Spacing", layerIds: [2, 12], obj1: "track", obj1Type: "Track",
+                        obj2: "via", obj2Type: "Via", position: { x: 353.9, y: 540.2 }, minDistance: 0.4, clearance: 0.6 }
                     ]
                   }
                 ]
@@ -506,6 +562,10 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       assert.equal(pcbDrc.ok, false);
       assert.equal(pcbDrc.errorCount, 1);
       assert.equal(pcbDrc.violations[0]?.rule, "Clearance");
+      assert.equal(pcbDrc.violations[0]?.category, "Safe Spacing");
+      assert.deepEqual(pcbDrc.violations[0]?.objects, [{ id: "track", type: "Track" }, { id: "via", type: "Via" }]);
+      assert.deepEqual(pcbDrc.violations[0]?.nativePosition, { x: 353.9, y: 540.2 });
+      assert.equal(pcbDrc.violations[0]?.nativeClearance, 0.6);
       for (const value of [null, { state: "failed", failedItems: 2, violations: [] }]) {
         const check = createEdaManufactureService(dir, {
           ...mockCli,
@@ -676,14 +736,17 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       await writeFile(join(dir, "routed.ses"), "(session routed.ses)", "utf-8");
 
       let sawStartAutoRoutingDefault = false;
-      let validateCalls = 0;
       let modifiedParts = 0;
+      let moveOnDisk = false;
+      let openedProject: string | undefined;
+      let rejectSchematicSave = false;
 
       const mockCli: JlcCliService = {
         async doctor() {
           return { ok: true, connected: true, minRequiredVersion: "4.1.94", versionSatisfied: true, message: "ok" };
         },
-        async openHeadlessSession() {
+        async openHeadlessSession(projectDir) {
+          openedProject = projectDir;
           return { sessionId: "s-full", headless: true, openedAt: Date.now() };
         },
         async attachOrOpenVisibleSession() {
@@ -697,12 +760,38 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
           if (code.includes("eda.lib_Cbb.get")) {
             return { ok: true, value: { uuid: "cbb-1", libraryUuid: "sys", name: "Buck_5V_2A" } };
           }
-          if (code.includes("eda.pcb_Document.startAutoRouting")) {
+          if (code.includes("document.startAutoRouting(props)")) {
             sawStartAutoRoutingDefault = a["useUltraFast"] === true;
             return { ok: true, value: { routed: true, saved: true, usedEngine: "ultra_fast", beforeLines: 0, afterLines: 12, ratlinesRemaining: 0 } };
           }
           if (code.includes("sch_SourcePrimitiveComponent.replace")) {
-            return { ok: true, value: { ok: true, action: a["action"], designator: a["designator"], primitiveId: "p-r1", targetDevice: "0603WAF4701T5E" } };
+            assert.equal(openedProject, "FullNativeProj");
+            try {
+              const value: unknown = await runInNewContext(`(async () => {\n${code}\n})()`, {
+                __CLI__: { args: a },
+                eda: {
+                  dmt_Project: { waitForReady: async () => {} },
+                  dmt_Schematic: {
+                    getAllSchematicsInfo: async () => [{ name: "Schematic1", parentProjectUuid: "proj-1" }],
+                    getAllSchematicPagesInfo: async () => [{ name: "P1", uuid: "page-1" }]
+                  },
+                  dmt_EditorControl: {
+                    openDocument: async (uuid: string) => { assert.equal(uuid, "page-1"); return "tab-1"; },
+                    waitForDocumentReady: async () => true
+                  },
+                  lib_LibrariesList: { getSystemLibraryUuid: async () => "sys" },
+                  lib_Device: { getByLcscIds: async () => [{ name: "0603WAF4701T5E", libraryUuid: "sys" }] },
+                  sch_SourcePrimitiveComponent: {
+                    get: async () => ({ ok: true, value: { primitiveId: "p-r1" } }),
+                    replace: async () => ({ ok: true })
+                  },
+                  sch_Document: { save: async () => !rejectSchematicSave }
+                }
+              });
+              return { ok: true, value };
+            } catch (err: unknown) {
+              return { ok: false, error: { code: "MOCK_SCRIPT", message: String(err) } };
+            }
           }
           if (code.includes("sch_SourceDocument.getFunctionGroups")) {
             if (a["action"] === "list_groups") {
@@ -714,19 +803,40 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
             return { ok: true, value: { ok: true, saved: true, jobId: "layout-job-9" } };
           }
           if (code.includes("undoLastCommandGroup")) {
+            const createdTrack = {
+              getState_PrimitiveId: () => "mock-track",
+              getState_Net: () => "TEST_UNSAVED",
+              getState_Layer: () => 1,
+              getState_LineWidth: () => 10,
+              getState_StartX: () => 50, getState_StartY: () => 60,
+              getState_EndX: () => 90, getState_EndY: () => 60
+            };
             const eda = {
               dmt_Project: { waitForReady: async () => {} },
               dmt_Pcb: { getAllPcbsInfo: async () => [{ uuid: "pcb-1" }] },
               dmt_EditorControl: { openDocument: async () => "tab-1" },
+              pcb_PrimitiveLine: {
+                create: async () => a["name"] === "missing_primitive" ? undefined : createdTrack,
+                getAll: async () => a["name"] === "missing_primitive" ? [] : [createdTrack]
+              },
               pcb_PrimitiveComponent: {
                 getAll: async () => [{ getState_PrimitiveId: () => "r1", getState_Designator: () => "R1" }],
                 modify: async () => { modifiedParts += 1; }
               },
               pcb_Document: {
                 beginCommandGroup: async () => a["name"] === "fail_begin" ? false : { groupId: "tx-1" },
-                commitCommandGroup: async () => a["name"] !== "fail_commit",
-                rollbackCommandGroup: async () => a["name"] !== "fail_rollback",
-                save: async () => a["name"] !== "fail_save"
+                commitCommandGroup: async (id: string) => {
+                  assert.equal(id, "tx-1");
+                  return a["name"] !== "fail_commit";
+                },
+                rollbackCommandGroup: async (id: string) => {
+                  assert.equal(id, "tx-1");
+                  return a["name"] !== "fail_rollback";
+                },
+                save: async () => {
+                  if (a["name"] === "ok_tx") moveOnDisk = true;
+                  return a["name"] !== "fail_save";
+                }
               }
             };
             try {
@@ -746,7 +856,6 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
           return { ok: true, value: {} };
         },
         async validateFormatFile(filePath) {
-          validateCalls += 1;
           assert.equal(filePath, join(dir, "FullNativeProj", "pcb", "PCB1.epcb2"));
           return { ok: true, filePath, errorCount: 0, warningCount: 0, problems: [], message: "ok" };
         },
@@ -771,7 +880,18 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       assert.equal(cbbDetail?.uuid, "cbb-1");
 
       const eprj3 = createEprj3EngineService(dir);
-      const mfg = createEdaManufactureService(dir, mockCli, eprj3);
+      const mfg = createEdaManufactureService(dir, mockCli, {
+        ...eprj3,
+        async queryGeometry(projectDir) {
+          const geometry = await eprj3.queryGeometry(projectDir);
+          return !moveOnDisk ? geometry : {
+            ...geometry, pcbs: geometry.pcbs.map((pcb) => ({
+              ...pcb, components: pcb.components.map((component) => component.designator === "R1"
+                ? { ...component, origin: pcbPoint(600, 500) } : component)
+            }))
+          };
+        }
+      });
 
       // Item 1: 默认无参数调用 runClientAutoRoute 必须自研 netclass_astar 优先；显式 strategy='client_ultrafast' 走官方极速引擎
       const routedDefault = await mfg.runClientAutoRoute("FullNativeProj");
@@ -787,6 +907,10 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       const rep = await mfg.editSchComponent!("FullNativeProj", { action: "replace", designator: "R1", lcsc: "C23162" });
       assert.equal(rep.ok, true);
       assert.equal(rep.targetDevice, "0603WAF4701T5E");
+      rejectSchematicSave = true;
+      await assert.rejects(() => mfg.editSchComponent!("FullNativeProj", {
+        action: "replace", designator: "R1", lcsc: "C23162"
+      }), /原理图原地修改后保存返回 false/);
 
       const txOk = await mfg.runPcbTransaction!("FullNativeProj", {
         action: "execute",
@@ -796,6 +920,7 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       assert.equal(txOk.ok, true);
       assert.equal(txOk.rolledBack, false);
       assert.equal(txOk.saved, true);
+      assert.equal(txOk.confirmedCount, 1);
       await assert.rejects(() => mfg.runPcbTransaction!("FullNativeProj", {
         action: "execute", name: "fail_begin", operations: [{ op: "move_component", ref: "R1", xMil: 500 }]
       }), /beginCommandGroup 返回失败/);
@@ -820,6 +945,21 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       assert.equal(failedSave.ok, false);
       assert.equal(failedSave.committed, true);
       assert.equal(failedSave.saved, false);
+      const track = { op: "add_track" as const, net: "TEST_UNSAVED", layerId: 1,
+        startX: 50, startY: 60, endX: 90, endY: 60, widthMil: 10 };
+      const rejected = await mfg.runPcbTransaction!("FullNativeProj", {
+        action: "execute", name: "missing_primitive", operations: [track]
+      });
+      assert.equal(rejected.rolledBack, true);
+      assert.equal(rejected.appliedCount, 0);
+      assert.match(rejected.message, /未出现在客户端/);
+      const unpersisted = await mfg.runPcbTransaction!("FullNativeProj", {
+        action: "execute", name: "missing_disk", operations: [track]
+      });
+      assert.equal(unpersisted.committed, true);
+      assert.equal(unpersisted.saved, false);
+      assert.equal(unpersisted.ok, false);
+      assert.match(unpersisted.message, /TEST_UNSAVED.*未落盘/);
 
       // Item 3: 原理图/PCB 官方自动布局与分组变换
       const grps = await mfg.runSchAutoLayout!("FullNativeProj", { action: "list_groups" });
@@ -832,7 +972,7 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       const impSes = await mfg.importPcbExchangeFile!("FullNativeProj", { format: "ses", filePath: "routed.ses" });
       assert.equal(impSes.ok, true);
 
-      // 验证 eda_project_patch 自动联动官方 format validate + policy-mode 新工具权限
+      // 验证 policy-mode 官方客户端工具权限
       const mockCliPlugin = definePlugin({
         id: "test-mock-cli-2",
         version: "1.0.0",
@@ -853,7 +993,6 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       ]);
       const policy = runtime.getService(PolicyServiceKey);
       const mode = runtime.getService(ModeServiceKey);
-      const executor = runtime.getService(ToolExecutorKey);
 
       assert.equal((await policy.evaluate("eda_lib_cbb", {})).decision, "allow");
       assert.equal((await policy.evaluate("eda_cli_functions", {})).decision, "allow");
@@ -862,29 +1001,36 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       assert.equal((await policy.evaluate("eda_pcb_import_exchange", {})).decision, "deny");
 
       await mode.setMode("build");
-      const patchRes = await executor.execute({
-        id: "tc-patch-val",
-        name: "eda_project_patch",
-        rawArguments: JSON.stringify({
-          projectDir: "FullNativeProj",
-          operations: [{ op: "move_pcb_component", ref: "R1", xMil: 550, yMil: 450 }]
-        })
-      });
-      assert.equal(patchRes.ok, true);
-      assert.equal(validateCalls, 1, "eda_project_patch 写盘后应自动调用官方 format validate");
-      const parsedPatch = JSON.parse(patchRes.output) as Record<string, unknown>;
-      assert.ok(Array.isArray(parsedPatch["formatValidation"]));
+      assert.equal((await policy.evaluate("eda_pcb_transaction", {})).decision, "allow");
+      assert.equal((await policy.evaluate("eda_project_patch", {})).decision, "deny");
+
+      const executor = runtime.getService(ToolExecutorKey);
+      for (const [operations, expected] of [
+        [[], /至少需要一项/],
+        [[{ type: "add_via" }], /缺少必填字段 'op'/],
+        [[{ op: "move_component", ref: "R1", xMil: 50 }, { op: "add_via", outerMil: 20 }], /operations\[1\]\.outerMil/],
+        [[{ op: "add_via", net: "GND", xMil: 30, yMil: 40, holeMil: 12 }], /operations\[0\]\.diameterMil/]
+      ] as const) {
+        const before: number = modifiedParts;
+        const result = await executor.execute({
+          id: "invalid-transaction", name: "eda_pcb_transaction",
+          rawArguments: JSON.stringify({ projectDir: "FullNativeProj", action: "execute", operations })
+        });
+        assert.equal(result.ok, false);
+        assert.match(result.output, expected);
+        assert.equal(modifiedParts, before, "无效批次不得执行前面的有效操作");
+      }
 
       // 验证插件化独立卸载能力：卸载 eda-manufacture 后其全部 15 个工具被干净注销，其他 EDA 插件不受影响
       const registry = runtime.getService(ToolRegistryKey);
       assert.ok(registry.get("eda_pcb_stackup"), "卸载前 eda_pcb_stackup 已注册");
       assert.ok(registry.get("eda_pcb_transaction"), "卸载前 eda_pcb_transaction 已注册");
-      assert.ok(registry.get("eda_project_patch"), "卸载前 eda_project_patch 已注册");
+      assert.equal(registry.get("eda_project_patch"), undefined);
       await runtime.unmount("eda-manufacture");
       assert.equal(registry.get("eda_pcb_stackup"), undefined, "卸载 eda-manufacture 后 eda_pcb_stackup 必须注销");
       assert.equal(registry.get("eda_pcb_transaction"), undefined, "卸载 eda-manufacture 后 eda_pcb_transaction 必须注销");
       assert.equal(registry.get("eda_pcb_autoroute"), undefined, "卸载 eda-manufacture 后 eda_pcb_autoroute 必须注销");
-      assert.ok(registry.get("eda_project_patch"), "卸载 eda-manufacture 不得影响独立插件 eda-eprj3");
+      assert.ok(registry.get("eda_project_build"), "卸载 eda-manufacture 不得影响独立插件 eda-eprj3");
 
       await runtime.shutdown();
     } finally {

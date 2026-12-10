@@ -121,7 +121,7 @@ test("正式入口: 独立 LinCode 宿主装配 LinEDA 插件子路径，Type-C 
     const toolNames = nextRuntime.getService(ToolRegistryKey).list().map((t) => t.name);
     for (const name of [
       "eda_project_inspect", "eda_geometry_query", "eda_design_plan",
-      "eda_project_build", "eda_project_patch",
+      "eda_project_build",
       "eda_verify_all", "eda_verify_erc", "eda_verify_netlist", "eda_verify_drc"
     ]) {
       assert.ok(toolNames.includes(name), `候选入口缺少工具 ${name}`);

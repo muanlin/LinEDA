@@ -15,6 +15,8 @@ import type {
   Eprj3PcbGeometry
 } from "../contracts/eda.ts";
 import { roundCoord } from "../eprj3/units.ts";
+import { getPcbCopperPadGroups } from "../verify/local-drc.ts";
+import { isRouteViaPresent, SLOT_CLEARANCE_MIL, uncoveredRouteSegments } from "./route-readback.ts";
 
 export interface RoutedTrackSegment {
   readonly net: string;
@@ -250,11 +252,18 @@ class MinHeap {
   }
 }
 
-function buildPadMstEdges(pads: readonly FlatPad[]): readonly (readonly [number, number])[] {
+function buildPadMstEdges(
+  pads: readonly FlatPad[], existingGroups: ReadonlyMap<Eprj3PadGeometry, object>
+): readonly (readonly [number, number])[] {
   const n = pads.length;
   if (n <= 1) return [];
   const used = new Array<boolean>(n).fill(false);
-  used[0] = true;
+  const markConnected = (index: number) => {
+    used[index] = true;
+    const group = existingGroups.get(pads[index]!.pad);
+    if (group) pads.forEach(({ pad }, i) => { if (existingGroups.get(pad) === group) used[i] = true; });
+  };
+  markConnected(0);
   const edges: [number, number][] = [];
   for (let step = 1; step < n; step += 1) {
     let bestU = -1;
@@ -275,7 +284,7 @@ function buildPadMstEdges(pads: readonly FlatPad[]): readonly (readonly [number,
       }
     }
     if (bestU < 0 || bestV < 0) break;
-    used[bestV] = true;
+    markConnected(bestV);
     edges.push([bestU, bestV]);
   }
   return edges;
@@ -290,6 +299,8 @@ export function autoRoutePcbGeometry(
 ): AutoRoutePcbResult {
   const effectiveClearanceMil = Math.max(CLEARANCE_MIL, options?.clearanceMil ?? CLEARANCE_MIL);
   const effectiveEdgeMarginMil = Math.max(EDGE_MARGIN_MIL, options?.boardEdgeMarginMil ?? EDGE_MARGIN_MIL);
+  const slotClearance = Math.max(SLOT_CLEARANCE_MIL, effectiveEdgeMarginMil);
+  const slots = pcb.slots ?? [];
   const effectiveViaHoleMil = Math.max(8, options?.viaHoleMil ?? VIA_HOLE_MIL);
   const effectiveViaDiameterMil = Math.max(
     effectiveViaHoleMil + 10,
@@ -335,6 +346,7 @@ export function autoRoutePcbGeometry(
     }
   }
 
+  const existingGroups = getPcbCopperPadGroups(pcb);
   const existingTracks: RoutedTrackSegment[] = pcb.tracks
     .filter((t): t is typeof t & { layerId: 1 | 2 } => t.layerId === 1 || t.layerId === 2)
     .map((t) => ({
@@ -362,6 +374,7 @@ export function autoRoutePcbGeometry(
   const allCurrentVias = (): readonly RoutedVia[] => [...existingVias, ...newVias];
 
   const isViaClear = (net: string, vx: number, vy: number, allowThermalSmdPad = false): boolean => {
+    if (slots.some(({ bbox }) => pointToAabbDist(vx, vy, bbox) < slotClearance + effectiveViaRadiusMil)) return false;
     if (
       vx - effectiveViaRadiusMil < outline.minX + effectiveEdgeMarginMil ||
       vx + effectiveViaRadiusMil > outline.maxX - effectiveEdgeMarginMil ||
@@ -495,6 +508,7 @@ export function autoRoutePcbGeometry(
     y2: number
   ): boolean => {
     const hw = widthMil / 2;
+    if (slots.some(({ bbox }) => segmentToAabbDist(x1, y1, x2, y2, bbox) < slotClearance + hw)) return false;
     if (
       Math.min(x1, x2) - hw < outline.minX + effectiveEdgeMarginMil - 0.5 ||
       Math.max(x1, x2) + hw > outline.maxX - effectiveEdgeMarginMil + 0.5 ||
@@ -712,6 +726,13 @@ export function autoRoutePcbGeometry(
         }
       }
     };
+
+    for (const { bbox } of slots) {
+      const { minX, minY, maxX, maxY } = bbox;
+      markRect(0, minX, minY, maxX, maxY, slotClearance + hw, blocked, false);
+      markRect(1, minX, minY, maxX, maxY, slotClearance + hw, blocked, false);
+      markRect(0, minX, minY, maxX, maxY, slotClearance + effectiveViaRadiusMil, viaBlocked, true);
+    }
 
     // 1. 焊盘阻塞（异网阻走线与过孔；同网通孔阻过孔钻孔净距；同网普通 SMD 阻盘中孔）
     for (const fp of allPads) {
@@ -1121,7 +1142,7 @@ export function autoRoutePcbGeometry(
             ? [24, 20, 14, 10, 8, 6.5]
             : [10, 8, 6.5];
       }
-      const edges = buildPadMstEdges(pads);
+      const edges = buildPadMstEdges(pads, existingGroups);
       let allEdgesRouted = true;
 
       for (const [u, v] of edges) {
@@ -1286,6 +1307,7 @@ export function autoRoutePcbGeometry(
   // 同网完全重合过孔去重（保留精确复用，避免重复创建同点过孔）
   const dedupVias: RoutedVia[] = [];
   for (const v of newVias) {
+    if (isRouteViaPresent(v, pcb.vias)) continue;
     const dup = dedupVias.some(
       (ev) => ev.net === v.net && Math.hypot(ev.xMil - v.xMil, ev.yMil - v.yMil) <= 0.5
     );
@@ -1294,7 +1316,7 @@ export function autoRoutePcbGeometry(
 
   return {
     ok: passResult.unroutedNets.length === 0,
-    tracks: dedupOverlappingSameNet(newTracks),
+    tracks: dedupOverlappingSameNet(newTracks).flatMap((track) => uncoveredRouteSegments(track, pcb.tracks)),
     vias: dedupVias,
     routedNets: passResult.routedNets,
     unroutedNets: passResult.unroutedNets,

@@ -1,5 +1,5 @@
 # LinEDA - DeepSeek V4.1 Flash (1M 上下文) + 全套 EDA 插件 Web 工作台配置（独立 LinCode 宿主）
-# 运行方式：node --env-file=.env dist/bin/lineda.js --config configs/eda-deepseek-web.yaml
+# 运行方式：node dist/bin/lineda.js --config configs/eda-deepseek-web.yaml
 # 产品默认：defaultMode=build、defaultPermission=auto-safe（自动审批；高危命令与保护路径仍拦截）、protectedSourceDirs、会话路径 .lineda/sessions。
 # updater 插件不装配：LinCode 自更新不适用于应用包形态，依赖更新检查由 LinEDA 入口实现。
 plugins:
@@ -59,7 +59,7 @@ plugins:
         - eda_skill_check
       additionalBuildTools:
         - eda_project_build
-        - eda_project_patch
+        - eda_project_retry_publish
         - eda_cli_open_preview
         - eda_cli_invoke
         - eda_cli_mode
@@ -76,17 +76,13 @@ plugins:
         - eda_pcb_transaction
         - eda_pcb_import_exchange
         - eda_export_mfg
-        - eda_skill_run
   - id: tools
     config:
-      toolTimeoutMs: 240000
+      toolTimeoutMs: 300000
   - id: sandbox-local
   - id: tool-files-read
   - id: tool-document
-  - id: tool-files-edit
-  - id: tool-files-write
   - id: tool-code-search
-  - id: tool-shell
   - id: tool-question
   - id: eda-eprj3
     packageName: lineda

@@ -8,7 +8,7 @@
  * - 斜杠命令：`/eda-doctor`
  */
 
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import {
   CommandRegistryKey,
   definePlugin,
@@ -19,6 +19,7 @@ import {
 import { JlcCliServiceKey, type JlcCliService } from "../contracts/eda.ts";
 import { createJlcCliService } from "../cli/session-pool.ts";
 import type { CliProcessRunner } from "../cli/locator.ts";
+import { loadEprj3Project } from "../eprj3/project-loader.ts";
 
 export interface EdaCliPluginConfig {
   readonly rootDir: string;
@@ -453,6 +454,11 @@ export function createEdaCliPlugin(): PluginDefinition<EdaCliPluginConfig> {
                   type: "string",
                   description: "可选：要打开的 .eprj3 工程目录；省略时打开空无头会话"
                 },
+                document: {
+                  type: "string",
+                  enum: ["pcb", "schematic"],
+                  description: "可选：运行脚本前打开并等待唯一的 PCB 或原理图图页。需指定 projectDir。多文档工程请在脚本中按 UUID 打开目标图页"
+                },
                 code: {
                   type: "string",
                   description: "要在客户端命令空间执行的异步 JS 脚本主体（可直接访问 eda.* 与 __CLI__.args）"
@@ -479,18 +485,72 @@ export function createEdaCliPlugin(): PluginDefinition<EdaCliPluginConfig> {
                   ? args["projectDir"].trim()
                   : undefined;
               const invokeArgs = isRecord(args["args"]) ? args["args"] : undefined;
+              const document = args["document"];
+              if (document !== undefined && document !== "pcb" && document !== "schematic") {
+                throw new Error("document 必须是 pcb 或 schematic");
+              }
+              if (document && !projectDir) throw new Error("document 需要指定 projectDir");
               const timeoutMs =
                 typeof args["timeoutMs"] === "number" && Number.isFinite(args["timeoutMs"])
                   ? args["timeoutMs"]
                   : undefined;
 
-              const result = await cli.withHeadlessSession(projectDir, (session) =>
-                cli.invokeSession(session.sessionId, code, {
+              signal?.throwIfAborted();
+              const result = await cli.withHeadlessSession(projectDir, async (session) => {
+                signal?.throwIfAborted();
+                const target = session.projectDir
+                  ? await loadEprj3Project(config.rootDir, dirname(session.projectDir))
+                  : undefined;
+                const targetIds = [
+                  ...(target?.pcbs.map((pcb) => pcb.mainDoc.uuid) ?? []),
+                  ...(target?.sheets.map((page) => page.mainDoc.uuid) ?? [])
+                ].filter(Boolean);
+                const projectPrelude = projectDir ? `{
+  const project = eda.dmt_Project;
+  const targetIds = ${JSON.stringify(targetIds)};
+  const deadline = Date.now() + 12000;
+  let ready = false;
+  do {
+    const current = await project.getCurrentProjectInfo?.().catch(() => undefined);
+    const waitOk = await project.waitForReady(current?.uuid, 1000).catch(() => false);
+    if (targetIds.length === 0) {
+      ready = waitOk;
+    } else {
+      const [pcbs, pages] = await Promise.all([
+        eda.dmt_Pcb?.getAllPcbsInfo().catch(() => []),
+        eda.dmt_Schematic?.getAllSchematicPagesInfo().catch(() => [])
+      ]);
+      const activeIds = new Set([...(pcbs ?? []), ...(pages ?? [])].map((doc) => doc.uuid));
+      ready = targetIds.every((uuid) => activeIds.has(uuid));
+    }
+    if (!ready) await new Promise((resume) => setTimeout(resume, 200));
+  } while (!ready && Date.now() < deadline);
+  if (!ready) {
+    throw new Error("目标工程未就绪或当前会话文档 UUID 不匹配，脚本未执行");
+  }
+}` : "";
+                const documentPrelude = document ? `{
+  const docs = await ${document === "pcb"
+    ? "eda.dmt_Pcb.getAllPcbsInfo()" : "eda.dmt_Schematic.getAllSchematicPagesInfo()"};
+  if (docs?.length !== 1 || !docs[0].uuid) {
+    throw new Error("需要唯一的目标文档。请在脚本中按 UUID 打开指定文档");
+  }
+  const allowed = ${JSON.stringify(targetIds)};
+  if (allowed.length && !allowed.includes(docs[0].uuid)) {
+    throw new Error("当前文档 UUID 与目标工程不匹配，脚本未执行");
+  }
+  const editor = eda.dmt_EditorControl;
+  const tabId = await editor.openDocument(docs[0].uuid);
+  if (!tabId || !await editor.waitForDocumentReady(tabId, 15000)) {
+    throw new Error("目标文档未就绪，脚本未执行");
+  }
+}` : "";
+                return cli.invokeSession(session.sessionId, `${projectPrelude}\n${documentPrelude}\n${code}`, {
                   ...(invokeArgs ? { args: invokeArgs } : {}),
                   ...(timeoutMs !== undefined ? { timeoutMs } : {}),
                   ...(signal ? { signal } : {})
-                })
-              );
+                });
+              });
               return JSON.stringify(result, null, 2);
             }
           })

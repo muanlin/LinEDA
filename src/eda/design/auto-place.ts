@@ -522,7 +522,12 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
         if (!peer || peer === excludeRef) continue;
         const anchor = placedMap.get(peer);
         if (!anchor) continue;
-        const distance = Math.hypot(origin.xMil - anchor.xMil, origin.yMil - anchor.yMil);
+        const forward = constraint.ref === comp.ref;
+        const pin = forward ? constraint.pin : constraint.nearPin;
+        const peerPin = forward ? constraint.nearPin : constraint.pin;
+        const a = pin ? candPads.find((pad) => pad.padNumber === pin) : { x: origin.xMil, y: origin.yMil };
+        const b = peerPin ? anchor.pads.find((pad) => pad.padNumber === peerPin) : { x: anchor.xMil, y: anchor.yMil };
+        const distance = a && b ? Math.hypot(a.x - b.x, a.y - b.y) : Number.POSITIVE_INFINITY;
         score += Math.max(0, distance - constraint.maxDistanceMil) * 200;
       }
 
@@ -850,11 +855,14 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
       }
     }
 
-    const deficit = proximity.reduce((sum, { ref, nearRef, maxDistanceMil }) => {
+    const deficit = proximity.reduce((sum, { ref, nearRef, maxDistanceMil, pin, nearPin }) => {
       const a = placedMap.get(ref);
       const b = placedMap.get(nearRef);
-      return a && b ? sum + Math.max(0, Math.hypot(a.xMil - b.xMil, a.yMil - b.yMil) - maxDistanceMil) :
-        Number.POSITIVE_INFINITY;
+      if (!a || !b) return Number.POSITIVE_INFINITY;
+      const pointA = pin ? a.pads.find((pad) => pad.padNumber === pin) : { x: a.xMil, y: a.yMil };
+      const pointB = nearPin ? b.pads.find((pad) => pad.padNumber === nearPin) : { x: b.xMil, y: b.yMil };
+      return pointA && pointB ? sum + Math.max(0, Math.hypot(pointA.x - pointB.x, pointA.y - pointB.y) - maxDistanceMil)
+        : Number.POSITIVE_INFINITY;
     }, 0);
     if (bestPlacements && deficit >= bestProximityDeficit) continue;
     bestProximityDeficit = deficit;

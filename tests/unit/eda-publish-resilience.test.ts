@@ -11,10 +11,13 @@
  * 全部磁盘写入使用 os.tmpdir() 下 mkdtemp 临时目录并在 finally 清理；不联网、不依赖客户端。
  */
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { ToolExecutorKey } from "lincode/sdk";
 import type { DesignSpec } from "../../src/eda/contracts/eda.ts";
 import type { CliProcessRunner } from "../../src/eda/cli/locator.ts";
 import { createJlcCliService } from "../../src/eda/cli/session-pool.ts";
@@ -24,8 +27,11 @@ import {
   isOfflineDraft,
   markOfflineDraft
 } from "../../src/eda/eprj3/offline-draft.ts";
-import { renameResilient } from "../../src/eda/eprj3/project-write.ts";
+import { buildClientSkeletonProject } from "../../src/eda/design/project-builder.ts";
+import { publishEprj3Build, renameResilient } from "../../src/eda/eprj3/project-write.ts";
 import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
+import edaEprj3Plugin from "../../src/eda/plugins/eprj3.ts";
+import { startEdaTestRuntime } from "../helpers/eda-runtime.ts";
 
 function lockedError(code: string): Error {
   return Object.assign(new Error(`rename locked: ${code}`), { code });
@@ -155,6 +161,125 @@ test("renameResilient: 目标路径已存在时不重试立即失败", async () 
       /rename locked/
     );
     assert.equal(calls, 1);
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+async function holdWindowsFileLock(file: string): Promise<() => Promise<void>> {
+  const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", [
+    "$ErrorActionPreference = 'Stop'",
+    "$handle = [IO.File]::Open($env:LINEDA_LOCK_FIXTURE, 'Open', 'Read', 'ReadWrite')",
+    "try { [Console]::WriteLine('ready'); $null = [Console]::ReadLine() } finally { $handle.Dispose() }"
+  ].join("\n")], {
+    windowsHide: true,
+    env: { ...process.env, LINEDA_LOCK_FIXTURE: file }
+  });
+  const closed = once(child, "close");
+  try {
+    const ready = await Promise.race([
+      once(child.stdout, "data").then(([message]) => String(message)),
+      closed.then(([code]) => `lock helper exited: ${String(code)}`)
+    ]);
+    assert.match(ready, /ready/);
+  } catch (err: unknown) {
+    child.kill();
+    throw err;
+  }
+  return async () => {
+    child.stdin.end("\n");
+    const [code] = await closed;
+    assert.equal(code, 0);
+  };
+}
+
+test("Windows: 真实文件锁下保留原工程和暂存成果，释放目标锁后仅重试发布", {
+  skip: process.platform !== "win32",
+  timeout: 45_000
+}, async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "lineda-publish-lock-"));
+  let releaseOriginal: (() => Promise<void>) | undefined;
+  let releaseCandidate: (() => Promise<void>) | undefined;
+  let stageDir: string | undefined;
+  let builds = 0;
+  try {
+    const spec = createGuardTestDesignSpec();
+    const old = await buildClientSkeletonProject(workspace, spec, { projectDir: "live" });
+    const oldPcb = join(old.projectDir, "pcb", "PowerBoard.epcb2");
+    const oldSheet = join(old.projectDir, "sch", "PowerMain", "P1.esch2");
+    const original = await Promise.all([old.manifestPath, oldSheet, oldPcb].map((file) => readFile(file)));
+    await writeFile(join(old.projectDir, "notes.txt"), "keep");
+    await markOfflineDraft(old.projectDir, "old draft");
+    releaseOriginal = await holdWindowsFileLock(oldPcb);
+
+    await assert.rejects(publishEprj3Build(workspace, "live", true, async (candidate) => {
+      builds += 1;
+      await buildClientSkeletonProject(workspace, { ...spec, projectName: "Verified" }, { projectDir: candidate });
+      releaseCandidate = await holdWindowsFileLock(join(candidate, "sch", "PowerMain", "P1.esch2"));
+      // 旧发布方式直接移动客户端目录，会命中真实 Windows 共享锁。
+      await assert.rejects(rename(join(candidate, "sch"), join(workspace, "old-publish-path")), { code: "EPERM" });
+    }, true), (err: unknown) => {
+      assert.ok(err instanceof Error && "stageDir" in err && typeof err.stageDir === "string");
+      assert.match(err.message, /EPERM.*eda_project_retry_publish/);
+      stageDir = err.stageDir;
+      return true;
+    });
+    assert.ok(stageDir);
+    assert.deepEqual(await Promise.all([old.manifestPath, oldSheet, oldPcb].map((file) => readFile(file))), original);
+    assert.equal(isOfflineDraft(old.projectDir), true);
+    const stagedSheet = await readFile(join(stageDir, "project", "sch", "PowerMain", "P1.esch2"));
+    await stat(join(stageDir, "project", "Verified.eprj3"));
+
+    await releaseOriginal();
+    releaseOriginal = undefined;
+    // 通过正式模型工具重试，宿主没有 CLI 或上一次构建的进程状态。
+    const runtime = await startEdaTestRuntime(workspace, [
+      { id: "mode-manager", config: { defaultMode: "build", defaultPermission: "allow-all" } },
+      { id: "policy-mode", config: { rootDir: workspace, requireApprovalInBuild: false } },
+      { id: "tools" }
+    ], [{ plugin: edaEprj3Plugin, config: { rootDir: workspace } }]);
+    try {
+      const result = await runtime.getService(ToolExecutorKey).execute({
+        id: "retry-publication",
+        name: "eda_project_retry_publish",
+        rawArguments: JSON.stringify({ stageDir })
+      });
+      assert.equal(result.ok, true, result.output);
+      assert.match(result.output, /"projectName":"Verified"/);
+    } finally {
+      await runtime.shutdown();
+    }
+    assert.equal(builds, 1);
+    assert.deepEqual(await readFile(oldSheet), stagedSheet);
+    assert.equal(await readFile(join(old.projectDir, "notes.txt"), "utf-8"), "keep");
+    assert.equal(isOfflineDraft(old.projectDir), false);
+    await assert.rejects(stat(old.manifestPath), { code: "ENOENT" });
+  } finally {
+    await Promise.allSettled([releaseOriginal?.(), releaseCandidate?.()]);
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test("发布重试拒绝覆盖在暂存期间被用户修改的目标", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "lineda-retry-changed-"));
+  try {
+    const spec = createGuardTestDesignSpec();
+    const old = await buildClientSkeletonProject(workspace, spec, { projectDir: "live" });
+    let stageDir: string | undefined;
+    await assert.rejects(publishEprj3Build(workspace, "live", true, async (candidate) => {
+      await buildClientSkeletonProject(workspace, { ...spec, projectName: "Verified" }, { projectDir: candidate });
+      await writeFile(old.manifestPath, "changed by user");
+    }, true), (err: unknown) => {
+      assert.ok(err instanceof Error && "stageDir" in err && typeof err.stageDir === "string");
+      stageDir = err.stageDir;
+      return true;
+    });
+    assert.ok(stageDir);
+    await assert.rejects(createEprj3EngineService(workspace).retryPublish(stageDir), /等待重试期间已改变/);
+    assert.equal(await readFile(old.manifestPath, "utf-8"), "changed by user");
+    await stat(join(stageDir, "project", "Verified.eprj3"));
+    await writeFile(join(stageDir, "project", "Verified.eprj3"), "changed after validation");
+    await assert.rejects(createEprj3EngineService(workspace).retryPublish(stageDir), /暂存工程内容已改变/);
   } finally {
     await rm(workspace, { recursive: true, force: true });
   }

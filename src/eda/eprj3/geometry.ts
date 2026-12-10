@@ -504,6 +504,46 @@ function extractFootprintPads(
   return { pads, bbox: computeBBox(cornerPoints, origin) };
 }
 
+function extractSlots(
+  doc: V3DocumentBlock,
+  projectPoint: (x: number, y: number) => PcbPoint,
+  componentId = ""
+): NonNullable<Eprj3PcbGeometry["slots"]> {
+  const slots: { id: string; bbox: BoundingBox2D }[] = [];
+  for (const rec of doc.activeList) {
+    if (rec.body["layerId"] !== 12 || (rec.type !== "FILL" && rec.type !== "POLY")) continue;
+    const rawPath = rec.body["path"];
+    if (!Array.isArray(rawPath)) continue;
+    const paths = Array.isArray(rawPath[0]) ? rawPath : [rawPath];
+    for (const [index, path] of paths.entries()) {
+      if (!Array.isArray(path)) continue;
+      const [kind, x, y, width, height] = path;
+      const id = `${componentId ? componentId + ":" : ""}${rec.id}:${index}`;
+      if (typeof kind === "number" && path.every((value) => typeof value === "number" || value === "L")) {
+        const coords = path.filter((value): value is number => typeof value === "number");
+        const points: PcbPoint[] = [];
+        for (let i = 0; i + 1 < coords.length; i += 2) points.push(projectPoint(coords[i]!, coords[i + 1]!));
+        if (points.length >= 3) slots.push({ id, bbox: computeBBox(points) });
+        continue;
+      }
+      if (typeof x !== "number" || typeof y !== "number" || typeof width !== "number" || width <= 0) continue;
+      if (kind === "CIRCLE") {
+        const center = projectPoint(x, y);
+        slots.push({ id, bbox: computeBBox([
+          { x: center.x - width, y: center.y - width },
+          { x: center.x + width, y: center.y + width }
+        ]) });
+      } else if (kind === "R" && typeof height === "number" && height > 0) {
+        slots.push({ id, bbox: computeBBox([
+          projectPoint(x, y), projectPoint(x + width, y),
+          projectPoint(x, y - height), projectPoint(x + width, y - height)
+        ]) });
+      }
+    }
+  }
+  return slots;
+}
+
 function extractPcbGeometry(pcb: LoadedPcbFile): Eprj3PcbGeometry {
   const attrIndex = buildAttrIndex(pcb.mainDoc);
   const padNetIndex = buildPadNetIndex(pcb);
@@ -511,6 +551,7 @@ function extractPcbGeometry(pcb: LoadedPcbFile): Eprj3PcbGeometry {
   const tracks: Eprj3PcbTrackGeometry[] = [];
   const vias: Eprj3PcbViaGeometry[] = [];
   const warnings: string[] = [];
+  const slots = [...extractSlots(pcb.mainDoc, pcbPoint)];
   let hasBottomLayerComponents = false;
 
   for (const rec of pcb.mainDoc.activeList) {
@@ -532,6 +573,8 @@ function extractPcbGeometry(pcb: LoadedPcbFile): Eprj3PcbGeometry {
         getAttrString(attrIndex, rec.id, "Footprint") ??
         parseUuidFromAttrsJson(rec.body["attrs"], "FootprintName");
       const fpDoc = footprintUuid !== "" ? pcb.embeddedDocsByUuid.get(footprintUuid) : undefined;
+      if (fpDoc) slots.push(...extractSlots(fpDoc,
+        (x, y) => footprintPadToPcb(origin, pcbPoint(x, y), angle, layerId), rec.id));
       const fpMeta = fpDoc?.activeRecords.get("META")?.body;
       const footprintName =
         typeof fpMeta?.["title"] === "string"
@@ -562,7 +605,7 @@ function extractPcbGeometry(pcb: LoadedPcbFile): Eprj3PcbGeometry {
       });
     } else if (rec.type === "LINE") {
       const layerId = asFiniteNumber(rec.body["layerId"]);
-      if (layerId !== 1 && layerId !== 2) continue;
+      if (layerId !== 1 && layerId !== 2 && (layerId < 15 || layerId > 46)) continue;
       tracks.push({
         recordId: rec.id,
         netName: typeof rec.body["netName"] === "string" ? rec.body["netName"] : "",
@@ -598,6 +641,7 @@ function extractPcbGeometry(pcb: LoadedPcbFile): Eprj3PcbGeometry {
     components,
     tracks,
     vias,
+    ...(slots.length ? { slots } : {}),
     hasBottomLayerComponents,
     warnings
   };

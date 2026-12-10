@@ -48,7 +48,7 @@ plugins:
         - eda_skill_check
       additionalBuildTools:
         - eda_project_build
-        - eda_project_patch
+        - eda_project_retry_publish
         - eda_cli_open_preview
         - eda_cli_invoke
         - eda_cli_mode
@@ -65,10 +65,9 @@ plugins:
         - eda_pcb_transaction
         - eda_pcb_import_exchange
         - eda_export_mfg
-        - eda_skill_run
   - id: tools
     config:
-      toolTimeoutMs: 240000
+      toolTimeoutMs: 300000
   - id: tool-document
   - id: eda-cli
     packageName: lineda

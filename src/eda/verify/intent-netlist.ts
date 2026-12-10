@@ -26,6 +26,7 @@ import type {
   Eprj3SchComponentGeometry
 } from "../contracts/eda.ts";
 import { parseEngineeringValue } from "../design/spec-validator.ts";
+import { checkTp4056xCharging, findProgrammingOhms, TP4056X_DATASHEET } from "../design/battery-charging.ts";
 import { roundCoord } from "../eprj3/units.ts";
 import type { ExtractedSchNetlist } from "./erc-lint.ts";
 
@@ -222,6 +223,19 @@ export function runDesignIntentGate(
   }
 
   const specCompMap = new Map((spec?.components ?? []).map((c) => [c.ref, c]));
+  const resistors = [...schCompMap].filter(([ref]) => /^R\d/i.test(ref))
+    .map(([ref, comp]) => ({ ref, value: comp.value }));
+  for (const [ref, component] of schCompMap) {
+    const design = specCompMap.get(ref);
+    const issue = checkTp4056xCharging(ref,
+      [component.deviceName, component.value, pcbCompMap.get(ref)?.value ?? "", design?.device ?? ""],
+      design?.lcsc, spec?.batteryCharging,
+      spec?.batteryCharging?.chargerRef === ref ? findProgrammingOhms(ref, schNetlist.pinToNet, resistors) : undefined);
+    if (issue) findings.push({
+      gate: "intent", code: "I011", severity: "warning", message: issue, objects: [ref],
+      fixHint: `复核实际器件订货型号、电芯额定充电电压和输入预算：${TP4056X_DATASHEET}`
+    });
+  }
 
   const getCompValue = (ref: string): string =>
     specCompMap.get(ref)?.value ?? schCompMap.get(ref)?.value ?? "";

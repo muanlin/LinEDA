@@ -6,11 +6,12 @@
  */
 
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 import {
   CommandRegistryKey,
   definePlugin,
@@ -48,6 +49,7 @@ interface MockCliState {
   closedSessionIds: string[];
   remoteSessions: JlcCliRemoteSession[];
   lastCodeFilePath?: string | undefined;
+  runScript?: ((code: string) => Promise<unknown>) | undefined;
   invocations: { readonly args: readonly string[] }[];
 }
 
@@ -148,6 +150,14 @@ function createMockCliRunner(initial?: Partial<MockCliState>): {
         const cfIdx = args.indexOf("--code-file");
         if (cfIdx >= 0) {
           state.lastCodeFilePath = args[cfIdx + 1];
+        }
+        if (state.runScript && state.lastCodeFilePath) {
+          try {
+            const value = await state.runScript(readFileSync(state.lastCodeFilePath, "utf8"));
+            return { exitCode: 0, stdout: JSON.stringify({ ok: true, value }), stderr: "" };
+          } catch (error: unknown) {
+            return { exitCode: 0, stdout: JSON.stringify({ ok: false, error: { code: "MOCK_SCRIPT", message: String(error) } }), stderr: "" };
+          }
         }
         const aIdx = args.indexOf("--args");
         const parsedArgs: Record<string, unknown> =
@@ -527,6 +537,45 @@ test("Phase 3: 嘉立创EDA CLI 桥接、版本门禁、会话零泄漏与官方
       });
       assert.equal(invokeAllowed.ok, true);
       assert.match(invokeAllowed.output, /"ping": true/);
+
+      const manifest = join(workDir, "ready-board", "ready-board.eprj3");
+      await mkdir(join(workDir, "ready-board", "pcb"), { recursive: true });
+      await writeFile(manifest, "{}");
+      await writeFile(join(workDir, "ready-board", "pcb", "PCB1.epcb2"),
+        '{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"pcb-1"}|\n');
+      for (const ready of [true, false]) {
+        const events: string[] = [];
+        let time = 0;
+        mock.state.runScript = async (code) => runInNewContext(`(async () => {\n${code}\n})()`, {
+          ran: () => { events.push("user-script"); return "pcb-ready"; },
+          Date: { now: () => time },
+          setTimeout: (resume: () => void) => { time += 12_000; resume(); },
+          eda: {
+            dmt_Project: {
+              getCurrentProjectInfo: async () => ({ uuid: "active-project" }),
+              waitForReady: async (uuid: string, timeout: number) => {
+                assert.equal(uuid, "active-project");
+                assert.equal(timeout, 1000);
+                events.push("project");
+                return false;
+              }
+            },
+            dmt_Pcb: { getAllPcbsInfo: async () => [{ uuid: ready ? "pcb-1" : "wrong-pcb" }] },
+            dmt_EditorControl: {
+              openDocument: async () => { events.push("open"); return "tab-1"; },
+              waitForDocumentReady: async () => { events.push("document"); return true; }
+            }
+          }
+        });
+        const result = await executor.execute({
+          id: "invoke-project-ready",
+          name: "eda_cli_invoke",
+          rawArguments: JSON.stringify({ projectDir: "ready-board", document: "pcb", code: "return ran();" })
+        });
+        assert.deepEqual(events, ready ? ["project", "open", "document", "user-script"] : ["project"]);
+        assert.match(result.output, ready ? /pcb-ready/ : /目标工程未就绪/);
+      }
+      mock.state.runScript = undefined;
 
       // /eda-doctor 斜杠命令执行验证
       const logs: string[] = [];

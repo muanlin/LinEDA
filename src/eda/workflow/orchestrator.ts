@@ -27,8 +27,10 @@ export async function routeAndReviewDesign(
   manufacture: EdaManufactureService,
   projectDir: string,
   trackRules: readonly EdaPcbTrackRuleSpec[],
-  clearanceMil?: number
+  clearanceMil?: number,
+  signal?: AbortSignal
 ) {
+  signal?.throwIfAborted();
   const before = await eprj3.queryGeometry(projectDir);
   if (before.pcbs.length !== 1 || !before.pcbs[0]) {
     return { ok: false, stage: "board", message: "规则布线工作流需要恰好一张 PCB" };
@@ -38,6 +40,7 @@ export async function routeAndReviewDesign(
   ));
   const unknown = trackRules.flatMap((rule) => rule.nets.filter((net) => !knownNets.has(net)));
   if (unknown.length) return { ok: false, stage: "rules", unknown };
+  signal?.throwIfAborted();
   const rules = await manufacture.managePcbRules(projectDir, {
     action: "configure", trackRules, ...(clearanceMil !== undefined ? { clearanceMil } : {})
   });
@@ -45,10 +48,20 @@ export async function routeAndReviewDesign(
     return { ok: false, stage: "rules", rules, next: "核对客户端实际应用的网络类规则" };
   }
   const route = await manufacture.runClientAutoRoute(projectDir, {
-    strategy: "netclass_astar", save: true, clearExisting: false
+    strategy: "netclass_astar", save: true, clearExisting: false, signal
   });
+  signal?.throwIfAborted();
+  if (route.persistence === "pending") {
+    return {
+      ok: false, stage: "routing", route,
+      next: "先用 eda_pcb_autoroute(verifyOnly=true) 核对落盘。确认已提交但仅部分落盘时，用 resumePending=true 从当前磁盘增量补线"
+    };
+  }
   if (!route.saved && !route.ok) {
-    return { ok: false, stage: "routing", route, next: "查看未布通网络及端点，调整局部布局后再试" };
+    return {
+      ok: false, stage: "routing", route,
+      next: route.unroutedNets?.length ? "查看未布通网络及端点，调整局部布局后再试" : route.message
+    };
   }
   const pcb = (await eprj3.queryGeometry(projectDir)).pcbs[0];
   const widths = trackRules.flatMap((rule) => rule.nets.map((net) => {
@@ -64,11 +77,13 @@ export async function routeAndReviewDesign(
       ok: narrowest !== undefined && narrowest.width + 0.0001 >= rule.minMil
     };
   }));
-  const parts = new Map(pcb?.components.map((part) => [part.designator, part.origin]));
+  const parts = new Map(pcb?.components.map((part) => [part.designator, part]));
   const placement = eprj3.getCachedDesignSpec?.(projectDir)?.pcb?.autoPlace;
   const proximity = typeof placement === "object" ? (placement.proximity ?? []).map((intent) => {
-    const a = parts.get(intent.ref);
-    const b = parts.get(intent.nearRef);
+    const first = parts.get(intent.ref);
+    const second = parts.get(intent.nearRef);
+    const a = intent.pin ? first?.pads.find((pad) => pad.number === intent.pin)?.pcbAt : first?.origin;
+    const b = intent.nearPin ? second?.pads.find((pad) => pad.number === intent.nearPin)?.pcbAt : second?.origin;
     const actualMil = a && b ? Math.hypot(a.x - b.x, a.y - b.y) : undefined;
     return { ...intent, actualMil, ok: actualMil !== undefined && actualMil <= intent.maxDistanceMil };
   }) : [];
@@ -100,7 +115,7 @@ export function buildHardwareRolePrompt(role: EdaWorkflowRole, taskContext: stri
         "你当前扮演【资深原理图硬件工程师】角色。",
         "硬性规范：",
         "1. 【先选型核库再设计】全部 BOM 器件必须先用 eda_lib_search(queries=[...], preferredFootprint=...) 一次性批量在嘉立创系统库与立创商城检索，再用 eda_lib_resolve(items=[...]) 一次性批量拉取官方真实引脚、封装名、footprintSizeMm 与 description（核对同步 vs 异步拓扑——如 TPS54202/TPS54302 为同步降压内置下管，无需额外续流肖特基二极管，确认 Vref、耐压/电流余量与封装大小），严禁凭记忆猜脚位或跳过库校验。",
-        "2. 启用 sch.autoWire: true 与 eda_project_build(mode='auto') 官方两阶段实例化；所有元件置于 A4 安全区 x∈[100, 1060], y∈[230, 740]（严格避开右下角标题栏 y<=200），按「左输入端子/滤波 → 中主控 IC → 右水平功率电感/输出滤波/反馈分压/输出端子」紧凑从左到右排布；并联电容水平间距 >= 75、主控周边留白 >= 150；功率电感水平、去耦电容与分压电阻竖直；value 统一写简洁工程值（如 10uH/3A、100k、100nF）。",
+        "2. 启用 sch.autoWire: true 与 eda_project_build(mode='client') 官方两阶段实例化；所有元件置于 A4 安全区 x∈[100, 1060], y∈[230, 740]（严格避开右下角标题栏 y<=200），按「左输入端子/滤波 → 中主控 IC → 右水平功率电感/输出滤波/反馈分压/输出端子」紧凑从左到右排布；并联电容水平间距 >= 75、主控周边留白 >= 150；功率电感水平、去耦电容与分压电阻竖直；value 统一写简洁工程值（如 10uH/3A、100k、100nF）。",
         "3. 显式落实硬件暗知识（如异步 Buck 配肖特基续流二极管 K→SW、A→GND；USB-C CC1/CC2 独立 5.1kΩ 下拉；NC 引脚不得连线；FB 分压按真实 Vref 核算）。",
         "4. 先跑 eda_design_plan 预检，构建后直接跑 eda_verify_all（自动复用缓存的 DesignSpec，无需重复传参）、eda_client_drc 与 eda_render_screenshot 视觉自检清零问题。",
         "",
@@ -114,7 +129,7 @@ export function buildHardwareRolePrompt(role: EdaWorkflowRole, taskContext: stri
         "你当前扮演【资深 PCB Layout 工程师】角色。",
         "硬性规范：",
         "1. 采用连通性驱动与功能分区短走线布局：输入接口靠左板边、输出接口靠右板边、主控居中偏左；热回路器件（Cin 紧靠 IC.VIN、L1 紧靠 IC.SW、Cboot 紧靠 BOOT/SW、Cout 紧靠 L1.VOUT）紧贴对应焊盘，敏感 FB 分压贴近 IC.FB 且远离 SW 噪声节点，严禁机械顺序排成一排。",
-        "2. 严格区分原理图（10 mil）与 PCB（mil）尺度；局部调整已有工程时优先用 eda_project_patch 增量修改，严禁覆盖锁定器件与既有手工布线。",
+        "2. 严格区分原理图（10 mil）与 PCB（mil）尺度；局部调整使用原理图或 PCB 客户端工具，严禁覆盖锁定器件与既有手工布线。",
         "3. 布线前可调用 eda_pcb_rules(action='configure') 在嘉立创EDA设计规则管理器设定网络类线宽、间距与铺铜连接方式（规则自动同步至 eda_pcb_autoroute）；布线采用规则驱动双层布线（strategy='netclass_astar'），再调用 eda_pcb_pour 按需选择发散花焊盘（spoke）或大电流全连接（direct）完成铺铜重建。",
         "4. 布线完成后必须执行 eda_verify_drc（checkRouted: true，含 D015/D016）、eda_verify_netlist、eda_client_drc(doc='pcb') 与 eda_render_screenshot 复核。",
         "",
@@ -194,6 +209,7 @@ function renderDeliveryMarkdown(report: Omit<EdaDeliveryReport, "markdown">): st
     `# LinEDA 工程验证与交付报告 — ${report.projectName}`,
     "",
     `- **总体结论**：${report.ok ? "已执行的交付校验通过，待复核项见下文" : "交付校验未通过或缺少请求的验证证据"}`,
+    `- **投产状态**：${report.releaseStatus === "blocked" ? "阻塞" : "待人工放行"}`,
     `- **工程目录**：\`${report.projectDir}\``,
     `- **原理图页数**：${report.summary.sheets.length} | **PCB 数量**：${report.summary.pcbs.length}`,
     "",
@@ -260,8 +276,10 @@ export function createEdaWorkflowService(deps: {
 
       const verifiedInClient: string[] = [];
       const pendingChecks = [...(offlineVerify.pendingLocally ?? [])];
+      pendingChecks.push(...offlineVerify.findings.filter((finding) => finding.code === "I011").map((finding) => finding.message));
       let clientSchDrc: EdaClientDrcResult | undefined;
       let clientPcbDrc: EdaClientDrcResult | undefined;
+      let clientDfm: EdaDeliveryReport["clientDfm"];
       let screenshots: readonly EdaScreenshotItem[] | undefined;
       let screenshotsConfirmed = !options?.screenshotOutDir;
 
@@ -287,7 +305,15 @@ export function createEdaWorkflowService(deps: {
         clientSchDrc = await runClientDrc("客户端原理图 DRC", manufacture ? () => manufacture.runClientSchDrc(projectDir) : undefined);
         const checkPcbDrc = manufacture?.runClientPcbDrc?.bind(manufacture);
         clientPcbDrc = await runClientDrc("客户端 PCB DRC", checkPcbDrc ? () => checkPcbDrc(projectDir) : undefined);
+        try {
+          clientDfm = await manufacture?.runClientDfm?.(projectDir);
+          if (clientDfm?.available && clientDfm.ok) verifiedInClient.push("客户端 DFM 通过");
+          else pendingChecks.push(`客户端 DFM：${clientDfm?.message ?? "当前服务无可用结果"}`);
+        } catch (error: unknown) {
+          pendingChecks.push(`客户端 DFM 执行失败（${error instanceof Error ? error.message : String(error)}）`);
+        }
       } else pendingChecks.push("本次未执行客户端原理图及 PCB DRC");
+      pendingChecks.push("人工确认实物插拔与丝印、装配工艺及功能测试；充电设计另需电芯、恒压、终止与温升实测");
 
       if (options?.screenshotOutDir && manufacture) {
         try {
@@ -318,15 +344,18 @@ export function createEdaWorkflowService(deps: {
       }
       const ok = offlineVerify.ok && screenshotsConfirmed && lastManufacturingExport?.ok !== false &&
         missingManufacturing.length === 0 &&
+        (!clientDfm?.available || clientDfm.ok) &&
         (!options?.runClientChecks || (clientSchDrc?.ok === true && clientPcbDrc?.ok === true));
       const baseReport: Omit<EdaDeliveryReport, "markdown"> = {
         ok,
+        releaseStatus: ok ? "review-pending" : "blocked",
         projectName: summary.projectName,
         projectDir: summary.projectDir,
         summary,
         offlineVerify,
         ...(clientSchDrc ? { clientSchDrc } : {}),
         ...(clientPcbDrc ? { clientPcbDrc } : {}),
+        ...(clientDfm ? { clientDfm } : {}),
         ...(screenshots ? { screenshots } : {}),
         ...(lastManufacturingExport ? { lastManufacturingExport } : {}),
         pendingChecks,

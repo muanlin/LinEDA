@@ -21,7 +21,8 @@ import {
   EdaVerifyServiceKey,
   Eprj3EngineServiceKey,
   type EdaDrcRules,
-  type EdaVerifyGate
+  type EdaVerifyGate,
+  type EdaVerifyOptions
 } from "../contracts/eda.ts";
 import { createEdaVerifyService } from "../verify/service.ts";
 
@@ -99,7 +100,8 @@ export function createEdaVerifyPlugin(): PluginDefinition<EdaVerifyPluginConfig>
         projectDir: string,
         gates?: readonly EdaVerifyGate[],
         designSpec?: unknown,
-        drcRules?: EdaDrcRules
+        drcRules?: EdaDrcRules,
+        ncPins?: EdaVerifyOptions["ncPins"]
       ): Promise<string> => {
         // 若调用方未重复传 designSpec，自动复用本次会话 eda_project_build 缓存的 DesignSpec（省去数千 Token 且避免重复粘贴出错）
         const effectiveSpec =
@@ -107,6 +109,7 @@ export function createEdaVerifyPlugin(): PluginDefinition<EdaVerifyPluginConfig>
         const report = await verifyService.verifyProject(projectDir, {
           ...(gates ? { gates } : {}),
           ...(effectiveSpec !== undefined ? { designSpec: effectiveSpec } : {}),
+          ...(ncPins !== undefined ? { ncPins } : {}),
           ...(drcRules ? { drcRules } : {})
         });
         await ctx.emit("eda:verify:completed", {
@@ -167,7 +170,8 @@ export function createEdaVerifyPlugin(): PluginDefinition<EdaVerifyPluginConfig>
             type: "object",
             properties: {
               projectDir: { type: "string", description: "工作区内的 .eprj3 工程目录相对路径" },
-              designSpec: { type: "object", description: "可选：提供 ncPins 声明的 DesignSpec" }
+              designSpec: { type: "object", description: "可选：完整 DesignSpec" },
+              ncPins: { type: "object", description: '可选：按实际位号列出有意悬空的脚号，例如 {"U3":["4"]}，可单独传入' }
             },
             required: ["projectDir"],
             additionalProperties: false
@@ -177,7 +181,21 @@ export function createEdaVerifyPlugin(): PluginDefinition<EdaVerifyPluginConfig>
             if (typeof projectDir !== "string" || projectDir.trim() === "") {
               throw new Error("projectDir 必须是非空字符串");
             }
-            return runAndEmit(projectDir.trim(), ["format", "erc", "lint"], args["designSpec"]);
+            const raw = args["ncPins"];
+            if (raw !== undefined && !isRecord(raw)) throw new Error("ncPins 必须是位号到引脚号数组的对象");
+            const entries: Array<[string, string[]]> = [];
+            for (const [ref, pins] of Object.entries(raw ?? {})) {
+              if (!ref.trim() || !Array.isArray(pins) || !pins.length) {
+                throw new Error(`ncPins.${ref} 需要非空位号与引脚号数组`);
+              }
+              const pinNumbers = pins.map((pin: unknown) => {
+                if (typeof pin !== "string" || !pin.trim()) throw new Error(`ncPins.${ref} 的引脚号必须是非空字符串`);
+                return pin.trim();
+              });
+              entries.push([ref.trim(), pinNumbers]);
+            }
+            return runAndEmit(projectDir.trim(), ["format", "erc", "lint"], args["designSpec"], undefined,
+              raw === undefined ? undefined : Object.fromEntries(entries));
           }
         }),
 
