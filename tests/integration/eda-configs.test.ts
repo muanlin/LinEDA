@@ -242,11 +242,13 @@ for (const expectation of EXPECTATIONS) {
         "缺少 eda-workflow 动态指令贡献"
       );
       assert.match(edaInstructions, /question 工具/);
-      assert.match(edaInstructions, /output\/jlc\/<工程名>/);
+      assert.match(edaInstructions, /output\/<工程名>/);
       assert.match(edaInstructions, /未经用户明确授权不得覆盖/);
       assert.match(edaInstructions, /停止并报告阻塞/);
       assert.match(edaInstructions, /每个引脚只能属于一个网络/);
-      assert.match(edaInstructions, /500mA 不得改成 600mA/);
+      assert.doesNotMatch(edaInstructions, /500mA/);
+      assert.match(edaInstructions, /update_plan/);
+      assert.match(edaInstructions, /暂定假设/);
       assert.match(edaInstructions, /铺铜成功不证明 GND 已连通/);
       assert.match(edaInstructions, /不要重复整板自动布线/);
 
@@ -254,14 +256,19 @@ for (const expectation of EXPECTATIONS) {
       assert.ok(stageTool);
       const research = await stageTool.execute({ stage: "research" });
       assert.equal(typeof research, "string");
-      assert.match(research, /output\/jlc\/<工程名>.*eda_research/);
+      assert.match(research, /output\/<工程名>.*eda_research/);
+      const researchStage = JSON.parse(research) as { stage: string; nextTool: string; nextStage: string; nextWhen: string };
+      assert.equal(researchStage.stage, "research");
+      assert.equal(researchStage.nextTool, "eda_research");
+      assert.equal(researchStage.nextStage, "schematic");
+      assert.match(researchStage.nextWhen, /DesignSpec/);
       if (runtime.hasService(CommandRegistryKey)) {
         const commands = runtime.getService(CommandRegistryKey);
         const newBoard = await commands.executeWithResult("/eda-new 设计一个 5V 转 3.3V 电源", ws, {
           info() {}, warn() {}, error() {}, raw() {}
         });
         assert.equal(newBoard.action, "prompt");
-        assert.match(newBoard.prompt ?? "", /output\/jlc\/<工程名>/);
+        assert.match(newBoard.prompt ?? "", /output\/<工程名>/);
       }
       assert.match(edaInstructions, /不要向用户逐段输出内部推演/);
     } finally {

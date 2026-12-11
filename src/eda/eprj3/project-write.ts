@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { cp, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { resolveSafeExistingPath, resolveSafeWritePath } from "lincode/workspace";
+import { drawingExportDir } from "../shared/project-output.ts";
 import { assertNotOfflineDraft, OFFLINE_DRAFT_MARKER } from "./offline-draft.ts";
 import { loadEprj3Project, type LoadedEprj3Project } from "./project-loader.ts";
 
@@ -169,6 +170,16 @@ async function replaceProjectEntries(
     for (const name of next) {
       await moveProjectEntry(join(source, name), join(projectDir, name));
       published.push(name);
+    }
+    // 原生目录整目录切换，交付物随旧目录备份后再归还。
+    for (const kind of ["sch", "pcb"] as const) {
+      const path = drawingExportDir(kind);
+      const saved = join(backup, path);
+      if (!existsSync(saved)) continue;
+      await cp(saved, join(projectDir, path), {
+        recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true,
+        filter: (entry) => !/\.(?:esch2|ecfg|evar|epcb2)$/iu.test(entry)
+      });
     }
     return await loadEprj3Project(workspaceRoot, projectDir);
   } catch (err: unknown) {

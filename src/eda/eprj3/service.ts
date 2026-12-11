@@ -5,7 +5,7 @@
  * 对外实现 `Eprj3EngineService` 契约，严格遵循 `src/eda/**` 分层边界。
  */
 
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type {
   DesignSpec,
   EdaLibraryDeviceGeometry,
@@ -33,6 +33,7 @@ import {
   planDesignSpec
 } from "../design/project-builder.ts";
 import { validateDesignSpec } from "../design/spec-validator.ts";
+import { newProjectOutputDir, projectOutputDir } from "../shared/project-output.ts";
 import { extractProjectGeometry } from "./geometry.ts";
 import { applyEprj3Patch } from "./patcher.ts";
 import { loadEprj3Project, summarizeLoadedProject } from "./project-loader.ts";
@@ -96,6 +97,10 @@ export function createEprj3EngineService(
       return planDesignSpec(rawSpec);
     },
 
+    resolveReportOutputDir(projectDir, outDir) {
+      return resolveSafeWritePath(workspaceRoot, outDir ?? join(projectOutputDir(workspaceRoot, projectDir), "reports"));
+    },
+
     async buildDesign(
       rawSpec: unknown,
       options: Eprj3BuildOptions
@@ -138,12 +143,17 @@ export function createEprj3EngineService(
 
       const materialized = materializeDesignSpec(injectResolvedGeometry(validated, resolvedByRef));
       const plan = runPrewriteConnectivityGate(materialized, true);
+      const projectDir = options.projectDir === undefined
+        ? await newProjectOutputDir(workspaceRoot, materialized.projectName)
+        : await resolveSafeWritePath(workspaceRoot, options.projectDir);
       if (!plan.ok) {
-        const projectDir = await resolveSafeWritePath(workspaceRoot, options.projectDir);
         return { ok: false, written: false, projectDir, plan };
       }
 
-      const inst = await instantiateDesignInClient({ cli, library, workspaceRoot, spec: materialized, options, resolvedByRef });
+      const inst = await instantiateDesignInClient({
+        cli, library, workspaceRoot, spec: materialized, resolvedByRef,
+        options: { ...options, projectDir, overwrite: options.projectDir !== undefined && options.overwrite === true }
+      });
       if (!inst.ok) throw new ClientInstantiationError(inst.fallbackReason);
       const { loaded } = inst;
       designSpecCache.set(cacheKeyFor(loaded.projectDir), materialized);

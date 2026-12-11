@@ -55,6 +55,7 @@ import {
 import { withProjectWrite } from "../eprj3/project-write.ts";
 import { loadEprj3Project } from "../eprj3/project-loader.ts";
 import { asPcbMil, pcbPoint } from "../eprj3/units.ts";
+import { drawingExportDir, projectOutputDir } from "../shared/project-output.ts";
 import { checkPcbCopperConnectivity, checkTrackViaClearance } from "../verify/local-drc.ts";
 import { renderOfflinePcbPng, renderOfflineSchematicPng } from "./offline-preview.ts";
 
@@ -1993,6 +1994,11 @@ async function publishExportFile(outDir: string, name: string, content: Buffer |
   }
 }
 
+function manufacturingSubdir(kind: string): string {
+  if (kind === "bom" || kind === "ibom") return "bom";
+  return drawingExportDir(kind === "schPdf" || kind === "schSvg" ? "sch" : "pcb");
+}
+
 export function createEdaManufactureService(
   workspaceRoot: string,
   cli: JlcCliService,
@@ -3140,10 +3146,16 @@ export function createEdaManufactureService(
       options: EdaScreenshotOptions
     ): Promise<EdaScreenshotResult> {
       const doc = options.doc ?? "both";
-      const safeOutDir = await resolveSafeWritePath(workspaceRoot, options.outDir);
-      await mkdir(safeOutDir, { recursive: true });
-
       const geom = await eprj3.queryGeometry(projectDir);
+      const safeOutDir = await resolveSafeWritePath(workspaceRoot,
+        options.outDir ?? projectOutputDir(workspaceRoot, projectDir));
+      const screenshotDir = async (kind: EdaScreenshotItem["kind"]): Promise<string> => {
+        const dir = options.outDir !== undefined ? safeOutDir : await resolveSafeWritePath(safeOutDir,
+          drawingExportDir(kind === "sch" ? "sch" : "pcb"));
+        await mkdir(dir, { recursive: true });
+        return dir;
+      };
+      await mkdir(safeOutDir, { recursive: true });
       const schAnchor = geom.sheets
         .map((s) => `${s.sheetName}: ${s.components.filter((c) => c.kind === "component").length} 元件, ${s.wires.length} 导线`)
         .join("; ");
@@ -3180,7 +3192,8 @@ export function createEdaManufactureService(
           const dedupKey = `${kind}:${title}`;
           if (seenKeys.has(dedupKey)) continue;
           const safeName = title.replace(/[^A-Za-z0-9_.-]/g, "_");
-          const filePath = join(safeOutDir, `${kind}_${safeName}.png`);
+          const dir = await screenshotDir(kind);
+          const filePath = await resolveSafeWritePath(dir, `${kind}_${safeName}.png`);
 
           if (typeof item["base64"] === "string" && item["base64"].trim() !== "") {
             const cleanB64 = item["base64"].replace(/^data:image\/\w+;base64,/, "");
@@ -3188,7 +3201,7 @@ export function createEdaManufactureService(
             if (buf.length === 0) continue;
             await writeFile(filePath, buf);
           } else if (typeof item["filePath"] === "string" && item["filePath"].trim() !== "") {
-            const clientFilePath = await resolveSafeExistingPath(safeOutDir, item["filePath"]);
+            const clientFilePath = await resolveSafeExistingPath(dir, item["filePath"]);
             seenKeys.add(dedupKey);
             images.push({
               kind,
@@ -3236,7 +3249,7 @@ export function createEdaManufactureService(
                 const pageRes = await cli.invokeSession(sess.sessionId, CLIENT_SCREENSHOT_SCH_PAGE_SCRIPT, {
                   args: {
                     pageIndex,
-                    outDir: safeOutDir,
+                    outDir: await screenshotDir("sch"),
                     ...(options.region ? { region: options.region } : {})
                   },
                   timeoutMs: 90_000
@@ -3255,7 +3268,7 @@ export function createEdaManufactureService(
             try {
               const pcbRes = await cli.invokeSession(sess.sessionId, CLIENT_SCREENSHOT_PCB_SCRIPT, {
                 args: {
-                  outDir: safeOutDir,
+                  outDir: await screenshotDir("pcb"),
                   ...(options.region ? { region: options.region } : {})
                 },
                 timeoutMs: 90_000
@@ -3316,7 +3329,7 @@ export function createEdaManufactureService(
       if (wantSch && !hasSchImg) {
         for (const sheet of geom.sheets) {
           const safeName = sheet.sheetName.replace(/[^A-Za-z0-9_.-]/g, "_");
-          const filePath = join(safeOutDir, `sch_${safeName}_offline.png`);
+          const filePath = await resolveSafeWritePath(await screenshotDir("sch"), `sch_${safeName}_offline.png`);
           await writeFile(filePath, renderOfflineSchematicPng(sheet));
           images.push({
             kind: "sch",
@@ -3331,7 +3344,7 @@ export function createEdaManufactureService(
       if (wantPcb && !hasPcbImg) {
         for (const pcb of geom.pcbs) {
           const safeName = pcb.pcbName.replace(/[^A-Za-z0-9_.-]/g, "_");
-          const filePath = join(safeOutDir, `pcb_${safeName}_offline.png`);
+          const filePath = await resolveSafeWritePath(await screenshotDir("pcb"), `pcb_${safeName}_offline.png`);
           await writeFile(filePath, renderOfflinePcbPng(pcb));
           images.push({
             kind: "pcb",
@@ -3387,8 +3400,15 @@ export function createEdaManufactureService(
       lastExports.delete(projectKey);
       const fingerprint = await fingerprintProject(projectDir);
 
-      const safeOutDir = await resolveSafeWritePath(workspaceRoot, options.outDir);
+      const safeOutDir = await resolveSafeWritePath(workspaceRoot,
+        options.outDir ?? projectOutputDir(workspaceRoot, projectKey));
       await mkdir(safeOutDir, { recursive: true });
+      const artifactDir = async (kind: string): Promise<string> => {
+        if (options.outDir !== undefined) return safeOutDir;
+        const dir = await resolveSafeWritePath(safeOutDir, manufacturingSubdir(kind));
+        await mkdir(dir, { recursive: true });
+        return dir;
+      };
 
       const exportedFiles: string[] = [];
       const warnings: string[] = [];
@@ -3413,7 +3433,7 @@ export function createEdaManufactureService(
             );
           }
         }
-        exportedFiles.push(await publishExportFile(safeOutDir, "bom_offline_audit.csv", `${bomLines.join("\n")}\n`));
+        exportedFiles.push(await publishExportFile(await artifactDir("bom"), "bom_offline_audit.csv", `${bomLines.join("\n")}\n`));
       }
 
       // 2. 经客户端无头会话触发原生 Gerber / BOM / CPL / SCH PDF / SCH SVG / PCB PDF / 3D STEP / iBOM 导出并将 File 数据解码落盘
@@ -3506,11 +3526,12 @@ export function createEdaManufactureService(
             const content = safeName.toLowerCase().endsWith(".csv") && rawBuf[0] === 0xff && rawBuf[1] === 0xfe
               ? rawBuf.subarray(2).toString("utf16le") : rawBuf;
             try {
-              const path = await resolveSafeWritePath(safeOutDir, safeName);
+              const dir = await artifactDir(key);
+              const path = await resolveSafeWritePath(dir, safeName);
               if (exportedFiles.some((file) => process.platform === "win32" ? file.toLowerCase() === path.toLowerCase() : file === path)) {
                 throw new Error(`导出文件名重复 '${safeName}'`);
               }
-              const publishedPath = await publishExportFile(safeOutDir, safeName, content);
+              const publishedPath = await publishExportFile(dir, safeName, content);
               exportedFiles.push(publishedPath);
               nativeArtifacts[key] = { path: publishedPath, sha256: createHash("sha256").update(content).digest("hex") };
               exportedKinds.add(key);

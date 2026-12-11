@@ -776,7 +776,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               type: "object",
               properties: {
                 projectDir: { type: "string", description: "工作区内的 .eprj3 工程目录相对路径" },
-                outDir: { type: "string", description: "工作区内截图输出目录相对路径" },
+                outDir: { type: "string", description: "可选。省略时按工程归档到 output/<工程名>/sch/exports 或 pcb/exports" },
                 doc: {
                   type: "string",
                   enum: ["sch", "pcb", "both", "pcb_2d", "pcb_3d", "all"],
@@ -800,12 +800,12 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
                   description: "可选：pcb_3d / all 模式下的 3D 视角列表（默认 ['top', 'iso']）"
                 }
               },
-              required: ["projectDir", "outDir"],
+              required: ["projectDir"],
               additionalProperties: false
             },
             execute: async (args) => {
               const projectDir = reqStr(args, "projectDir");
-              const outDir = reqStr(args, "outDir");
+              const outDir = args["outDir"] === undefined ? undefined : reqStr(args, "outDir");
               const docRaw = args["doc"];
               const doc =
                 docRaw === "sch" ||
@@ -878,7 +878,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
             type: "object",
             properties: {
               projectDir: { type: "string", description: "工作区内的 .eprj3 工程目录相对路径" },
-              outDir: { type: "string", description: "工作区内制造文件输出目录相对路径" },
+              outDir: { type: "string", description: "可选。省略时按工程和产物类型归档到 output/<工程名>，指定时集中写入该目录" },
               includeGerber: { type: "boolean", description: "导出原生制板 Gerber 压缩包（默认 true）" },
               includeBom: { type: "boolean", description: "导出原生 BOM + 离线审核 BOM（默认 true）" },
               includeCpl: { type: "boolean", description: "导出原生 SMT 坐标文件 CPL（默认 true）" },
@@ -891,12 +891,12 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               includeOdb: { type: "boolean", description: "导出 ODB++ 制造数据包（默认 false）" },
               includeIpcD356A: { type: "boolean", description: "导出 IPC-D-356A 电气测试网表文件（默认 false）" }
             },
-            required: ["projectDir", "outDir"],
+            required: ["projectDir"],
             additionalProperties: false
           },
           execute: async (args) => {
             const res = await mfg.exportManufacturingPackage(reqStr(args, "projectDir"), {
-              outDir: reqStr(args, "outDir"),
+              outDir: args["outDir"] === undefined ? undefined : reqStr(args, "outDir"),
               ...(typeof args["includeGerber"] === "boolean" ? { includeGerber: args["includeGerber"] } : {}),
               ...(typeof args["includeBom"] === "boolean" ? { includeBom: args["includeBom"] } : {}),
               ...(typeof args["includeCpl"] === "boolean" ? { includeCpl: args["includeCpl"] } : {}),

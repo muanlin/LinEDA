@@ -9,7 +9,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { CommandRegistryKey } from "lincode/sdk";
-import updater from "../../src/tui/plugins/update.ts";
+import updater from "../../src/update/tui-plugin.ts";
 import { installedPrefix, installFrameworkUpdate, installUpdate, npmCli } from "../../src/update/installer.ts";
 import { checkForUpdate, latestFrameworkVersion, compareVersion, downloadRelease, type UpdateRelease } from "../../src/update/releases.ts";
 import { startEdaTestRuntime } from "../helpers/eda-runtime.ts";
@@ -192,9 +192,31 @@ else console.log("已就绪 LinEDA");
   await mkdir(sessions);
   await writeFile(workspace, "existing project");
   await writeFile(join(sessions, "existing-session.json"), "existing session");
+  const outputFiles = {
+    "Example/Example.eprj3": "native project",
+    "Example/sch/Main/P1.esch2": "schematic",
+    "Example/pcb/Board.epcb2": "PCB",
+    "Example/bom/bom.csv": "manufacturing BOM"
+  };
+  async function seedOutput(dir: string) {
+    for (const [name, content] of Object.entries(outputFiles)) {
+      const file = join(dir, "output", name);
+      await mkdir(dirname(file), { recursive: true });
+      await writeFile(file, content);
+    }
+  }
+  async function checkOutput(dir: string) {
+    for (const [name, content] of Object.entries(outputFiles)) {
+      assert.deepEqual(await readFile(join(dir, "output", name)), Buffer.from(content));
+    }
+  }
+  await seedOutput(root);
+  await seedOutput(app);
 
   const good = await pack("1.2.3");
   await installUpdate({ ...good, appRoot: app, installedVersion: "1.2.2" });
+  await checkOutput(root);
+  await checkOutput(app);
   assert.equal(await currentVersion(), "LinEDA v1.2.3 (LinCode runtime v1.4.7)");
   const broken = await pack("1.2.4", true);
   await assert.rejects(installUpdate({ ...broken, appRoot: app, installedVersion: "1.2.3" }), /已恢复 LinEDA v1\.2\.3/);
@@ -203,6 +225,7 @@ else console.log("已就绪 LinEDA");
   assert.equal(await readFile(join(app, ".env"), "utf8"), "DEEPSEEK_API_KEY=offline-updater-test\n");
   assert.equal(await readFile(workspace, "utf8"), "existing project");
   assert.equal(await readFile(join(sessions, "existing-session.json"), "utf8"), "existing session");
+  await checkOutput(app);
 
   const packFramework = async (version: string, broken = false) => {
     const fixture = join(root, `lin-${version}`);
@@ -216,6 +239,8 @@ else console.log("已就绪 LinEDA");
   const next = await packFramework("1.4.8");
   const invalid = await packFramework("1.4.9", true);
   await installFrameworkUpdate({ ...installedUpdate, ...next });
+  await checkOutput(app);
+  await checkOutput(root);
   assert.equal(await currentVersion(), "LinEDA v1.2.3 (LinCode runtime v1.4.8)");
   await assert.rejects(installFrameworkUpdate({ ...installedUpdate, ...invalid, installedFrameworkVersion: "1.4.8" }), /保留原 LinCode v1\.4\.8/);
   assert.equal(await currentVersion(), "LinEDA v1.2.3 (LinCode runtime v1.4.8)");
@@ -224,6 +249,7 @@ else console.log("已就绪 LinEDA");
 
   const checkout = join(root, "checkout");
   for (const dir of ["bin", "src", "configs", "vendor", "deps"]) await mkdir(join(checkout, dir), { recursive: true });
+  await seedOutput(checkout);
   await copyFile(entry(app), join(checkout, "bin", "lineda.ts"));
   await copyFile(join(app, "configs", "eda-mock-tui.yaml"), join(checkout, "configs", "eda-mock-tui.yaml"));
   const starting = await packFramework("1.4.7");
@@ -252,8 +278,10 @@ else console.log("已就绪 LinEDA");
   assert.match(log, /等待 LinEDA 退出[\s\S]*正在离线验收并安装[\s\S]*已升级 LinCode 到 v1\.4\.8，LinEDA 保持 v1\.2\.3/u);
   assert.equal(JSON.parse(await readFile(checkoutPackage, "utf8")).dependencies.lincode, "file:deps/lincode-1.4.8.tgz");
   assert.equal(JSON.parse(await readFile(checkoutLock, "utf8")).packages["node_modules/lincode"].version, "1.4.8");
+  await checkOutput(checkout);
   const savedLock = await readFile(checkoutLock);
   await assert.rejects(installFrameworkUpdate({ ...installedUpdate, ...invalid, appRoot: checkout,
     installedFrameworkVersion: "1.4.8" }), /保留原 LinCode v1\.4\.8/);
   assert.deepEqual(await readFile(checkoutLock), savedLock);
+  await checkOutput(checkout);
 });

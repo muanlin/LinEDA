@@ -114,7 +114,11 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
               },
               preferredFootprint: {
                 type: "string",
-                description: "可选：优先匹配的封装关键字（如 0603 / 0805 / SOT-23-6），提高目标封装排名"
+                description: "可选：封装名（宽松模式用于排序；严格模式需填完整官方名，如 R0805、C0805 或 SOT-23-6，单填 0805 不会匹配 R0805/C0805）"
+              },
+              requireFootprintMatch: {
+                type: "boolean",
+                description: "可选严格模式：必须同时提供 preferredFootprint；要求其与官方封装名完全匹配（忽略大小写和标点），否则该查询返回 noMatch=true"
               },
               requireLcsc: {
                 type: "boolean",
@@ -140,6 +144,10 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
                 ? args["preferredFootprint"].trim()
                 : undefined;
             const requireLcsc = typeof args["requireLcsc"] === "boolean" ? args["requireLcsc"] : true;
+            const requireFootprintMatch = args["requireFootprintMatch"] === true;
+            if (requireFootprintMatch && !preferredFootprint) {
+              throw new Error("requireFootprintMatch=true 时必须同时提供 preferredFootprint 完整封装名");
+            }
             const preferBasic = args["preferBasic"] === true;
 
             const rawQueries = Array.isArray(args["queries"]) ? args["queries"] : undefined;
@@ -153,6 +161,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
                   ? {
                       lcsc: trimmed.toUpperCase(),
                       ...(preferredFootprint ? { preferredFootprint } : {}),
+                      ...(requireFootprintMatch ? { requireFootprintMatch } : {}),
                       requireLcsc,
                       preferBasic,
                       limit,
@@ -161,6 +170,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
                   : {
                       query: trimmed,
                       ...(preferredFootprint ? { preferredFootprint } : {}),
+                      ...(requireFootprintMatch ? { requireFootprintMatch } : {}),
                       requireLcsc,
                       preferBasic,
                       limit,
@@ -182,6 +192,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
                 results: batchRes.map((entry, idx) => ({
                   query: capped[idx],
                   count: entry.items.length,
+                  noMatch: entry.items.length === 0,
                   fromCache: entry.fromCache,
                   items: entry.items.map(summarizeDevice)
                 }))
@@ -194,6 +205,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
               ...(query ? { query } : {}),
               ...(lcsc ? { lcsc } : {}),
               ...(preferredFootprint ? { preferredFootprint } : {}),
+              ...(requireFootprintMatch ? { requireFootprintMatch } : {}),
               requireLcsc,
               preferBasic,
               limit,
@@ -201,6 +213,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
             });
             return JSON.stringify({
               count: items.length,
+              noMatch: items.length === 0,
               items: items.map(summarizeDevice)
             });
           }
@@ -209,7 +222,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
         tools.register({
           name: "eda_lib_resolve",
           description:
-            "【推荐】一次性拉取单颗或批量（items 最多 16 颗）立创官方器件的真实符号引脚（10mil）、封装焊盘（mil）及物理尺寸 footprintSizeMm，设计原理图/PCB 前必须先完成全部 BOM 解析，缓存后在 DesignSpec 中仅填 lcsc 即可自动注入真实几何（只读，带缓存）。",
+            "【推荐】一次性拉取单颗或批量（items 最多 16 颗）立创官方器件的符号引脚和封装焊盘几何（只读，带缓存）。默认返回数量摘要；批量核对引脚号/名称或焊盘坐标时设置 includeGeometry=true 展开 pins/pads；单颗只需引脚表时可用 eda_lib_pins。",
           parameters: {
             type: "object",
             properties: {

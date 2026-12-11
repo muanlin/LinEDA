@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import type { DesignSpec } from "../../src/eda/contracts/eda.ts";
 import {
   definePlugin,
@@ -199,6 +199,20 @@ test("Phase 2: DesignSpec 校验、写盘前连通性预检、构建、几何提
       assert.ok(u1Pcb);
       assert.equal(u1Pcb.pads.find((p) => p.number === "3")?.netName, "VBUS_5V");
       assert.equal(u1Pcb.pads.find((p) => p.number === "2")?.netName, "V3V3");
+
+      const defaultDir = join(workspaceRoot, "output", spec.projectName);
+      const preview = await engine.buildDesign(spec, { planOnly: true });
+      assert.equal(relative(defaultDir, preview.projectDir), "");
+      assert.equal(existsSync(defaultDir), false);
+      const first = await engine.buildDesign(spec, { mode: "offline" });
+      const second = await engine.buildDesign(spec, { mode: "offline", overwrite: true });
+      assert.equal(relative(defaultDir, first.projectDir), "");
+      assert.equal(relative(`${defaultDir}_2`, second.projectDir), "");
+      const exportsDir = join(first.projectDir, "sch", "exports");
+      mkdirSync(exportsDir);
+      writeFileSync(join(exportsDir, "review.png"), "existing screenshot");
+      await engine.buildDesign(spec, { mode: "offline", projectDir: first.projectDir, overwrite: true });
+      assert.equal(readFileSync(join(exportsDir, "review.png"), "utf8"), "existing screenshot");
     });
 
     await t.test("3. 写盘前连通性门禁精准拦截悬空导线(PRE001)、断路(PRE003)、跨页缺口(PRE004)与 NC 误连(PRE005)", () => {
@@ -372,6 +386,13 @@ test("Phase 2: DesignSpec 校验、写盘前连通性预检、构建、几何提
         assert.equal(direct.ok, true, direct.output);
         assert.deepEqual(JSON.parse(reused.output), JSON.parse(direct.output));
         assert.equal(existsSync(join(workspaceRoot, "boards", "preview-build")), false);
+        const implicit = await executor.execute({
+          id: "default-preview-build",
+          name: "eda_project_build",
+          rawArguments: JSON.stringify({ planOnly: true, planId })
+        });
+        assert.equal(implicit.ok, true, implicit.output);
+        assert.equal(relative(workspaceRoot, JSON.parse(implicit.output).projectDir), join("output", `${design.projectName}_3`));
         for (const input of [{}, { design, planId }]) {
           const ambiguous = await previewBuild(input);
           const result: unknown = JSON.parse(ambiguous.output);

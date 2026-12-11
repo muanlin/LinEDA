@@ -389,7 +389,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
               };
           const firstIssue = report.errors[0];
           const nextStep = report.ok
-            ? "将 planId 和目标 projectDir 交给 eda_project_build；设计变更后重新预检。"
+            ? "将 planId 交给 eda_project_build；新建时可省略 projectDir，设计变更后重新预检。"
             : firstIssue
               ? `按 ${firstIssue.fieldPath ?? "对应 DesignSpec 字段"} 修正：${firstIssue.fixHint}；然后重新运行 eda_design_plan。`
               : "检查预检错误详情，修正 DesignSpec 后重新运行 eda_design_plan。";
@@ -425,7 +425,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
           properties: {
             projectDir: {
               type: "string",
-              description: "相对于工作区的目标工程目录。新建用 'output/jlc/12V_to_5V_Buck'，明确重建时沿用原目录。勿加 .eprj3 后缀。"
+              description: "可选。省略时在 output/<工程名> 新建，同名自动加编号。明确重建时传原工程目录。"
             },
             design: { type: "object", description: DESIGN_SPEC_SCHEMA_HINT },
             planId: { type: "string", description: "最近一次成功预检返回的 planId；传此字段时省略 design" },
@@ -441,7 +441,6 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
               description: "是否在返回值中包含 plan.resolvedPins/resolvedPads 全量坐标（默认 false；成功或失败均仅返回问题、警告和计数，确需坐标定位时才设 true）"
             }
           },
-          required: ["projectDir"],
           additionalProperties: false
         },
         async execute(args) {
@@ -497,7 +496,9 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
           let result: Eprj3BuildResult;
           try {
             result = await engine.buildDesign(hydrated, {
-              projectDir: normalizeProjectDirArg(String(args["projectDir"] ?? "")),
+              ...(typeof args["projectDir"] === "string"
+                ? { projectDir: normalizeProjectDirArg(args["projectDir"]) }
+                : {}),
               ...(typeof args["planOnly"] === "boolean" ? { planOnly: args["planOnly"] } : {}),
               ...(typeof args["overwrite"] === "boolean" ? { overwrite: args["overwrite"] } : {}),
               mode: "client"

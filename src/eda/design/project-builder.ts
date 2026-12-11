@@ -26,6 +26,7 @@ import { serializeV3LogRecord } from "../eprj3/log-codec.ts";
 import { summarizeLoadedProject } from "../eprj3/project-loader.ts";
 import { publishEprj3Build } from "../eprj3/project-write.ts";
 import { mmToMil, roundCoord } from "../eprj3/units.ts";
+import { newProjectOutputDir } from "../shared/project-output.ts";
 import { autoPlacePcb } from "./auto-place.ts";
 import { autoPlaceSchematic, autoWireSchematic } from "./auto-wire.ts";
 import { runPrewriteConnectivityGate } from "./connectivity-gate.ts";
@@ -1176,10 +1177,10 @@ export function sanitizeProjectSegment(raw: string | undefined, fallback: string
 async function writeProjectFiles(
   workspaceRoot: string,
   spec: DesignSpec,
-  options: Eprj3BuildOptions,
+  projectDirInput: string,
   skeletonOnly: boolean
 ): Promise<WrittenSkeletonInfo> {
-  const projectDir = await resolveSafeWritePath(workspaceRoot, options.projectDir);
+  const projectDir = await resolveSafeWritePath(workspaceRoot, projectDirInput);
   const manifestRel = `${spec.projectName}.eprj3`;
   const manifestAbs = await resolveSafeWritePath(workspaceRoot, join(projectDir, manifestRel));
 
@@ -1344,9 +1345,9 @@ async function writeProjectFiles(
 export async function buildClientSkeletonProject(
   workspaceRoot: string,
   spec: DesignSpec,
-  options: Eprj3BuildOptions
+  options: Eprj3BuildOptions & { readonly projectDir: string }
 ): Promise<WrittenSkeletonInfo> {
-  return writeProjectFiles(workspaceRoot, spec, options, true);
+  return writeProjectFiles(workspaceRoot, spec, options.projectDir, true);
 }
 
 /** 将 DesignSpec 确定性构建为 `.eprj3` 文件夹工程（离线矢量模式），并在落盘后回读摘要校验 */
@@ -1357,7 +1358,9 @@ export async function buildEprj3Project(
 ): Promise<Eprj3BuildResult> {
   const spec = materializeDesignSpec(rawSpec);
   const plan = runPrewriteConnectivityGate(spec);
-  const projectDir = await resolveSafeWritePath(workspaceRoot, options.projectDir);
+  const projectDir = options.projectDir === undefined
+    ? await newProjectOutputDir(workspaceRoot, spec.projectName)
+    : await resolveSafeWritePath(workspaceRoot, options.projectDir);
 
   if (options.planOnly === true || !plan.ok) {
     return {
@@ -1368,8 +1371,9 @@ export async function buildEprj3Project(
     };
   }
 
-  const { loaded } = await publishEprj3Build(workspaceRoot, projectDir, options.overwrite === true,
-    (stagedProject) => writeProjectFiles(workspaceRoot, spec, { projectDir: stagedProject }, false));
+  const { loaded } = await publishEprj3Build(workspaceRoot, projectDir,
+    options.projectDir !== undefined && options.overwrite === true,
+    (stagedProject) => writeProjectFiles(workspaceRoot, spec, stagedProject, false));
   const summary = summarizeLoadedProject(loaded);
 
   return {

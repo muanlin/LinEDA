@@ -408,7 +408,7 @@ export interface Eprj3PlanReport {
 }
 
 export interface Eprj3BuildOptions {
-  readonly projectDir: string;
+  readonly projectDir?: string | undefined;
   readonly planOnly?: boolean | undefined;
   readonly overwrite?: boolean | undefined;
   readonly allowConnectivityWarnings?: boolean | undefined;
@@ -493,6 +493,7 @@ export interface Eprj3EngineService {
   queryGeometry(projectDir: string): Promise<Eprj3GeometryReport>;
   planDesign(rawSpec: unknown): Eprj3PlanReport;
   buildDesign(rawSpec: unknown, options: Eprj3BuildOptions): Promise<Eprj3BuildResult>;
+  resolveReportOutputDir?(projectDir: string, outDir?: string): Promise<string>;
   retryPublish(stageDir: string): Promise<Eprj3ProjectSummary>;
   patchProject(
     projectDir: string,
@@ -652,6 +653,8 @@ export interface EdaLibrarySearchOptions {
   readonly query?: string | undefined;
   readonly lcsc?: string | undefined;
   readonly preferredFootprint?: string | undefined;
+  /** 严格模式：preferredFootprint 归一化后必须与结果封装名完全相同，未命中返回空列表。 */
+  readonly requireFootprintMatch?: boolean | undefined;
   readonly requireLcsc?: boolean | undefined;
   /** 是否优先检索立创 SMT 基础库（basic / 基础）器件，降低贴片换料费并确保现货可购 */
   readonly preferBasic?: boolean | undefined;
@@ -1061,7 +1064,7 @@ export interface EdaAutoRouteResult {
 }
 
 export interface EdaScreenshotOptions {
-  readonly outDir: string;
+  readonly outDir?: string | undefined;
   readonly doc?: "sch" | "pcb" | "both" | "pcb_2d" | "pcb_3d" | "all" | undefined;
   /** 可选：局部区域高清放大坐标（原理图为 10 mil，PCB 为 mil） */
   readonly region?: {
@@ -1089,7 +1092,7 @@ export interface EdaScreenshotResult {
 }
 
 export interface EdaManufactureExportOptions {
-  readonly outDir: string;
+  readonly outDir?: string | undefined;
   readonly includeGerber?: boolean | undefined;
   readonly includeBom?: boolean | undefined;
   readonly includeCpl?: boolean | undefined;
@@ -1362,6 +1365,7 @@ export interface EdaWorkflowService {
       readonly runClientChecks?: boolean | undefined;
       readonly requireManufacturingArtifacts?: boolean | undefined;
       readonly screenshotOutDir?: string | undefined;
+      readonly includeScreenshots?: boolean | undefined;
     }
   ): Promise<EdaDeliveryReport>;
 }

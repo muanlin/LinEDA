@@ -265,6 +265,7 @@ export function createEdaWorkflowService(deps: {
         readonly runClientChecks?: boolean | undefined;
         readonly requireManufacturingArtifacts?: boolean | undefined;
         readonly screenshotOutDir?: string | undefined;
+        readonly includeScreenshots?: boolean | undefined;
       }
     ): Promise<EdaDeliveryReport> {
       const summary = await deps.eprj3.inspectProject(projectDir);
@@ -281,7 +282,8 @@ export function createEdaWorkflowService(deps: {
       let clientPcbDrc: EdaClientDrcResult | undefined;
       let clientDfm: EdaDeliveryReport["clientDfm"];
       let screenshots: readonly EdaScreenshotItem[] | undefined;
-      let screenshotsConfirmed = !options?.screenshotOutDir;
+      const wantScreenshots = options?.includeScreenshots === true || Boolean(options?.screenshotOutDir);
+      let screenshotsConfirmed = !wantScreenshots;
 
       const manufacture = deps.manufacture;
       const runClientDrc = async (label: string, run?: () => Promise<EdaClientDrcResult>) => {
@@ -315,9 +317,9 @@ export function createEdaWorkflowService(deps: {
       } else pendingChecks.push("本次未执行客户端原理图及 PCB DRC");
       pendingChecks.push("人工确认实物插拔与丝印、装配工艺及功能测试；充电设计另需电芯、恒压、终止与温升实测");
 
-      if (options?.screenshotOutDir && manufacture) {
+      if (wantScreenshots && manufacture) {
         try {
-          const cap = await manufacture.captureScreenshots(projectDir, { outDir: options.screenshotOutDir, doc: "both" });
+          const cap = await manufacture.captureScreenshots(projectDir, { outDir: options?.screenshotOutDir, doc: "both" });
           screenshots = cap.images;
           const native = cap.images.filter((image) => image.source === "client");
           if (native.length > 0) verifiedInClient.push(`客户端画布已导出 ${native.length} 张 PNG（供后续审图）`);
@@ -332,7 +334,7 @@ export function createEdaWorkflowService(deps: {
         } catch (err: unknown) {
           pendingChecks.push(`客户端截图不可用（${err instanceof Error ? err.message : String(err)}）`);
         }
-      } else if (options?.screenshotOutDir) {
+      } else if (wantScreenshots) {
         pendingChecks.push("客户端截图服务未启用");
       }
 

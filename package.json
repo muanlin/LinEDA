@@ -91,9 +91,9 @@
       "default": "./dist/src/tui/plugins/logo.js"
     },
     "./tui/plugins/update": {
-      "types": "./dist/src/tui/plugins/update.d.ts",
-      "lineda-source": "./src/tui/plugins/update.ts",
-      "default": "./dist/src/tui/plugins/update.js"
+      "types": "./dist/src/update/tui-plugin.d.ts",
+      "lineda-source": "./src/update/tui-plugin.ts",
+      "default": "./dist/src/update/tui-plugin.js"
     },
     "./plugins/model-bailian": {
       "types": "./dist/src/plugins/model-bailian.d.ts",

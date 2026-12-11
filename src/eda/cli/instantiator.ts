@@ -984,7 +984,7 @@ export async function instantiateDesignInClient(params: {
   readonly library: EdaLibraryService;
   readonly workspaceRoot: string;
   readonly spec: DesignSpec;
-  readonly options: Eprj3BuildOptions;
+  readonly options: Eprj3BuildOptions & { readonly projectDir: string };
   readonly resolvedByRef?: ReadonlyMap<string, EdaLibraryDeviceGeometry> | undefined;
 }): Promise<ClientInstantiationResult> {
   const { cli, library, workspaceRoot, spec, options } = params;

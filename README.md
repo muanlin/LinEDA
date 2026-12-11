@@ -74,7 +74,11 @@ node --conditions=lineda-source bin/lineda.ts --config configs/eda-bailian-pro-w
 
 模型通过 `eda_project_build` 调用嘉立创EDA专业版 CLI 绘制原理图和 PCB。两类文档在暂存工程内保存成功并回读后才发布。工具结果包含 `outcome.status`、摘要与可执行下一步；发布失败且暂存成果已验证时应调用 `eda_project_retry_publish`，不要重建。PCB 命令组回滚后分别核对画布与磁盘；任一状态不一致时标记未确认并要求客户端复核。已有工程只能显式 `overwrite=true` 重建，局部改动通过原理图和 PCB 客户端工具完成。模型可使用离线只读预检、校验与预览。`eda_delivery_report` 显示已执行的离线检查、客户端复核状态和最近一次制造导出的缺项。投产前仍需在客户端核对真实 DRC、铺铜和制造资料。
 
-明确要求新建设计时，LinEDA 直接在工作区的 `output/jlc/<工程名>` 下创建工程。同名时另取目录名。指定修改已有工程时沿用原目录。
+新建设计时可省略 `projectDir`，LinEDA 会在工作区的 `output/<工程名>/` 建立原生 `.eprj3` 工程。同名时依次加 `_2`、`_3`，后续操作使用构建返回的 `projectDir`。指定修改已有工程时沿用原目录。
+
+省略截图或制造工具的 `outDir` 时，原理图 PDF、SVG 和截图归档到 `sch/exports/`，PCB 截图、Gerber、贴片坐标及 3D 文件归档到 `pcb/exports/`，物料表归档到 `bom/`。对存放在其他目录的工程，导出仍默认归到工作区 `output/<工程目录名>/`。显式传入工作区内的 `outDir` 可集中写入指定目录。交付报告可用 `eda_delivery_report(saveReport=true)` 或 `/eda-deliver <projectDir> --save` 保存为 `reports/delivery.md`，工具允许用 `reportOutDir` 指定其他报告目录。
+
+`output/` 由 Git 忽略，发布包也不包含它。整包更新与框架依赖更新均保留已有工程输出。
 
 客户端工程发布使用单独的副本，避免 Windows 上的文件句柄阻止移动客户端写出的目录。若发布失败，修复目标占用后，将错误返回的 `stageDir` 交给 `eda_project_retry_publish`。重试仅发布已验证的成果，并检查暂存内容和目标工程是否发生改动。
 
@@ -88,7 +92,7 @@ PCB 事务的每项操作用 `op` 指明类型，例如 `add_via` 的外径字�
 
 工程预检要求已解析的引脚在 `nets` 中声明网络，或在对应器件的 `ncPins` 中声明有意悬空。常用标称值写法 `5K1`、`5k1` 和 `5.1k` 均解析为 5100 Ω。
 
-`eda_design_plan` 成功后，给 `eda_project_build` 传入 `projectDir` 和返回的 `planId` 即可复用已预检的设计。插件实例仅保留最近一次成功预检的设计，重启后需重新预检。构建仍执行客户端构建门禁，也支持直接传入 `design`。
+`eda_design_plan` 成功后，给 `eda_project_build` 传入返回的 `planId` 即可复用已预检的设计。插件实例仅保留最近一次成功预检的设计，重启后需重新预检。构建仍执行客户端构建门禁，也支持直接传入 `design`。
 
 选型以立创商城料号核对规格和引脚，支持同规格替代。可用 `batteryCharging` 填写充电器位号、电芯允许的电压/电流和 USB 输入预算。已覆盖的充电器若存在型号、恒压或电流差异，会在预检与交付报告中提示复核。
 

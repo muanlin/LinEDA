@@ -3,11 +3,11 @@ import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { CommandRegistryKey, definePlugin, DialogServiceKey, PLUGIN_API_VERSION, type DialogService, type SlashCommandDefinition, type SlashCommandIo } from "lincode/sdk";
-import { resolveLinEdaPackageRoot } from "../../eda/shared/package-root.ts";
-import { installedPrefix, scheduleInstall } from "../../update/installer.ts";
-import { prepareFrameworkArchive } from "../../update/framework-source.ts";
-import { checkForUpdate, compareVersion, downloadRelease, hasProductUpdateAccess, latestFrameworkVersion } from "../../update/releases.ts";
-import { APP_VERSION } from "../../version.ts";
+import { resolveLinEdaPackageRoot } from "../eda/shared/package-root.ts";
+import { installedPrefix, scheduleInstall } from "./installer.ts";
+import { prepareFrameworkArchive } from "./framework-source.ts";
+import { checkForUpdate, compareVersion, downloadRelease, hasProductUpdateAccess, latestFrameworkVersion } from "./releases.ts";
+import { APP_VERSION } from "../version.ts";
 
 const UPDATE_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 

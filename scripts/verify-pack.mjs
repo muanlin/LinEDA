@@ -132,9 +132,12 @@ try {
   const originalFetch = globalThis.fetch;
   let updateCheck;
   try {
-    globalThis.fetch = async (url) => {
+    globalThis.fetch = async (url, init) => {
       requests.push(String(url));
-      if (String(url).endsWith('/muanlin/LinCode/releases/latest')) return Response.json({ tag_name: 'v' + lcPkg.version });
+      if (String(url) === 'https://github.com/muanlin/LinCode/releases/latest') {
+        if (init?.method !== 'HEAD' || init.redirect !== 'manual') throw new Error('Unexpected release probe options');
+        return Response.redirect('https://github.com/muanlin/LinCode/releases/tag/v' + lcPkg.version);
+      }
       throw new Error('Unexpected network request in package smoke test');
     };
     const capture = (line) => notices.push(line);

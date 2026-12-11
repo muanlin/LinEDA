@@ -1139,8 +1139,7 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
 
       const eprj3 = createEprj3EngineService(dir);
       const mfg = createEdaManufactureService(dir, mockCli, eprj3);
-      const res = await mfg.exportManufacturingPackage("NativeExpTest", {
-        outDir: "all-out",
+      const options = {
         includeGerber: true,
         includeBom: false,
         includeCpl: false,
@@ -1149,7 +1148,8 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
         includeIbom: true,
         includeSchPdf: true,
         includeSchSvg: true
-      });
+      };
+      const res = await mfg.exportManufacturingPackage("NativeExpTest", { ...options, outDir: "all-out" });
 
       assert.equal(res.ok, true);
       assert.ok(capturedCode.includes("getPdfFile"));
@@ -1162,6 +1162,12 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
       assert.equal(capturedArgs?.["includeSchPdf"], true);
       for (const f of ["gerber.zip", "pcb_layout.pdf", "board_3d.step", "ibom.html", "schematic.pdf", "schematic_svg.svg"]) {
         assert.equal(existsSync(join(dir, "all-out", f)), true, `期望落盘文件 ${f}`);
+      }
+      const archived = await mfg.exportManufacturingPackage("NativeExpTest", options);
+      assert.equal(archived.ok, true);
+      for (const file of ["sch/exports/schematic.pdf", "sch/exports/schematic_svg.svg", "pcb/exports/gerber.zip",
+        "pcb/exports/pcb_layout.pdf", "pcb/exports/board_3d.step", "bom/ibom.html"]) {
+        assert.equal(existsSync(join(dir, "output", "NativeExpTest", file)), true, file);
       }
 
       // 验证超过单次 IPC 8MB 上限的大文件（如 3D STEP / iBOM）经 chunkId 自动分片拉取并完整落盘

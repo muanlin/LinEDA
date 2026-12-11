@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { createHash, randomUUID } from "node:crypto";
 import {
   CommandRegistryKey,
   definePlugin,
@@ -151,6 +152,120 @@ function serializeContent(message: ChatMessage): string | Array<Record<string, u
   return blocks;
 }
 
+function normalizeHistoryToolCalls(messages: readonly ChatMessage[]): ChatMessage[] {
+  const normalized = messages.map((message) => ({
+    ...message,
+    ...(message.toolCalls ? { toolCalls: message.toolCalls.map((call) => ({ ...call })) } : {})
+  }));
+  const seen = new Set<string>();
+  const matchedToolResults = new Set<number>();
+  const reserved = new Set<string>();
+  for (const message of messages) {
+    for (const call of message.toolCalls ?? []) if (call.id.trim()) reserved.add(call.id.trim());
+    if (message.role === "tool" && message.toolCallId?.trim()) reserved.add(message.toolCallId.trim());
+  }
+  for (let index = 0; index < normalized.length; index += 1) {
+    const message = normalized[index]!;
+    if (message.role === "assistant" && message.toolCalls?.length) {
+      const calls = message.toolCalls;
+      const callIds = calls.map((call) => call.id.trim());
+      const hasMissing = callIds.some((id) => id === "");
+      if (callIds.some((id, callIndex) => id !== "" && callIds.indexOf(id) !== callIndex)) {
+        throw new Error("百炼请求历史包含重复 tool_call id，无法安全匹配工具结果");
+      }
+      const toolResults: ChatMessage[] = [];
+      for (let resultIndex = index + 1; resultIndex < normalized.length; resultIndex += 1) {
+        const result = normalized[resultIndex]!;
+        if (result.role !== "tool") break;
+        toolResults.push(result);
+      }
+      if (hasMissing && toolResults.length !== calls.length) {
+        throw new Error("百炼请求历史包含缺失 tool_call id，且没有数量完全匹配的连续工具结果可按顺序修复");
+      }
+      if (toolResults.length > 0 && toolResults.length !== calls.length) {
+        throw new Error("百炼请求历史中的工具结果数量与 tool_calls 不一致");
+      }
+      if (hasMissing) {
+        for (let callIndex = 0; callIndex < calls.length; callIndex += 1) {
+          const call = calls[callIndex]!;
+          const result = toolResults[callIndex]!;
+          const callId = callIds[callIndex]!;
+          const resultId = result.toolCallId?.trim() ?? "";
+          if (result.toolName !== call.name) {
+            throw new Error("百炼请求历史中的工具结果名称与对应 tool_call 不一致，无法按顺序修复");
+          }
+          if (callId && resultId && callId !== resultId) {
+            throw new Error("百炼请求历史中的 tool_call 与工具结果顺序或 ID 不一致");
+          }
+          let id = callId || resultId;
+          if (!id) {
+            const base = `bailian_history_${createHash("sha256")
+              .update(JSON.stringify({ calls, groupIndex: index, callIndex, toolName: result.toolName }))
+              .digest("hex")
+              .slice(0, 24)}`;
+            id = base;
+            let suffix = 1;
+            while (reserved.has(id) || seen.has(id)) {
+              id = `${base}_${suffix++}`;
+            }
+          }
+          if (resultId && resultId !== id) {
+            throw new Error("百炼请求历史中的工具结果 ID 无法安全匹配");
+          }
+          calls[callIndex] = { ...call, id };
+          normalized[index + 1 + callIndex] = { ...result, toolCallId: id };
+          matchedToolResults.add(index + 1 + callIndex);
+        }
+      } else if (toolResults.length > 0) {
+        const callsById = new Map(calls.map((call) => [call.id, call]));
+        const resultIds = new Set<string>();
+        for (let resultIndex = 0; resultIndex < toolResults.length; resultIndex += 1) {
+          const result = toolResults[resultIndex]!;
+          const resultId = result.toolCallId?.trim() ?? "";
+          const positionalCall = calls[resultIndex]!;
+          const call = resultId ? callsById.get(resultId) : positionalCall;
+          if (!call || (resultId && !callsById.has(resultId))) {
+            throw new Error("百炼请求历史中的工具结果引用了不存在的 tool_call id");
+          }
+          if (resultIds.has(call.id)) {
+            throw new Error("百炼请求历史重复返回同一个 tool_call，无法安全匹配");
+          }
+          if (!resultId && (!result.toolName || result.toolName !== positionalCall.name)) {
+            throw new Error("百炼请求历史工具结果缺少 ID，且工具名称无法证明其顺序匹配");
+          }
+          if (result.toolName && result.toolName !== call.name) {
+            throw new Error("百炼请求历史中的工具结果名称与 tool_call 不一致");
+          }
+          resultIds.add(call.id);
+          if (!resultId) normalized[index + 1 + resultIndex] = { ...result, toolCallId: call.id };
+          matchedToolResults.add(index + 1 + resultIndex);
+        }
+      }
+      for (const call of calls) {
+        if (seen.has(call.id)) {
+          throw new Error("百炼请求历史复用了 tool_call id，无法安全匹配工具结果");
+        }
+        seen.add(call.id);
+      }
+    }
+  }
+  for (let index = 0; index < normalized.length; index += 1) {
+    if (normalized[index]!.role === "tool" && !matchedToolResults.has(index)) {
+      throw new Error("百炼请求历史包含无法关联到前序 tool_call 的工具结果");
+    }
+  }
+  return normalized;
+}
+
+function readHistoryToolCallIds(messages: readonly ChatMessage[]): Set<string> {
+  const ids = new Set<string>();
+  for (const message of messages) {
+    for (const call of message.toolCalls ?? []) if (call.id.trim()) ids.add(call.id.trim());
+    if (message.role === "tool" && message.toolCallId?.trim()) ids.add(message.toolCallId.trim());
+  }
+  return ids;
+}
+
 function serializeMessages(messages: readonly ChatMessage[]): Array<Record<string, unknown>> {
   return messages.map((message) => {
     const out: Record<string, unknown> = {
@@ -207,14 +322,18 @@ function parseToolCalls(raw: unknown): ToolCall[] | undefined {
     throw new Error("阿里云百炼响应中的 tool_calls 格式异常");
   }
   return raw.map((item): ToolCall => {
-    if (!isRecord(item) || typeof item["id"] !== "string" || !isRecord(item["function"])) {
-      throw new Error("阿里云百炼响应中的 tool_calls 缺少 id 或 function");
+    if (!isRecord(item) || !isRecord(item["function"])) {
+      throw new Error("阿里云百炼响应中的 tool_calls 缺少 function");
     }
     const fn = item["function"];
     if (typeof fn["name"] !== "string" || typeof fn["arguments"] !== "string") {
       throw new Error("阿里云百炼响应中的 tool_calls 缺少 name 或 arguments");
     }
-    return { id: item["id"], name: fn["name"], rawArguments: fn["arguments"] };
+    return {
+      id: typeof item["id"] === "string" ? item["id"].trim() : "",
+      name: fn["name"],
+      rawArguments: fn["arguments"]
+    };
   });
 }
 
@@ -270,6 +389,16 @@ export class BailianModelProvider implements ModelProvider {
   private readonly fetchImpl: typeof fetch;
   private readonly options: BailianProviderOptions;
 
+  private normalizeResponseToolCalls(calls: readonly ToolCall[], priorIds: ReadonlySet<string> = new Set()): ToolCall[] {
+    const used = new Set(priorIds);
+    return calls.map((call) => {
+      const candidate = call.id.trim();
+      const id = candidate && !used.has(candidate) ? candidate : `bailian_${randomUUID()}`;
+      used.add(id);
+      return { ...call, id };
+    });
+  }
+
   constructor(options: BailianProviderOptions) {
     if (options.apiKey.trim() === "") {
       throw new Error(`缺少 ${options.apiKeyEnvName}，无法初始化 ${options.providerLabel}`);
@@ -295,7 +424,7 @@ export class BailianModelProvider implements ModelProvider {
       : timeoutSignal;
     const payload: Record<string, unknown> = {
       model: this.options.model,
-      messages: serializeMessages(request.messages),
+      messages: serializeMessages(normalizeHistoryToolCalls(request.messages)),
       max_tokens: request.maxTokens ?? this.options.defaultMaxTokens,
       stream,
       enable_thinking: this.options.enableThinking
@@ -342,7 +471,8 @@ export class BailianModelProvider implements ModelProvider {
   }
 
   async complete(request: ModelRequest): Promise<ModelResponse> {
-    const response = await this.send(request, false);
+    const messages = normalizeHistoryToolCalls(request.messages);
+    const response = await this.send({ ...request, messages }, false);
     let parsed: unknown;
     try {
       parsed = await response.json();
@@ -359,7 +489,9 @@ export class BailianModelProvider implements ModelProvider {
     const message = choice["message"];
     const content = message["content"];
     const reasoning = message["reasoning_content"];
-    const toolCalls = parseToolCalls(message["tool_calls"]);
+    const rawToolCalls = parseToolCalls(message["tool_calls"]);
+    const priorIds = readHistoryToolCallIds(messages);
+    const toolCalls = rawToolCalls ? this.normalizeResponseToolCalls(rawToolCalls, priorIds) : undefined;
     if (
       typeof content !== "string" &&
       typeof reasoning !== "string" &&
@@ -386,7 +518,8 @@ export class BailianModelProvider implements ModelProvider {
   }
 
   async *completeStream(request: ModelRequest): AsyncGenerator<ModelStreamEvent> {
-    const response = await this.send(request, true);
+    const messages = normalizeHistoryToolCalls(request.messages);
+    const response = await this.send({ ...request, messages }, true);
     if (!response.body) {
       throw new Error("阿里云百炼流式响应缺少 body");
     }
@@ -468,6 +601,8 @@ export class BailianModelProvider implements ModelProvider {
       responseBody.toolCalls = [...toolCalls.entries()]
         .sort(([left], [right]) => left - right)
         .map(([, call]) => ({ ...call }));
+      const priorIds = readHistoryToolCallIds(messages);
+      responseBody.toolCalls = this.normalizeResponseToolCalls(responseBody.toolCalls, priorIds);
     }
     if (usage !== undefined) {
       responseBody.usage = usage;

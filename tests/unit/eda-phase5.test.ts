@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import test from "node:test";
 import type { DesignSpec } from "../../src/eda/contracts/eda.ts";
 import {
@@ -264,6 +264,18 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
       assert.ok(firstShotPath);
       assert.equal(existsSync(firstShotPath), true);
       assert.deepEqual(capturedEvents, [2]);
+      const archivedShot = await executor.execute({
+        id: "p5-default-shot",
+        name: "eda_render_screenshot",
+        rawArguments: JSON.stringify({ projectDir: "demo" })
+      });
+      assert.equal(archivedShot.ok, true, archivedShot.output);
+      const outputDir = join(workDir, "output", "demo");
+      const paths = archivedShot.artifacts?.map(({ path }) => path) ?? [];
+      assert.equal(paths.length, 2);
+      for (const kind of ["sch", "pcb"]) {
+        assert.ok(paths.some((path) => path && relative(outputDir, path).startsWith(join(kind, "exports") + sep) && existsSync(path)));
+      }
 
       // 铺铜、自动布线与制造导出
       const pourRes = await executor.execute({
@@ -316,6 +328,25 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
       });
       assert.match(staleReport.output, /当前工程版本缺少已校验的原生制造产物/);
       assert.match(staleReport.output, /投产状态.*阻塞/);
+      mode.setMode("build");
+      const archivedMfg = await executor.execute({
+        id: "p5-default-mfg",
+        name: "eda_export_mfg",
+        rawArguments: JSON.stringify({ projectDir: "demo" })
+      });
+      assert.equal(archivedMfg.ok, true, archivedMfg.output);
+      for (const path of ["bom/bom.csv", "bom/bom_offline_audit.csv", "pcb/exports/gerber.zip", "pcb/exports/cpl.csv"]) {
+        assert.equal(existsSync(join(outputDir, path)), true, path);
+      }
+      const archivedReport = await executor.execute({
+        id: "p5-default-report",
+        name: "eda_delivery_report",
+        rawArguments: JSON.stringify({ projectDir: "demo", saveReport: true, requireManufacturingArtifacts: true })
+      });
+      assert.equal(archivedReport.ok, true, archivedReport.output);
+      const reportPath = join(outputDir, "reports", "delivery.md");
+      assert.ok(archivedReport.output.includes(join("output", "demo", "reports", "delivery.md")));
+      assert.match(await readFile(reportPath, "utf8"), /本次请求的原生产物齐全/);
 
       const logs: string[] = [];
       const io: SlashCommandIo = {
@@ -330,7 +361,7 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
       const newRes = await commands.executeWithResult("/eda-new Type-C 5V转3.3V LDO", workDir, io);
       assert.equal(newRes.handled, true);
       assert.equal(newRes.action, "prompt");
-      assert.match(newRes.prompt ?? "", /output\/jlc\/<工程名>/);
+      assert.match(newRes.prompt ?? "", /output\/<工程名>/);
       assert.match(newRes.prompt ?? "", /无需扫描、复用已有工程/);
       assert.match(newRes.prompt ?? "", /使用联网研究、官方器件库和 EDA 工具推进至交付/);
       assert.match(newRes.prompt ?? "", /question 工具一次性询问/);

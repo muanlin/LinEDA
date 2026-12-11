@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants, existsSync } from "node:fs";
-import { appendFile, copyFile, cp, mkdir, mkdtemp, open, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, cp, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -128,6 +128,11 @@ export async function installUpdate(update: InstallUpdate): Promise<void> {
       update.archive], { cwd: stage, timeout: 180_000, windowsHide: true });
     const stagedApp = join(stagingPrefix, ...(process.platform === "win32" ? [] : ["lib"]), "node_modules", "lineda");
     await checkPackage(stagedApp, stage, update.release);
+    const packagedOutput = await lstat(join(stagedApp, "output")).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (packagedOutput) throw new Error("LinEDA 安装包包含用户工程目录 output，已中止更新");
     await copyFile(join(appRoot, ".env"), join(stagedApp, ".env"), constants.COPYFILE_EXCL)
       .catch((error: NodeJS.ErrnoException) => {
         if (error.code !== "ENOENT") throw error;
@@ -140,6 +145,12 @@ export async function installUpdate(update: InstallUpdate): Promise<void> {
       await renameWithRetry(stagedApp, appRoot);
       newInstalled = true;
       await checkPackage(appRoot, stage, update.release);
+      const savedOutput = join(backup, "output");
+      const existingOutput = await lstat(savedOutput).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
+      });
+      if (existingOutput) await renameWithRetry(savedOutput, join(appRoot, "output"));
     } catch (error) {
       try {
         if (newInstalled) await renameWithRetry(appRoot, join(stage, "failed"));

@@ -119,7 +119,6 @@ test("百炼流式响应保留思考、文本和分片工具调用", async () =>
   const frames = [
     { choices: [{ delta: { reasoning_content: "thinking ", tool_calls: [{
       index: 0,
-      id: "call_2",
       function: { name: "report_color", arguments: "{\"color\":" }
     }] } }] },
     { choices: [{ delta: { content: "red", tool_calls: [{
@@ -164,9 +163,88 @@ test("百炼流式响应保留思考、文本和分片工具调用", async () =>
   const done = events.at(-1);
   assert.ok(done?.type === "done");
   assert.equal(done.response.reasoningContent, "thinking ");
-  assert.deepEqual(done.response.toolCalls, [{
-    id: "call_2",
-    name: "report_color",
-    rawArguments: "{\"color\":\"red\"}"
-  }]);
+  assert.equal(done.response.toolCalls?.[0]?.name, "report_color");
+  assert.equal(done.response.toolCalls?.[0]?.rawArguments, "{\"color\":\"red\"}");
+  assert.match(done.response.toolCalls?.[0]?.id ?? "", /^bailian_/);
+});
+
+test("百炼为缺失或重复响应 ID 补齐唯一 ID，并安全修复完整旧历史", async () => {
+  let sentMessages: unknown;
+  const provider = new BailianModelProvider({
+    ...commonOptions,
+    fetchImpl: async (_input, init) => {
+      const body = init?.body;
+      if (typeof body !== "string") throw new Error("Expected request body string");
+      sentMessages = (JSON.parse(body) as Record<string, unknown>)["messages"];
+      return new Response(JSON.stringify({
+        choices: [{
+          finish_reason: "tool_calls",
+          message: {
+            content: "",
+            tool_calls: [
+              { function: { name: "first", arguments: "{}" } },
+              { id: "dup", function: { name: "second", arguments: "{}" } },
+              { id: "dup", function: { name: "third", arguments: "{}" } }
+            ]
+          }
+        }]
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+  });
+  const response = await provider.complete({
+    messages: [
+      { role: "assistant", content: "", toolCalls: [
+        { id: "", name: "first", rawArguments: "{}" },
+        { id: "", name: "second", rawArguments: "{}" }
+      ] },
+      { role: "tool", content: "ok", toolCallId: "", toolName: "first" },
+      { role: "tool", content: "ok", toolCallId: "", toolName: "second" }
+    ]
+  });
+  const history = sentMessages as Array<Record<string, unknown>>;
+  const assistant = history[0]!;
+  const priorCalls = assistant["tool_calls"] as Array<Record<string, unknown>>;
+  const firstId = priorCalls[0]!["id"];
+  const secondId = priorCalls[1]!["id"];
+  assert.equal(typeof firstId, "string");
+  assert.equal(typeof secondId, "string");
+  assert.notEqual(firstId, secondId);
+  assert.equal((history[1] as Record<string, unknown>)["tool_call_id"], firstId);
+  assert.equal((history[2] as Record<string, unknown>)["tool_call_id"], secondId);
+
+  await provider.complete({
+    messages: [
+      { role: "assistant", content: "", toolCalls: [
+        { id: "", name: "first", rawArguments: "{}" },
+        { id: "", name: "second", rawArguments: "{}" }
+      ] },
+      { role: "tool", content: "ok", toolCallId: "", toolName: "first" },
+      { role: "tool", content: "ok", toolCallId: "", toolName: "second" }
+    ]
+  });
+  const retriedHistory = sentMessages as Array<Record<string, unknown>>;
+  const retriedCalls = retriedHistory[0]!["tool_calls"] as Array<Record<string, unknown>>;
+  assert.deepEqual(retriedCalls.map((call) => call["id"]), [firstId, secondId]);
+
+  const calls = response.toolCalls;
+  assert.ok(calls);
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every((call) => call.id.length > 0));
+  assert.equal(new Set(calls.map((call) => call.id)).size, 3);
+  assert.equal(calls[1]!.id, "dup", "保留首个可用 ID");
+});
+
+test("百炼拒绝无法按顺序证明对应关系的旧工具调用历史", async () => {
+  const provider = new BailianModelProvider({
+    ...commonOptions,
+    fetchImpl: async () => new Response("{}", { status: 200 })
+  });
+  await assert.rejects(provider.complete({
+    messages: [
+      { role: "assistant", content: "", toolCalls: [
+        { id: "", name: "expected", rawArguments: "{}" }
+      ] },
+      { role: "tool", content: "wrong", toolCallId: "", toolName: "other" }
+    ]
+  }), /工具结果名称与对应 tool_call 不一致/);
 });

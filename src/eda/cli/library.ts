@@ -507,6 +507,7 @@ export function rankAndFilterLibraryItems(
     readonly lcsc?: string | undefined;
     readonly query?: string | undefined;
     readonly preferredFootprint?: string | undefined;
+    readonly requireFootprintMatch?: boolean | undefined;
     readonly requireLcsc?: boolean | undefined;
     readonly limit: number;
   }
@@ -629,7 +630,10 @@ export function rankAndFilterLibraryItems(
     return score;
   };
 
-  return [...pool]
+  const footprintMatched = options.requireFootprintMatch && fpPref
+    ? pool.filter((item) => (item.footprintName ?? "").trim().toLowerCase().replace(/[^a-z0-9]/g, "") === fpPref.replace(/[^a-z0-9]/g, ""))
+    : pool;
+  return [...footprintMatched]
     .map((item, idx) => ({ item, idx, score: scoreItem(item) }))
     .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx))
     .slice(0, Math.max(1, options.limit))
@@ -698,10 +702,11 @@ export function createEdaLibraryService(
     preferredFootprint: string | undefined,
     requireLcsc: boolean,
     preferBasic: boolean,
+    requireFootprintMatch: boolean,
     limit: number,
     page: number
   ): string =>
-    `${lcsc ?? ""}|${(query ?? "").toLowerCase()}|${(preferredFootprint ?? "").toLowerCase()}|${requireLcsc ? "1" : "0"}|${preferBasic ? "1" : "0"}|${limit}|${page}`;
+    `${lcsc ?? ""}|${(query ?? "").toLowerCase()}|${(preferredFootprint ?? "").toLowerCase()}|${requireFootprintMatch ? "1" : "0"}|${requireLcsc ? "1" : "0"}|${preferBasic ? "1" : "0"}|${limit}|${page}`;
 
   const parseRawGeometry = (
     raw: unknown,
@@ -760,9 +765,10 @@ export function createEdaLibraryService(
       const preferredFootprint = options.preferredFootprint?.trim();
       const requireLcsc = options.requireLcsc !== false;
       const preferBasic = options.preferBasic === true;
+      const requireFootprintMatch = options.requireFootprintMatch === true;
       const limit = options.limit ?? 6;
       const page = options.page ?? 1;
-      const sKey = makeSearchCacheKey(inferredLcsc, query, preferredFootprint, requireLcsc, preferBasic, limit, page);
+      const sKey = makeSearchCacheKey(inferredLcsc, query, preferredFootprint, requireLcsc, preferBasic, requireFootprintMatch, limit, page);
       const cached = searchCache.get(sKey);
       if (cached) {
         return cached;
@@ -799,6 +805,7 @@ export function createEdaLibraryService(
         lcsc: inferredLcsc,
         query,
         preferredFootprint,
+        requireFootprintMatch,
         requireLcsc,
         limit
       });
@@ -816,6 +823,7 @@ export function createEdaLibraryService(
         lcsc?: string | undefined;
         query?: string | undefined;
         preferredFootprint?: string | undefined;
+        requireFootprintMatch: boolean;
         requireLcsc: boolean;
         preferBasic: boolean;
         limit: number;
@@ -830,6 +838,7 @@ export function createEdaLibraryService(
         const preferredFootprint = q.preferredFootprint?.trim();
         const requireLcsc = q.requireLcsc !== false;
         const preferBasic = q.preferBasic === true;
+        const requireFootprintMatch = q.requireFootprintMatch === true;
         const limit = q.limit ?? 4;
         const page = q.page ?? 1;
         if (!lcsc && !query) {
@@ -838,7 +847,7 @@ export function createEdaLibraryService(
         }
         const inferredLcsc =
           !lcsc && query && /^C\d{3,}$/i.test(query) ? query.toUpperCase() : lcsc?.toUpperCase();
-        const cacheKey = makeSearchCacheKey(inferredLcsc, query, preferredFootprint, requireLcsc, preferBasic, limit, page);
+        const cacheKey = makeSearchCacheKey(inferredLcsc, query, preferredFootprint, requireLcsc, preferBasic, requireFootprintMatch, limit, page);
         const cached = searchCache.get(cacheKey);
         if (cached) {
           results[i] = { query: q, items: cached, fromCache: true };
@@ -850,6 +859,7 @@ export function createEdaLibraryService(
           lcsc: inferredLcsc,
           query,
           preferredFootprint,
+          requireFootprintMatch,
           requireLcsc,
           preferBasic,
           limit,
@@ -891,6 +901,7 @@ export function createEdaLibraryService(
             lcsc: p.lcsc,
             query: p.query,
             preferredFootprint: p.preferredFootprint,
+            requireFootprintMatch: p.requireFootprintMatch,
             requireLcsc: p.requireLcsc,
             limit: p.limit
           });

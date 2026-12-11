@@ -34,6 +34,7 @@ import {
   type CliExecOutput,
   type CliProcessRunner
 } from "../../src/eda/cli/locator.ts";
+import { rankAndFilterLibraryItems } from "../../src/eda/cli/library.ts";
 
 interface MockCliState {
   version: string;
@@ -291,6 +292,29 @@ function createMockCliRunner(initial?: Partial<MockCliState>): {
   return { runner, state };
 }
 
+test("器件库严格封装模式拒绝错误封装类别并保留默认宽松检索", () => {
+  const item = {
+    uuid: "dev-sot23",
+    libraryUuid: "sys-lib",
+    name: "Example IC",
+    supplierId: "C12345",
+    footprintName: "SOT-23-6"
+  };
+  const defaults = rankAndFilterLibraryItems([item], {
+    query: "Example IC",
+    preferredFootprint: "SOT-23",
+    limit: 4
+  });
+  assert.equal(defaults.length, 1, "默认仍把 preferredFootprint 当作排序偏好");
+  const strict = rankAndFilterLibraryItems([item], {
+    query: "Example IC",
+    preferredFootprint: "SOT-23",
+    requireFootprintMatch: true,
+    limit: 4
+  });
+  assert.deepEqual(strict, [], "严格模式不得把 SOT-23-6 当成 SOT-23");
+});
+
 test("Phase 3: 嘉立创EDA CLI 桥接、版本门禁、会话零泄漏与官方器件库", async (t) => {
   await t.test("1. 版本门禁与非纯净 stdout JSON 信封解析", () => {
     assert.equal(isVersionAtLeast("4.1.94"), true);
@@ -467,6 +491,19 @@ test("Phase 3: 嘉立创EDA CLI 桥接、版本门禁、会话零泄漏与官方
       });
       assert.equal(searchRes.ok, true);
       assert.match(searchRes.output, /AMS1117-3\.3/);
+
+      const strictFootprintRes = await executor.execute({
+        id: "t-search-strict-footprint",
+        name: "eda_lib_search",
+        rawArguments: JSON.stringify({
+          lcsc: "C6186",
+          preferredFootprint: "SOT-23",
+          requireFootprintMatch: true
+        })
+      });
+      assert.equal(strictFootprintRes.ok, true);
+      assert.match(strictFootprintRes.output, /"noMatch":true/);
+      assert.match(strictFootprintRes.output, /"count":0/);
 
       const invokesBeforePins = mock.state.invokeCount;
       const pinsRes = await executor.execute({
