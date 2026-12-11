@@ -49,6 +49,11 @@ export interface AutoRoutePcbOptions {
   readonly viaHoleMil?: number | undefined;
   /** 过孔外径（mil，默认 24，满足嘉立创 JLCPCB Capability 最小 24 mil 外径，同步自 eda_pcb_rules.viaRule） */
   readonly viaDiameterMil?: number | undefined;
+  /**
+   * 已由铺铜完全连通、无需再走线的网络（如铺铜后的 GND）。
+   * 这些网络不参与布线，也不计入未布通网络，避免为已被铜皮吸收的短走线触发提交前回读失败。
+   */
+  readonly skipNets?: readonly string[] | undefined;
 }
 
 export interface AutoRoutePcbResult {
@@ -293,6 +298,73 @@ function buildPadMstEdges(
 /**
  * 基于真实 PCB 几何执行确定性双层正交自动布线与 EP 散热过孔布置。
  */
+/**
+ * 近共线合并：同网同层、轴向平行、垂向中心线偏差 <= NEAR_COLLINEAR_TOL 且沿轴区间重叠/相接的段，
+ * 合并为一条（取最长段的垂向坐标）。消除 A* 网格吸附在相邻段间引入的亚 2mil 错位冗余段——
+ * 此类冗余段经客户端同网重叠铜合并/规范化后，精确共线回读会误判缺失并触发整批回滚（零走线）。
+ * 仅合并同网同层且沿轴重叠的段，不会误并distinct平行走线。
+ */
+export const NEAR_COLLINEAR_TOL = 3;
+export function mergeNearCollinearSameNet(segs: readonly RoutedTrackSegment[]): RoutedTrackSegment[] {
+  const out: RoutedTrackSegment[] = [];
+  const buckets = new Map<string, RoutedTrackSegment[]>();
+  for (const s of segs) {
+    const horizontal = Math.abs(s.startY - s.endY) <= 0.1;
+    const vertical = Math.abs(s.startX - s.endX) <= 0.1;
+    if (!horizontal && !vertical) { out.push(s); continue; }
+    const key = `${s.net}|${s.layerId}|${horizontal ? "h" : "v"}`;
+    const list = buckets.get(key) ?? [];
+    list.push(s);
+    buckets.set(key, list);
+  }
+  for (const [key, group] of buckets) {
+    const horizontal = key.endsWith("|h");
+    const items = group.map((s) => ({
+      perp: horizontal ? (s.startY + s.endY) / 2 : (s.startX + s.endX) / 2,
+      lo: horizontal ? Math.min(s.startX, s.endX) : Math.min(s.startY, s.endY),
+      hi: horizontal ? Math.max(s.startX, s.endX) : Math.max(s.startY, s.endY),
+      width: s.widthMil, net: s.net, layerId: s.layerId
+    })).sort((a, b) => a.perp - b.perp || a.lo - b.lo);
+    let cluster: typeof items = [];
+    const flush = (): void => {
+      if (!cluster.length) return;
+      cluster.sort((a, b) => a.lo - b.lo);
+      let cur = { ...cluster[0]! };
+      let dominantPerp = cur.perp;
+      let dominantLen = cur.hi - cur.lo;
+      const emit = (c: typeof cur, perp: number): void => {
+        const lo = roundCoord(c.lo, 2);
+        const hi = roundCoord(c.hi, 2);
+        const p = roundCoord(perp, 2);
+        out.push(horizontal
+          ? { net: c.net, layerId: c.layerId, widthMil: c.width, startX: lo, startY: p, endX: hi, endY: p }
+          : { net: c.net, layerId: c.layerId, widthMil: c.width, startX: p, startY: lo, endX: p, endY: hi });
+      };
+      for (let i = 1; i < cluster.length; i += 1) {
+        const next = cluster[i]!;
+        if (next.lo <= cur.hi + 0.15) {
+          cur.hi = Math.max(cur.hi, next.hi);
+          cur.width = Math.max(cur.width, next.width);
+          if (next.hi - next.lo > dominantLen) { dominantLen = next.hi - next.lo; dominantPerp = next.perp; }
+        } else {
+          emit(cur, dominantPerp);
+          cur = { ...next };
+          dominantPerp = cur.perp;
+          dominantLen = cur.hi - cur.lo;
+        }
+      }
+      emit(cur, dominantPerp);
+      cluster = [];
+    };
+    for (const it of items) {
+      if (cluster.length && it.perp - cluster[cluster.length - 1]!.perp > NEAR_COLLINEAR_TOL) flush();
+      cluster.push(it);
+    }
+    flush();
+  }
+  return out;
+}
+
 export function autoRoutePcbGeometry(
   pcb: Eprj3PcbGeometry,
   options?: AutoRoutePcbOptions
@@ -1094,8 +1166,9 @@ export function autoRoutePcbGeometry(
   };
 
   // 3. 按工程优先级逐网布线（SW 开关热回路 -> BOOT 自举 -> VIN/VOUT 功率轨 -> FB/EN 敏感控制 -> 普通信号 -> GND）
+  const skipNetSet = new Set((options?.skipNets ?? []).map((n) => n.trim().toUpperCase()));
   const baseNetEntries = [...padsByNet.entries()]
-    .filter(([, pads]) => pads.length >= 2)
+    .filter(([netName, pads]) => pads.length >= 2 && !skipNetSet.has(netName.trim().toUpperCase()))
     .sort(([nA, pA], [nB, pB]) => {
       const rank = (name: string): number => {
         if (SW_NOISY_NET_RE.test(name)) return 0;
@@ -1301,7 +1374,7 @@ export function autoRoutePcbGeometry(
       });
     }
 
-    return merged;
+    return mergeNearCollinearSameNet(merged);
   };
 
   // 同网完全重合过孔去重（保留精确复用，避免重复创建同点过孔）

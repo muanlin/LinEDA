@@ -25,6 +25,8 @@ interface BailianModelConfig {
   readonly providerLabel: string;
   readonly baseUrl: string;
   readonly model: string;
+  readonly contextWindow: number;
+  readonly maxOutputTokens: number;
   readonly apiKeyEnvName: string;
   readonly enableThinking: boolean;
   readonly timeoutMs: number;
@@ -61,6 +63,8 @@ function readConfig(raw: unknown): BailianModelConfig {
   const model = raw["model"] ?? BAILIAN_SHARED_DEFAULTS.profiles[profile];
   const apiKeyEnvName = raw["apiKeyEnvName"] ?? BAILIAN_SHARED_DEFAULTS.apiKeyEnvName;
   const enableThinking = raw["enableThinking"] ?? BAILIAN_SHARED_DEFAULTS.enableThinking;
+  const contextWindow = raw["contextWindow"] ?? BAILIAN_SHARED_DEFAULTS.contextWindow;
+  const maxOutputTokens = raw["maxOutputTokens"] ?? BAILIAN_SHARED_DEFAULTS.maxOutputTokens;
   const timeoutMs = raw["timeoutMs"];
   const maxCalls = raw["maxCalls"];
   const defaultMaxTokens = raw["defaultMaxTokens"];
@@ -73,10 +77,16 @@ function readConfig(raw: unknown): BailianModelConfig {
     model.trim() === "" ||
     typeof apiKeyEnvName !== "string" ||
     apiKeyEnvName.trim() === "" ||
-    typeof enableThinking !== "boolean"
+    typeof enableThinking !== "boolean" ||
+    typeof contextWindow !== "number" ||
+    !Number.isFinite(contextWindow) ||
+    contextWindow < 1024 ||
+    typeof maxOutputTokens !== "number" ||
+    !Number.isFinite(maxOutputTokens) ||
+    maxOutputTokens < 256
   ) {
     throw new Error(
-      "model-bailian 配置必须包含 providerLabel、baseUrl、model、apiKeyEnvName 字符串和 enableThinking 布尔值"
+      "model-bailian 配置必须包含有效的 providerLabel、baseUrl、model、apiKeyEnvName、enableThinking、contextWindow 和 maxOutputTokens"
     );
   }
 
@@ -94,6 +104,8 @@ function readConfig(raw: unknown): BailianModelConfig {
     providerLabel: providerLabel.trim(),
     baseUrl: baseUrl.replace(/\/+$/, ""),
     model: model.trim(),
+    contextWindow: Math.floor(contextWindow),
+    maxOutputTokens: Math.floor(maxOutputTokens),
     apiKeyEnvName: apiKeyEnvName.trim(),
     enableThinking,
     timeoutMs: typeof timeoutMs === "number" && timeoutMs > 0 ? timeoutMs : BAILIAN_SHARED_DEFAULTS.timeoutMs,
@@ -278,6 +290,9 @@ function serializeMessages(messages: readonly ChatMessage[]): Array<Record<strin
         type: "function",
         function: { name: call.name, arguments: call.rawArguments }
       }));
+      if (typeof message.reasoningContent === "string" && message.reasoningContent.trim().length > 0) {
+        out["reasoning_content"] = message.reasoningContent;
+      }
     }
     if (message.role === "tool" && message.toolCallId) {
       out["tool_call_id"] = message.toolCallId;
@@ -385,6 +400,8 @@ async function* readSseData(body: ReadableStream<Uint8Array>): AsyncGenerator<st
 export class BailianModelProvider implements ModelProvider {
   readonly name: string;
   readonly thinkingLevel: "enabled" | "disabled";
+  readonly contextWindow: number;
+  readonly maxOutputTokens: number;
   private callsUsed = 0;
   private readonly fetchImpl: typeof fetch;
   private readonly options: BailianProviderOptions;
@@ -406,6 +423,8 @@ export class BailianModelProvider implements ModelProvider {
     this.options = options;
     this.name = `${options.providerLabel}:${options.model}`;
     this.thinkingLevel = options.enableThinking ? "enabled" : "disabled";
+    this.contextWindow = options.contextWindow;
+    this.maxOutputTokens = options.maxOutputTokens;
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
@@ -637,6 +656,8 @@ export default definePlugin({
       displayName: `${config.providerLabel}:${model}`,
       description: `百炼模型 ID ${model}`,
       envNames: [config.apiKeyEnvName],
+      contextWindow: config.contextWindow,
+      maxOutputTokens: config.maxOutputTokens,
       thinking: config.enableThinking ? "enabled" : "disabled",
       configured: true,
       active: model === activeModel

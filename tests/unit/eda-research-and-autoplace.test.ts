@@ -1,11 +1,10 @@
 /**
  * LinEDA - 联网检索多引擎/直连阅读与原理图自动布局翻页确定性测试
  *
- * 回归背景（2026-12-09 实测）：
- * - 本机 html.duckduckgo.com / r.jina.ai CONNECT_TIMEOUT，cn.bing.com 与原厂直连可达；
- *   原实现硬编码 DDG+Jina 且 redirect:"error"，导致 eda_research 持续 fetch failed；
+ * 回归背景：
+ * - 搜索仅使用 Bing cn → www 与可选 DeepSeek Search，Jina 仅用于资料阅读兜底；
  * - autoPlaceSchematic 单页 4×7=28 槽位，37 器件溢出硬报错阻断 eda_design_plan。
- * 覆盖：Bing 优先与 ck/a 解包、允许域过滤、DDG 兜底、直连阅读摘录、跳转出域回退、
+ * 覆盖：Bing 优先与 ck/a 解包、允许域过滤、attempt 诊断、直连阅读摘录、跳转出域回退、
  * PDF 内置解析与回退转码、37 器件自动翻页且连通性门禁通过。
  * 网络全部使用注入的 fake request，不联网；磁盘零写入。
  */
@@ -16,7 +15,7 @@ import type { DesignSpec } from "../../src/eda/contracts/eda.ts";
 import { autoPlaceSchematic } from "../../src/eda/design/auto-wire.ts";
 import { runPrewriteConnectivityGate } from "../../src/eda/design/connectivity-gate.ts";
 import { materializeDesignSpec } from "../../src/eda/design/project-builder.ts";
-import { EdaResearchError, readEdaSource, searchEdaSources } from "../../src/eda/workflow/research.ts";
+import { EdaResearchError, isSourceUrl, readEdaSource, searchEdaSources } from "../../src/eda/workflow/research.ts";
 
 function htmlResponse(body: string, url: string, contentType = "text/html; charset=utf-8"): Response {
   const res = new Response(body, { status: 200, headers: { "content-type": contentType } });
@@ -51,24 +50,34 @@ test("searchEdaSources: Bing 优先、ck/a 解包与允许域过滤", async () =
   };
   const results = await searchEdaSources("SC8701 datasheet", AbortSignal.timeout(5000), request);
   assert.equal(called[0], "cn.bing.com");
-  assert.equal(results.length, 2);
-  assert.equal(results[0]?.url, "https://www.ti.com/product/SC8701");
-  assert.equal(results[1]?.url, "https://www.analog.com/en/products/ltc3119.html");
+  assert.equal(results.results.length, 2);
+  assert.equal(results.results[0]?.url, "https://www.ti.com/product/SC8701");
+  assert.equal(results.results[1]?.url, "https://www.analog.com/en/products/ltc3119.html");
+  assert.deepEqual(results.attempts[0], {
+    engine: "cn.bing.com",
+    query: "SC8701 datasheet",
+    outcome: "hits",
+    status: 200,
+    rawCount: 3,
+    allowedCount: 2
+  });
 });
 
-test("searchEdaSources: Bing 不可达时回退 DuckDuckGo html", async () => {
-  const ddgHtml = '<a rel="nofollow" class="result__a" href="https://www.ti.com/product/TPS55288">TPS55288</a>';
+test("searchEdaSources: Bing cn 无命中时尝试 Bing www，不访问其他搜索引擎", async () => {
   const called: string[] = [];
   const request: typeof fetch = async (input) => {
     const url = new URL(String(input));
     called.push(url.hostname);
-    if (url.hostname === "html.duckduckgo.com") return htmlResponse(ddgHtml, url.href);
+    if (url.hostname === "www.bing.com") {
+      return htmlResponse('<li class="b_algo"><h2><a href="https://www.ti.com/product/TPS55288">TPS55288</a></h2></li>', url.href);
+    }
+    if (url.hostname === "cn.bing.com") return htmlResponse("<html></html>", url.href);
     throw fetchFailed();
   };
   const results = await searchEdaSources("TPS55288", AbortSignal.timeout(5000), request);
-  assert.ok(called.includes("html.duckduckgo.com"));
-  assert.equal(results.length, 1);
-  assert.equal(results[0]?.url, "https://www.ti.com/product/TPS55288");
+  assert.deepEqual(called, ["cn.bing.com", "www.bing.com"]);
+  assert.equal(results.results.length, 1);
+  assert.equal(results.results[0]?.url, "https://www.ti.com/product/TPS55288");
 });
 
 test("readEdaSource: 直连原厂 HTML 本地取正文并摘录关键词", async () => {
@@ -178,8 +187,9 @@ test("searchEdaSources: 有 DEEPSEEK_API_KEY 时优先官方 Search API 并按�
     assert.equal(called[0]?.method, "POST");
     const sent = JSON.parse(called[0]?.body ?? "{}") as { query?: unknown };
     assert.ok(typeof sent.query === "string" && sent.query.length <= 128);
-    assert.equal(results.length, 1);
-    assert.equal(results[0]?.url, "https://www.southchip.com/en/product/SC8701");
+    assert.equal(results.results.length, 1);
+    assert.equal(results.results[0]?.url, "https://www.southchip.com/en/product/SC8701");
+    assert.equal(results.attempts[0]?.engine, "deepseek");
   } finally {
     process.env["DEEPSEEK_API_KEY"] = "";
   }
@@ -198,9 +208,76 @@ test("searchEdaSources: DeepSeek Search 401 时回退 Bing 引擎链", async () 
       }
       throw fetchFailed();
     };
-    const results = await searchEdaSources("SC8701", AbortSignal.timeout(5000), request);
+    const results = await searchEdaSources("SC8701 datasheet", AbortSignal.timeout(5000), request);
     assert.deepEqual(called, ["api.deepseek.com", "cn.bing.com"]);
-    assert.equal(results.length, 1);
+    assert.equal(results.results.length, 1);
+    assert.equal(results.attempts[0]?.outcome, "http-error");
+  } finally {
+    process.env["DEEPSEEK_API_KEY"] = "";
+  }
+});
+
+test("searchEdaSources: 型号优先改写并接受扩展原厂域", async () => {
+  const called: string[] = [];
+  const request: typeof fetch = async (input) => {
+    const url = new URL(String(input));
+    called.push(url.hostname);
+    if (url.hostname === "cn.bing.com") {
+      assert.equal(url.searchParams.get("q"), "TP4056 datasheet");
+      return htmlResponse([
+        '<li class="b_algo"><h2><a href="https://item.szlcsc.com/354934.html">LCSC</a></h2></li>',
+        '<li class="b_algo"><h2><a href="https://ti.com.cn/product/sample">TI CN</a></h2></li>',
+        '<li class="b_algo"><h2><a href="https://evilti.com.cn.example.org/">spoof</a></h2></li>'
+      ].join(""), url.href);
+    }
+    throw fetchFailed();
+  };
+  const result = await searchEdaSources("TP4056 Type-C lithium battery charger", AbortSignal.timeout(5000), request);
+  assert.deepEqual(called, ["cn.bing.com"]);
+  assert.deepEqual(result.results.map((item) => item.url), [
+    "https://item.szlcsc.com/354934.html",
+    "https://ti.com.cn/product/sample"
+  ]);
+  assert.equal(isSourceUrl(new URL("https://www.ti.com.cn/product/zh-cn/TLC555")), true);
+  assert.equal(isSourceUrl(new URL("https://datasheet5.oss-cn-shanghai.aliyuncs.com/x.pdf")), false);
+});
+
+test("searchEdaSources: HTTP 响应无命中不报告网络不可用，纯网络失败附带 attempts", async () => {
+  const noHits = await searchEdaSources("TPS55288 datasheet", AbortSignal.timeout(5000), async (input) => {
+    const url = new URL(String(input));
+    if (url.hostname === "cn.bing.com") return htmlResponse(
+      '<li class="b_algo"><h2><a href="https://example.com/not-allowed">other</a></h2></li>', url.href
+    );
+    throw fetchFailed();
+  });
+  assert.deepEqual(noHits.results, []);
+  assert.equal(noHits.attempts.length, 2);
+  assert.deepEqual(noHits.attempts.map((attempt) => attempt.outcome), ["no-allowed-results", "network-error"]);
+
+  await assert.rejects(
+    () => searchEdaSources("TPS55288 datasheet", AbortSignal.timeout(5000), async () => {
+      throw fetchFailed();
+    }),
+    (error: unknown) =>
+      error instanceof EdaResearchError &&
+      error.code === "network-unavailable" &&
+      error.attempts?.length === 2 &&
+      error.attempts.every((attempt) => attempt.outcome === "network-error")
+  );
+});
+
+test("searchEdaSources: 收到 HTTP 响应后解析失败记为 http-error", async () => {
+  process.env["DEEPSEEK_API_KEY"] = "unit-test-key";
+  try {
+    const result = await searchEdaSources("TPS55288 datasheet", AbortSignal.timeout(5000), async (input) => {
+      const url = new URL(String(input));
+      if (url.hostname === "api.deepseek.com") return new Response("{invalid", { status: 200 });
+      throw fetchFailed();
+    });
+    assert.deepEqual(result.results, []);
+    assert.equal(result.attempts[0]?.outcome, "http-error");
+    assert.equal(result.attempts[0]?.status, 200);
+    assert.equal(result.attempts[1]?.outcome, "network-error");
   } finally {
     process.env["DEEPSEEK_API_KEY"] = "";
   }

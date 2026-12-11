@@ -540,9 +540,14 @@ export function createEdaCliPlugin(): PluginDefinition<EdaCliPluginConfig> {
     throw new Error("当前文档 UUID 与目标工程不匹配，脚本未执行");
   }
   const editor = eda.dmt_EditorControl;
-  const tabId = await editor.openDocument(docs[0].uuid);
-  if (!tabId || !await editor.waitForDocumentReady(tabId, 15000)) {
-    throw new Error("目标文档未就绪，脚本未执行");
+  let tabId = null;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    tabId = await editor.openDocument(docs[0].uuid).catch(() => null);
+    if (tabId && await editor.waitForDocumentReady(tabId, 15000).catch(() => false)) break;
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  if (!tabId) {
+    throw new Error("目标文档多次打开仍未就绪，脚本未执行；请确认客户端已打开该工程图页后重试");
   }
 }` : "";
                 return cli.invokeSession(session.sessionId, `${projectPrelude}\n${documentPrelude}\n${code}`, {

@@ -222,16 +222,18 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
   it("资料检索只返回原厂网址，读取手册保留来源并报告拦截", async () => {
     const signal = new AbortController().signal;
     const fetchSearch: typeof fetch = async () => new Response([
-      '<a class="result__a" href="/l/?uddg=https%3A%2F%2Fwww.ti.com%2Fproduct%2FTPS63070">TI <b>TPS63070</b></a>',
-      '<a class="result__a" href="https://www.ti.com.example.org/part">Other</a>'
+      '<li class="b_algo"><h2><a href="https://www.ti.com/product/TPS63070">TI <b>TPS63070</b></a></h2></li>',
+      '<li class="b_algo"><h2><a href="https://www.ti.com.example.org/part">Other</a></h2></li>'
     ].join("\n"));
-    const results = await searchEdaSources("TPS63070", signal, fetchSearch);
-    assert.deepEqual(results, [{ title: "TI TPS63070", url: "https://www.ti.com/product/TPS63070" }]);
+    const results = await searchEdaSources("TPS63070 datasheet", signal, fetchSearch);
+    assert.deepEqual(results.results, [{ title: "TI TPS63070", url: "https://www.ti.com/product/TPS63070" }]);
     const fetchSource: typeof fetch = async () => new Response("Electrical Characteristics\nFeedback voltage: 0.8 V\nOperating conditions");
-    const read = await readEdaSource(results[0]!.url, ["feedback"], signal, fetchSource);
-    assert.equal(read.sourceUrl, results[0]!.url);
+    const read = await readEdaSource(results.results[0]!.url, ["feedback"], signal, fetchSource);
+    assert.equal(read.sourceUrl, results.results[0]!.url);
     assert.match(read.excerpts[0] ?? "", /Feedback voltage/);
-    await assert.rejects(searchEdaSources("datasheet", signal, async () => new Response("", { status: 202 })), /HTTP 202/);
+    const noHits = await searchEdaSources("datasheet", signal, async () => new Response("", { status: 202 }));
+    assert.deepEqual(noHits.results, []);
+    assert.equal(noHits.attempts.length, 2);
     await assert.rejects(readEdaSource("https://www.ti.com.example.org/", [], signal, fetchSource), /原厂/);
   });
   it("1. 立创库排序优先精确型号与有效立创 C 编号，并支持 preferredFootprint 加权", () => {
@@ -274,6 +276,20 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
 
     assert.equal(ranked.length, 2, "requireLcsc=true 应过滤无立创 C 编号的个人残缺条目");
     assert.equal(ranked[0]?.name, "TPS54202DDCR", "目标型号 TPS54202DDCR 必须排在衍生型号 TPS542021DDCR 之前");
+  });
+
+  it("按阻容查询过滤不相关器件，但不误筛型号与通用器件查询", () => {
+    const mixed: EdaLibraryDeviceItem[] = [
+      { uuid: "cap", libraryUuid: "sys", name: "100nF 0603", supplierId: "C100001", designatorPrefix: "C", footprintName: "C0603" },
+      { uuid: "res", libraryUuid: "sys", name: "RC0603", supplierId: "C100002", designatorPrefix: "R", footprintName: "R0603" },
+      { uuid: "ic", libraryUuid: "sys", name: "U0603", supplierId: "C100003", designatorPrefix: "U", footprintName: "SOT-23" }
+    ];
+    const capacitor = rankAndFilterLibraryItems(mixed, { query: "100nF 0603", requireLcsc: true, limit: 6 });
+    assert.deepEqual(capacitor.map((item) => item.uuid), ["cap"]);
+    const resistor = rankAndFilterLibraryItems(mixed, { query: "10k 0603", requireLcsc: true, limit: 6 });
+    assert.deepEqual(resistor.map((item) => item.uuid), ["res"]);
+    assert.equal(rankAndFilterLibraryItems(mixed, { query: "S8050 NPN SOT-23", requireLcsc: true, limit: 6 }).length, 3);
+    assert.equal(rankAndFilterLibraryItems(mixed, { query: "AMS1117-3.3", requireLcsc: true, limit: 6 }).length, 3);
   });
 
   it("2. 客户端在线且 mode='auto' 时严禁静默降级生成未入库假封装", async () => {

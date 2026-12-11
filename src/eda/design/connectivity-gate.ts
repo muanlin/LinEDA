@@ -11,10 +11,14 @@
  * - `PRE007`：原理图不同声明网络因导线/端口碰撞而发生电气短路（写盘前拦截整板短接）
  * - `PRE008`：原理图同页器件间距过密（写盘前预警符号/位号/旗标重叠风险）
  * - `PRE010`：已解析引脚既无网表声明，也未标为有意悬空
+ * - `PRE012`：ncPins 声明不匹配任何引脚编号（如误用引脚名），给出编号建议
+ * - `PRE013`/`PRE014`/`PRE015`：极性/引脚语义启发式预警（LED A/K 接反、NPN C/E 接反、共享 NC 网模拟悬空）
+ * - `PRE016`：连接器远离板边预警（插口可能朝板内，应靠板边且朝板外）
  */
 
 import type {
   ConnectivityIssue,
+  DesignPinSpec,
   DesignSpec,
   Eprj3PlanReport
 } from "../contracts/eda.ts";
@@ -28,6 +32,8 @@ import {
   symbolPinToSheet
 } from "../eprj3/units.ts";
 import { resolveFootprintPads, resolveSymbolPins } from "./presets.ts";
+import { isConnectorComponent } from "./auto-place.ts";
+import { checkDesignPolarity } from "./polarity-gate.ts";
 import { checkDesignBatteryCharging, TP4056X_DATASHEET } from "./battery-charging.ts";
 
 const SNAP_EPSILON = 0.5; // 原理图 0.5 unit = 5 mil 吸附容差
@@ -117,6 +123,7 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
   const allPins: ResolvedPinEntry[] = [];
   const pinByKey = new Map<string, ResolvedPinEntry>();
   const declaredPins = new Set(Object.values(spec.nets).flat());
+  const pinsByRef = new Map<string, readonly DesignPinSpec[]>();
 
   for (const place of spec.sch.place) {
     const comp = compByRef.get(place.ref);
@@ -134,6 +141,24 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
     const sheet = place.sheet ?? defaultSheet;
     const ncSet = new Set(comp.ncPins ?? []);
     const symPins = resolveSymbolPins(comp.symbol, comp.customPins);
+    pinsByRef.set(comp.ref, symPins);
+    // PRE012: ncPins 条目必须匹配真实引脚编号；按引脚名声明（如 "STDBY"）会被静默忽略，
+    // 这里显式报错并给出编号建议，避免模型盲试格式
+    const pinNumbers = new Set(symPins.map((p) => p.number));
+    for (const nc of ncSet) {
+      if (pinNumbers.has(nc)) continue;
+      const byName = symPins.find((p) => p.name.trim().toUpperCase() === nc.trim().toUpperCase());
+      const pinTable = symPins.map((p) => `${p.number}(${p.name})`).join(" ");
+      errors.push({
+        code: "PRE012",
+        severity: "error",
+        sheet,
+        ref: comp.ref,
+        fieldPath: "ncPins",
+        message: `ncPins 声明 '${comp.ref}.${nc}' 不匹配任何引脚编号${byName ? `；若指引脚 '${byName.name}' 请改用编号 '${byName.number}'` : ""}`,
+        fixHint: `ncPins 必须使用引脚编号字符串（如 components[].ncPins: ["6"]，或顶层 ncPins: {"${comp.ref}":["6"]}）。该器件引脚表：${pinTable}`
+      });
+    }
     const origin = sheetPoint(place.x, place.y);
     const rot = place.rotation ?? 0;
     const mirror = place.isMirror === true;
@@ -157,7 +182,7 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
         errors.push({
           code: "PRE010", severity: "error", sheet, ref: comp.ref, pin: p.number,
           message: `引脚 '${endpoint}'（${p.name}）未出现在设计网表中，也未声明为 NC`,
-          fixHint: "补充该引脚的目标网络，或核对器件资料后将有意悬空的脚加入 ncPins"
+          fixHint: `补充该引脚的目标网络，或核对器件资料后将有意悬空的脚按引脚编号加入该器件 ncPins（如 components[].ncPins: ["${p.number}"]，也支持顶层 ncPins: {"${comp.ref}":["${p.number}"]}；必须用编号，不能用引脚名）`
         });
       }
       pinByKey.set(endpoint, entry);
@@ -411,6 +436,27 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
     }
   }
 
+  // PRE016: 连接器应靠板边放置、插口朝板外；远离板边时预警（复现本轮 J2 电池座居中、插口朝内）
+  const CONNECTOR_EDGE_MAX_MIL = 150;
+  for (const box of allPcbCompBoxes) {
+    const comp = compByRef.get(box.ref);
+    if (!comp || !isConnectorComponent(comp)) continue;
+    const distToEdge = Math.min(
+      box.minX - boardMinX, boardMaxX - box.maxX,
+      box.minY - boardMinY, boardMaxY - box.maxY
+    );
+    if (distToEdge > CONNECTOR_EDGE_MAX_MIL) {
+      warnings.push({
+        code: "PRE016",
+        severity: "warning",
+        ref: box.ref,
+        coord: { x: box.xMil, y: box.yMil, unit: "pcb_mil" },
+        message: `连接器 '${box.ref}' 距最近板边 ${roundCoord(distToEdge, 1)} mil（> ${CONNECTOR_EDGE_MAX_MIL} mil），插口可能朝板内，不利于插拔与外壳开口`,
+        fixHint: `将 '${box.ref}' 移至板边并使插口朝板外（pcb.autoPlace 会自动把接口锚定到左/右板边），并用 pcb.edgeAccess 锁定插口面中心与出线朝向`
+      });
+    }
+  }
+
   const placements = new Map(spec.pcb?.place.map((item) => [item.ref, item]));
   const proximity = typeof spec.pcb?.autoPlace === "object" ? spec.pcb.autoPlace.proximity ?? [] : [];
   for (const constraint of proximity) {
@@ -436,23 +482,38 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
   const edgeNormal = { left: 180, right: 0, bottom: 270, top: 90 };
   for (const access of accesses) {
     const place = placements.get(access.ref);
-    const origin = place && pcbPoint(place.xMil, place.yMil);
-    const layerId = place?.layer === "bottom" ? 2 : 1;
-    const turn = place?.angle ?? 0;
-    if (origin && place?.locked === true) {
-      const mouth = footprintPadToPcb(origin, pcbPoint(access.mouthXMil, access.mouthYMil), turn, layerId);
-      const angle = access.outwardAngle * Math.PI / 180;
-      const axis = footprintPadToPcb(origin, pcbPoint(access.mouthXMil + Math.cos(angle) * 100, access.mouthYMil + Math.sin(angle) * 100), turn, layerId);
-      const heading = normalizeAngleDeg(Math.atan2(axis.y - mouth.y, axis.x - mouth.x) * 180 / Math.PI);
-      const error = Math.abs(((heading - edgeNormal[access.edge] + 540) % 360) - 180);
-      const inset = { left: mouth.x - boardMinX, right: boardMaxX - mouth.x, bottom: mouth.y - boardMinY, top: boardMaxY - mouth.y }[access.edge];
-      const spanOk = access.edge === "left" || access.edge === "right" ? mouth.y >= boardMinY && mouth.y <= boardMaxY :
-        mouth.x >= boardMinX && mouth.x <= boardMaxX;
-      if (inset <= access.maxInsetMil && error <= 0.1 && spanOk) continue;
+    const expectedHeading = edgeNormal[access.edge];
+    if (!place || place.locked !== true) {
+      errors.push({ code: "PRE009", severity: "error", ref: access.ref,
+        message: `${access.ref} 插口板边约束要求锁定落点：${place ? "pcb.place 缺少 locked: true" : "未在 pcb.place 中提供落点"}`,
+        fixHint: `在 pcb.place 中提供 { ref: '${access.ref}', xMil, yMil, angle, locked: true }，插口面朝 ${access.edge} 板边（板坐标系期望出线角 ${expectedHeading}°）` });
+      continue;
     }
+    const origin = pcbPoint(place.xMil, place.yMil);
+    const layerId = place.layer === "bottom" ? 2 : 1;
+    const turn = place.angle ?? 0;
+    const mouth = footprintPadToPcb(origin, pcbPoint(access.mouthXMil, access.mouthYMil), turn, layerId);
+    const angle = access.outwardAngle * Math.PI / 180;
+    const axis = footprintPadToPcb(origin, pcbPoint(access.mouthXMil + Math.cos(angle) * 100, access.mouthYMil + Math.sin(angle) * 100), turn, layerId);
+    const heading = normalizeAngleDeg(Math.atan2(axis.y - mouth.y, axis.x - mouth.x) * 180 / Math.PI);
+    const error = Math.abs(((heading - expectedHeading + 540) % 360) - 180);
+    const inset = { left: mouth.x - boardMinX, right: boardMaxX - mouth.x, bottom: mouth.y - boardMinY, top: boardMaxY - mouth.y }[access.edge];
+    const spanOk = access.edge === "left" || access.edge === "right" ? mouth.y >= boardMinY && mouth.y <= boardMaxY :
+      mouth.x >= boardMinX && mouth.x <= boardMaxX;
+    const failures: string[] = [];
+    if (error > 0.1) {
+      failures.push(`出线朝向实测 ${roundCoord(heading, 1)}°，${access.edge} 板边期望 ${expectedHeading}°（outwardAngle 为封装局部角：0=+X、逆时针为正，随器件 angle=${turn}° 旋转；器件 angle=0 时 ${access.edge} 边应填 outwardAngle=${expectedHeading}）`);
+    }
+    if (inset > access.maxInsetMil) {
+      failures.push(`插口中心板坐标 (${roundCoord(mouth.x, 1)}, ${roundCoord(mouth.y, 1)}) 距 ${access.edge} 板边 ${roundCoord(inset, 1)} mil，超出 maxInsetMil=${access.maxInsetMil}`);
+    }
+    if (!spanOk) {
+      failures.push(`插口中心板坐标 (${roundCoord(mouth.x, 1)}, ${roundCoord(mouth.y, 1)}) 超出 ${access.edge} 板边的横向范围`);
+    }
+    if (failures.length === 0) continue;
     errors.push({ code: "PRE009", severity: "error", ref: access.ref,
-      message: access.ref + " 插口落点未锁定，或插口面位置/方向不符合 " + access.edge + " 板边约束",
-      fixHint: "按连接器机械图修正锁定坐标、旋转及本地插口面数据，再检查插头和外壳净空" });
+      message: `${access.ref} 插口板边约束未满足：${failures.join("；")}`,
+      fixHint: "按封装几何修正 mouthXMil/mouthYMil（封装本地坐标，插口面中心通常取封装外框对应边）与 outwardAngle（期望朝向减去器件 angle），或平移锁定落点使插口贴近板边" });
   }
 
   // 3. 构建每页的几何连接图（Union-Find）并检查 PRE001 / PRE005
@@ -760,6 +821,9 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
       fixHint: `检查 design.nets 中的 ${shortedNets.map((name) => JSON.stringify(name)).join(", ")}，再定位对应 sch.wires 或 sch.flags 的合并点；不要修改无关网络`
     });
   }
+
+  // 6. PRE013/PRE014/PRE015: 极性与引脚语义启发式预警（基于真实符号引脚名，不阻断构建）
+  warnings.push(...checkDesignPolarity(spec, pinsByRef));
 
   return {
     ok: errors.length === 0,

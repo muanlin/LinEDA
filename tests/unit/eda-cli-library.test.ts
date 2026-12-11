@@ -505,6 +505,16 @@ test("Phase 3: 嘉立创EDA CLI 桥接、版本门禁、会话零泄漏与官方
       assert.match(strictFootprintRes.output, /"noMatch":true/);
       assert.match(strictFootprintRes.output, /"count":0/);
 
+      const passiveNoMatch = await executor.execute({
+        id: "t-passive-no-match",
+        name: "eda_lib_search",
+        rawArguments: JSON.stringify({ query: "100nF 0603" })
+      });
+      assert.equal(passiveNoMatch.ok, true);
+      assert.match(passiveNoMatch.output, /"noMatch":true/);
+      assert.match(passiveNoMatch.output, /100nF 0603/);
+      assert.match(passiveNoMatch.output, /不要凭记忆猜测 C 编号/);
+
       const invokesBeforePins = mock.state.invokeCount;
       const pinsRes = await executor.execute({
         id: "t-pins",

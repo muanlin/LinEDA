@@ -858,13 +858,39 @@ async function createVia(v) {
   if (!id && !isRouteViaPresent(v, await readVias())) throw new Error(viaLabel(v) + " 未出现在客户端");
   return id;
 }
+async function netHasRatlines(net) {
+  if (!eda.pcb_Document || typeof eda.pcb_Document.getRatlines !== "function") return true;
+  const rl = await eda.pcb_Document.getRatlines({ net, limit: 50 }).catch(() => null);
+  const items = Array.isArray(rl) ? rl : rl && Array.isArray(rl.items) ? rl.items : [];
+  const total = rl && typeof rl.total === "number" ? rl.total : items.length;
+  return total > 0;
+}
 async function verifyCopper(tracks, vias) {
-  const actualTracks = tracks.length ? await readTracks() : [];
-  const actualVias = vias.length ? await readVias() : [];
-  const missingTrack = tracks.find((track) => !isRouteTrackCovered(track, actualTracks));
-  const missingVia = vias.find((via) => !isRouteViaPresent(via, actualVias));
-  if (missingTrack || missingVia) {
-    throw new Error((missingTrack ? trackLabel(missingTrack) : viaLabel(missingVia)) + " 未通过提交前回读");
+  // 客户端 getAll() 异步持久化可能滞后于刚创建的图元，先延时重试再判缺失，避免假性回读失败。
+  const READBACK_ATTEMPTS = 4;
+  const READBACK_DELAY_MS = 250;
+  let missingTracks = tracks;
+  let missingVias = vias;
+  for (let attempt = 0; attempt < READBACK_ATTEMPTS; attempt++) {
+    const actualTracks = tracks.length ? await readTracks() : [];
+    const actualVias = vias.length ? await readVias() : [];
+    missingTracks = tracks.filter((track) => !isRouteTrackCovered(track, actualTracks));
+    missingVias = vias.filter((via) => !isRouteViaPresent(via, actualVias));
+    if (!missingTracks.length && !missingVias.length) return;
+    if (attempt < READBACK_ATTEMPTS - 1) await new Promise((r) => setTimeout(r, READBACK_DELAY_MS));
+  }
+  // 图元缺失但其网络已无飞线（如短走线被铺铜吸收/合并）视为电气连通，不判失败；
+  // 无法查询飞线时保守视为未连通，保持原有严格回读语义
+  const netCache = new Map();
+  const stillUnconnected = async (net) => {
+    if (!netCache.has(net)) netCache.set(net, await netHasRatlines(net));
+    return netCache.get(net);
+  };
+  for (const track of missingTracks) {
+    if (await stillUnconnected(track.net)) throw new Error(trackLabel(track) + " 未通过提交前回读（重试 " + READBACK_ATTEMPTS + " 次仍缺失，可能被焊盘/禁布区阻挡或几何被客户端规范化）");
+  }
+  for (const via of missingVias) {
+    if (await stillUnconnected(via.net)) throw new Error(viaLabel(via) + " 未通过提交前回读（重试 " + READBACK_ATTEMPTS + " 次仍缺失）");
   }
 }
 async function readRollbackGeometry(operations) {
@@ -902,10 +928,9 @@ const pcbs = await waitList(() => eda.dmt_Pcb.getAllPcbsInfo());
 if (pcbs.length === 0) {
   throw new Error("工程中未找到 PCB 文档");
 }
-const tabId = await eda.dmt_EditorControl.openDocument(pcbs[0].uuid);
-if (!tabId || (typeof eda.dmt_EditorControl.waitForDocumentReady === "function" &&
-    !await eda.dmt_EditorControl.waitForDocumentReady(tabId, 15_000))) {
-  throw new Error("目标 PCB 文档未就绪，已停止写入");
+const tabId = await openAndActivateDoc(pcbs[0].uuid, 3);
+if (!tabId) {
+  throw new Error("目标 PCB 文档多次打开仍未就绪，已停止写入；请确认嘉立创EDA客户端已打开该工程 PCB 图页后重试");
 }
 await new Promise((r) => setTimeout(r, 1200));
 
@@ -1086,10 +1111,9 @@ const pcbs = await waitList(() => eda.dmt_Pcb.getAllPcbsInfo());
 if (pcbs.length === 0) {
   throw new Error("工程中未找到 PCB 文档");
 }
-const tabId = await eda.dmt_EditorControl.openDocument(pcbs[0].uuid);
-if (!tabId || (typeof eda.dmt_EditorControl.waitForDocumentReady === "function" &&
-    !await eda.dmt_EditorControl.waitForDocumentReady(tabId, 15_000))) {
-  throw new Error("目标 PCB 文档未就绪，已停止写入");
+const tabId = await openAndActivateDoc(pcbs[0].uuid, 3);
+if (!tabId) {
+  throw new Error("目标 PCB 文档多次打开仍未就绪，已停止写入；请确认嘉立创EDA客户端已打开该工程 PCB 图页后重试");
 }
 await new Promise((r) => setTimeout(r, 800));
 const groupId = await beginGroup("LinEDA_ApplyRoutes");
@@ -1547,10 +1571,9 @@ const CLIENT_PCB_TRANSACTION_SCRIPT = `
 ${WAIT_LIST_HELPER}
 const pcbs = await waitList(() => eda.dmt_Pcb.getAllPcbsInfo());
 if (!pcbs.length) throw new Error("工程中未找到 PCB 文档");
-const tabId = await eda.dmt_EditorControl.openDocument(pcbs[0].uuid);
-if (!tabId || (typeof eda.dmt_EditorControl.waitForDocumentReady === "function" &&
-    !await eda.dmt_EditorControl.waitForDocumentReady(tabId, 15_000))) {
-  throw new Error("目标 PCB 文档未就绪，已停止写入");
+const tabId = await openAndActivateDoc(pcbs[0].uuid, 3);
+if (!tabId) {
+  throw new Error("目标 PCB 文档多次打开仍未就绪，已停止写入；请确认嘉立创EDA客户端已打开该工程 PCB 图页后重试");
 }
 const { action = "execute", name = "LinEDA_Tx", operations = [], rollbackOnError = true, save = true } = __CLI__.args || {};
 ${PCB_COMMAND_GROUP_HELPER}

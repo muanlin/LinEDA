@@ -458,6 +458,17 @@ test("Phase 2: DesignSpec 校验、写盘前连通性预检、构建、几何提
         assert.match(failedPlan.output, /"relatedNets":\[/);
         assert.match(failedPlan.output, /"status":"failed"/);
         assert.match(failedPlan.output, /design\.nets/);
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const repeated = await executor.execute({
+            id: `plan-pre007-repeat-${attempt}`,
+            name: "eda_design_plan",
+            rawArguments: JSON.stringify({ design: badNetlist })
+          });
+          assert.equal(repeated.ok, true, repeated.output);
+          if (attempt === 1) {
+            assert.match(repeated.output, /convergence-stop/);
+          }
+        }
         assert.ok(!events.includes("changed:build:TypeC_3V3_LDO"));
       } finally {
         await runtime.shutdown();

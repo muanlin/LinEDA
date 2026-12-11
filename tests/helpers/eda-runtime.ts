@@ -27,12 +27,13 @@ export interface EdaMount {
 /** EDA 只读工具名单（与 configs/eda-*.yaml 的 additionalReadOnlyTools 保持一致） */
 export const EDA_READ_ONLY_TOOLS: readonly string[] = [
   "eda_project_inspect", "eda_geometry_query", "eda_project_plan", "eda_design_plan",
+  "eda_decision_log",
   "eda_cli_doctor", "eda_cli_doc_api", "eda_cli_sessions", "eda_cli_functions", "eda_cli_format_validate",
   "eda_lib_search", "eda_lib_resolve", "eda_lib_pins", "eda_lib_footprint", "eda_lib_cbb",
   "eda_verify_all", "eda_verify_erc", "eda_verify_netlist", "eda_verify_drc",
   "eda_client_netlist", "eda_client_drc", "eda_pcb_ratlines",
   "eda_render_screenshot", "eda_delivery_report", "eda_design_rules", "eda_research",
-  "eda_workflow_stage", "eda_skill_guide", "eda_skill_check"
+  "eda_workflow_stage", "eda_independent_review", "eda_skill_guide", "eda_skill_check"
 ];
 
 /** EDA 写入工具名单（与 configs/eda-*.yaml 的 additionalBuildTools 保持一致） */

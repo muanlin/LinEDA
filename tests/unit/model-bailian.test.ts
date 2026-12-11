@@ -15,6 +15,8 @@ const commonOptions = {
   providerLabel: "阿里云百炼",
   baseUrl: "https://bailian.example/v1",
   model: "deepseek-v4-pro-0813",
+  contextWindow: 1_000_000,
+  maxOutputTokens: 384_000,
   apiKeyEnvName: "BAILIAN_API_KEY",
   apiKey: "test-key",
   enableThinking: true,
@@ -83,6 +85,8 @@ test("百炼请求启用思考并序列化图片与内置工具调用", async ()
   const response = await provider.complete(request);
   assert.equal(provider.name, "阿里云百炼:deepseek-v4-pro-0813");
   assert.equal(provider.thinkingLevel, "enabled");
+  assert.equal(provider.contextWindow, 1_000_000);
+  assert.equal(provider.maxOutputTokens, 384_000);
   assert.equal(response.reasoningContent, "reasoning");
   assert.deepEqual(response.toolCalls, [{
     id: "call_1",
@@ -114,6 +118,52 @@ test("百炼请求启用思考并序列化图片与内置工具调用", async ()
   }]);
 });
 
+test("百炼非流式续轮只回传带工具调用的 assistant reasoning_content", async () => {
+  let sentPayload: Record<string, unknown> | undefined;
+  const provider = new BailianModelProvider({
+    ...commonOptions,
+    fetchImpl: async (_input, init) => {
+      const body = init?.body;
+      if (typeof body !== "string") {
+        throw new Error("Expected request body string");
+      }
+      sentPayload = JSON.parse(body) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          choices: [{
+            finish_reason: "stop",
+            message: { content: "done" }
+          }]
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+  });
+
+  await provider.complete({
+    messages: [
+      {
+        role: "assistant",
+        content: "",
+        reasoningContent: "R1",
+        toolCalls: [{ id: "call_history", name: "report_color", rawArguments: "{}" }]
+      },
+      { role: "tool", content: "ok", toolCallId: "call_history", toolName: "report_color" },
+      { role: "assistant", content: "普通回复", reasoningContent: "不应回传" }
+    ]
+  });
+
+  assert.ok(sentPayload);
+  const messages = sentPayload["messages"];
+  assert.ok(Array.isArray(messages));
+  const toolAssistant = messages[0];
+  assert.ok(isRecord(toolAssistant));
+  assert.equal(toolAssistant["reasoning_content"], "R1");
+  const plainAssistant = messages[2];
+  assert.ok(isRecord(plainAssistant));
+  assert.equal("reasoning_content" in plainAssistant, false);
+});
+
 test("百炼流式响应保留思考、文本和分片工具调用", async () => {
   const encoder = new TextEncoder();
   const frames = [
@@ -137,6 +187,10 @@ test("百炼流式响应保留思考、文本和分片工具调用", async () =>
       const payload = JSON.parse(body) as Record<string, unknown>;
       assert.equal(payload["stream"], true);
       assert.equal(payload["enable_thinking"], true);
+      const messages = payload["messages"];
+      assert.ok(Array.isArray(messages));
+      assert.equal((messages[0] as Record<string, unknown>)["reasoning_content"], "R1");
+      assert.equal("reasoning_content" in (messages[2] as Record<string, unknown>), false);
       return new Response(
         new ReadableStream<Uint8Array>({
           start(controller) {
@@ -153,7 +207,18 @@ test("百炼流式响应保留思考、文本和分片工具调用", async () =>
   });
 
   const events = [];
-  for await (const event of provider.completeStream({ messages: [{ role: "user", content: "test" }] })) {
+  for await (const event of provider.completeStream({
+    messages: [
+      {
+        role: "assistant",
+        content: "",
+        reasoningContent: "R1",
+        toolCalls: [{ id: "call_history", name: "report_color", rawArguments: "{}" }]
+      },
+      { role: "tool", content: "ok", toolCallId: "call_history", toolName: "report_color" },
+      { role: "assistant", content: "普通回复", reasoningContent: "不应回传" }
+    ]
+  })) {
     events.push(event);
   }
   assert.deepEqual(events.slice(0, 2), [

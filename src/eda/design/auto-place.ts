@@ -60,6 +60,20 @@ const SW_NET_RE = /^(sw|lx|ph|switch|sw_[a-z0-9]+)$/i;
 const BOOT_NET_RE = /^(boot|bst|btst|boot_[a-z0-9]+)$/i;
 const SENSITIVE_NET_RE = /^(fb|comp|vref|vsense|rt|freq|ss|en|pg|p_?good|fb_[a-z0-9]+)$/i;
 const GND_NET_RE = /^(a|p|d)?gnd(\d*|_.*)?$|^vss(\d*|_.*)?$/i;
+const BATTERY_NET_RE = /^(bat|vbat|vbatt|batt|battery|cell)(\d*|_.*)?$/i;
+const CONNECTOR_HINT_RE = /usb|conn|header|hdr|jack|socket|terminal|jst|wafer|pinheader|\bph\d|\bxh\d|\bsm\d/i;
+
+/**
+ * 判断器件是否为对外接口/连接器（应靠板边放置、插口朝板外）。
+ * 依据位号前缀（J/CN/P+数字）与符号/封装/器件描述中的接口关键词，
+ * 不依赖网络名，避免电池接口（BAT）等未被输入/输出网络正则覆盖的连接器漏判。
+ */
+export function isConnectorComponent(comp: DesignComponentSpec): boolean {
+  const refUpper = comp.ref.toUpperCase();
+  if (refUpper.startsWith("J") || refUpper.startsWith("CN") || /^P\d/.test(refUpper)) return true;
+  const descriptor = [comp.symbol, comp.value, comp.device ?? "", comp.footprint].join(" ");
+  return CONNECTOR_HINT_RE.test(descriptor);
+}
 
 function getNetWeight(netName: string): number {
   if (SW_NET_RE.test(netName)) return 14;
@@ -230,11 +244,12 @@ function classifyComponentRole(
     valUpper.includes("LED") ||
     [...nets].some((n) => /led/i.test(n));
 
-  if ((refUpper.startsWith("J") || refUpper.startsWith("P") || refUpper.startsWith("CN")) && hasInput && !hasOutput) {
-    return "input_conn";
-  }
-  if ((refUpper.startsWith("J") || refUpper.startsWith("P") || refUpper.startsWith("CN")) && hasOutput) {
-    return "output_conn";
+  const hasBattery = [...nets].some((n) => BATTERY_NET_RE.test(n));
+  const isConn = isConnectorComponent(comp) ||
+    (refUpper.startsWith("P") && (hasInput || hasOutput || hasBattery));
+  if (isConn) {
+    // 连接器一律锚定板边、插口朝板外：纯输出接口靠右板边，其余（含电池/电源输入）靠左板边
+    return hasOutput && !hasInput && !hasBattery ? "output_conn" : "input_conn";
   }
   if (refUpper.startsWith("U")) return "main_ic";
   if (refUpper.startsWith("L")) return "power_inductor";

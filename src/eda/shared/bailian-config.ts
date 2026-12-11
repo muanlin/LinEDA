@@ -4,6 +4,9 @@ export const BAILIAN_SHARED_DEFAULTS = {
   apiKeyEnvName: "BAILIAN_API_KEY",
   legacyApiKeyEnvName: "DEEPSEEK_API_KEY",
   enableThinking: true,
+  // DeepSeek V4 model specs: https://api-docs.deepseek.com/quick_start/pricing
+  contextWindow: 1_000_000,
+  maxOutputTokens: 384_000,
   timeoutMs: 120_000,
   maxCalls: 500,
   defaultMaxTokens: 32_768,
@@ -14,7 +17,7 @@ export const BAILIAN_SHARED_DEFAULTS = {
   ] as const,
   profiles: {
     flash: "deepseek-v4.1-flash-1017",
-    pro: "deepseek-v4-pro"
+    pro: "deepseek-v4-pro-0813"
   }
 } as const;
 

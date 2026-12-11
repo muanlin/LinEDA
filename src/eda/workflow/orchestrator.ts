@@ -9,7 +9,6 @@
 
 import type {
   EdaClientDrcResult,
-  EdaConvergenceStatus,
   EdaDeliveryReport,
   EdaDrcRules,
   EdaManufactureService,
@@ -21,6 +20,8 @@ import type {
   Eprj3EngineService
 } from "../contracts/eda.ts";
 import { formatDesignRules } from "./design-rules.ts";
+import { evaluateRepairConvergence } from "../shared/convergence.ts";
+export { evaluateRepairConvergence } from "../shared/convergence.ts";
 
 export async function routeAndReviewDesign(
   eprj3: Eprj3EngineService,
@@ -115,7 +116,7 @@ export function buildHardwareRolePrompt(role: EdaWorkflowRole, taskContext: stri
         "你当前扮演【资深原理图硬件工程师】角色。",
         "硬性规范：",
         "1. 【先选型核库再设计】全部 BOM 器件必须先用 eda_lib_search(queries=[...], preferredFootprint=...) 一次性批量在嘉立创系统库与立创商城检索，再用 eda_lib_resolve(items=[...]) 一次性批量拉取官方真实引脚、封装名、footprintSizeMm 与 description（核对同步 vs 异步拓扑——如 TPS54202/TPS54302 为同步降压内置下管，无需额外续流肖特基二极管，确认 Vref、耐压/电流余量与封装大小），严禁凭记忆猜脚位或跳过库校验。",
-        "2. 启用 sch.autoWire: true 与 eda_project_build(mode='client') 官方两阶段实例化；所有元件置于 A4 安全区 x∈[100, 1060], y∈[230, 740]（严格避开右下角标题栏 y<=200），按「左输入端子/滤波 → 中主控 IC → 右水平功率电感/输出滤波/反馈分压/输出端子」紧凑从左到右排布；并联电容水平间距 >= 75、主控周边留白 >= 150；功率电感水平、去耦电容与分压电阻竖直；value 统一写简洁工程值（如 10uH/3A、100k、100nF）。",
+        "2. 启用 sch.autoWire: true，用 sch.autoPlaceGroups 表达功能分组与左→右信号顺序（输入/滤波 → 主控 IC → 功率电感/输出滤波/反馈分压 → 输出端子），只在必要位置提供 10 mil 坐标；通过 eda_project_build(mode='client') 两阶段实例化。功率电感水平，去耦电容与分压电阻竖直；value 写简洁工程值（如 10uH/3A、100k、100nF）。",
         "3. 显式落实硬件暗知识（如异步 Buck 配肖特基续流二极管 K→SW、A→GND；USB-C CC1/CC2 独立 5.1kΩ 下拉；NC 引脚不得连线；FB 分压按真实 Vref 核算）。",
         "4. 先跑 eda_design_plan 预检，构建后直接跑 eda_verify_all（自动复用缓存的 DesignSpec，无需重复传参）、eda_client_drc 与 eda_render_screenshot 视觉自检清零问题。",
         "",
@@ -153,55 +154,6 @@ export function buildHardwareRolePrompt(role: EdaWorkflowRole, taskContext: stri
         `任务上下文：\n${taskContext}`
       ].join("\n");
   }
-}
-
-/**
- * 评估多轮修复收敛状态，防止 LLM 在 DRC 报错闭环中陷入死循环或震荡：
- * - errorCount === 0：立即收敛通过；
- * - 达到 maxIterations：停止；
- * - 连续两轮未见错误数净减少（curr >= prev 且 prev >= prev2）：判定震荡/停滞并中止。
- */
-export function evaluateRepairConvergence(
-  errorHistory: readonly number[],
-  maxIterations = 5
-): EdaConvergenceStatus {
-  const iteration = errorHistory.length;
-  if (iteration === 0) {
-    return { iteration: 0, maxIterations, errorHistory, shouldStop: false };
-  }
-  const latest = errorHistory[iteration - 1]!;
-  if (latest === 0) {
-    return {
-      iteration,
-      maxIterations,
-      errorHistory,
-      shouldStop: true,
-      reason: "全部离线规则错误已清零（收敛成功）"
-    };
-  }
-  if (iteration >= maxIterations) {
-    return {
-      iteration,
-      maxIterations,
-      errorHistory,
-      shouldStop: true,
-      reason: `已达到最大修复迭代上限 (${maxIterations})，仍余 ${latest} 项错误，请人工介入排查阻塞项`
-    };
-  }
-  if (iteration >= 3) {
-    const prev = errorHistory[iteration - 2]!;
-    const prev2 = errorHistory[iteration - 3]!;
-    if (latest >= prev && prev >= prev2) {
-      return {
-        iteration,
-        maxIterations,
-        errorHistory,
-        shouldStop: true,
-        reason: `检测到修复停滞/震荡（近三轮错误数: ${prev2} -> ${prev} -> ${latest}），已中止自动重试以防死循环`
-      };
-    }
-  }
-  return { iteration, maxIterations, errorHistory, shouldStop: false };
 }
 
 function renderDeliveryMarkdown(report: Omit<EdaDeliveryReport, "markdown">): string {

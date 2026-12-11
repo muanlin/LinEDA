@@ -1,6 +1,6 @@
 # LinEDA 总体架构与分阶段实施方案
 
-> **实现基线**：LinEDA `1.2.3`（应用包形态：基座由 `lincode` 运行时依赖提供，仓库内仅保留 EDA 领域代码与插件）。本文保留 Phase 0–6 的设计路线与验收目标。实际入口与当前实现见 [README](../README.md) 与 [docs/MIGRATION_PROGRESS.md](MIGRATION_PROGRESS.md)，客户端能力按实机结果验收。
+> **实现基线**：LinEDA `1.2.5`（应用包形态：基座由 `lincode` 运行时依赖提供，仓库内仅保留 EDA 领域代码与插件）。本文保留 Phase 0–6 的设计路线与验收目标。实际入口与当前实现见 [README](../README.md) 与 [docs/MIGRATION_PROGRESS.md](MIGRATION_PROGRESS.md)，客户端能力按实机结果验收。
 > **基线参考**：
 > - 上游框架：[muanlin/LinCode](https://github.com/muanlin/LinCode)（v1.4.1 初始基线，文档工具同步自 v1.4.4）
 > - 工程格式：嘉立创EDA专业版 `.eprj3` 文件夹工程与 V3 日志记录规范（`easyeda-eprj3-format`）
@@ -396,7 +396,7 @@ flowchart LR
 | **Phase 2：`.eprj3` 离线引擎** | 实现 `src/eda/eprj3/*`（目录加载、V3 双段日志无损编解码、`SCH_PAGE`/`PCB`/`SYMBOL`/`FOOTPRINT` 模型、双尺度强类型坐标变换）、`src/eda/design/*`（`DesignSpec` 校验与构建器）、`eda-eprj3` 插件 | 基于合成 `.eprj3` 夹具的单测覆盖解析、无损回写、增量 patch、引脚/焊盘坐标提取与单位守卫 |
 | **Phase 3：嘉立创EDA CLI 与器件库** | 实现 `src/eda/cli/*`（二进制探测、`doctor` 版本门禁 `>= 4.1.94`、`--owner` 后台桥接、`PluginScope` 托管无头会话、`invoke` 参数安全封装）、`eda-cli` 与 `eda-library` 插件（含本地缓存） | Mock CLI 进程单测覆盖超时/崩溃/热重载会话零泄漏与路径越界拦截；用户本机 `lceda-pro doctor` 与 LCSC 查件实机联调通过 |
 | **Phase 4：五级离线校验引擎** | 实现 `src/eda/verify/*`（Format Gate、ERC `E001–E007`、Layout Lint `L001–L010`、Design Intent `I001–I008`、Netlist Audit、Local DRC `D001–D014`）与 `eda-verify` 插件 | 正反例合成夹具测试覆盖全部规则码，误报/漏报可控，返回精确坐标与修复提示 |
-| **Phase 5：制造交付、视觉自检与工作流** | 实现 `eda-manufacture`（客户端网表/DRC、铺铜重建、PNG 截图、自动/脚本布线桥接、制造文件导出）与 `eda-workflow`（全流程状态机、多模态视觉自检闭环、三角色子代理协同、双栏透明验证报告） | 端到端集成测试（Mock 模型 + Mock CLI）跑通完整闭环；用户实机完成典型小板（如 USB-C 电源/串口板）端到端生成并在嘉立创EDA中打开验证 |
+| **Phase 5：制造交付、视觉自检与工作流** | 实现 `eda-manufacture`（客户端网表/DRC、铺铜重建、PNG 截图、自动/脚本布线桥接、制造文件导出）与 `eda-workflow`（全流程状态机、默认决策表、冻结决策账本、预检/布线收敛守卫、隔离只读独立评审、多模态视觉自检闭环、三角色协同、双栏透明验证报告） | 端到端集成测试（Mock 模型 + Mock CLI）跑通完整闭环；用户实机完成典型小板（如 USB-C 电源/串口板）端到端生成并在嘉立创EDA中打开验证 |
 | **Phase 6：Web UI EDA 面板与评测发布** | 实现 `eda-web-panel`（零构建原生 HTML/CSS/JS 工程树、截图缩放查看、网表/BOM 检索、ERC/DRC 分级高亮面板）、典型电路基准评测套件、完整文档体系（`docs/modules/*`）与打包发布检查 | Web UI 端到端测试与 XSS/Token 安全测试通过；`npm pack --dry-run` 干净；首版正式里程碑发布 |
 
 ---

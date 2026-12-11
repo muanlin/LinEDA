@@ -31,6 +31,8 @@ plugins:
         - eda_project_inspect
         - eda_geometry_query
         - eda_project_plan
+        - eda_decision_log
+        - eda_independent_review
         - eda_design_plan
         - eda_cli_doctor
         - eda_cli_doc_api
@@ -101,6 +103,8 @@ plugins:
   - id: eda-workflow
     packageName: lineda
     subpath: ./eda/plugins/workflow
+    config:
+      decisionProfile: deepseek-v4-pro
   - id: eda-jlc-skill
     packageName: lineda
     subpath: ./eda/plugins/jlc-skill
@@ -113,9 +117,9 @@ plugins:
       maxTotalChars: 2400000
   - id: compaction-basic
     config:
-      maxContextTokens: 1000000
-      thresholdRatio: 0.75
-      preserveRecentGroups: 12
+      maxContextTokens: 262144
+      thresholdRatio: 0.45
+      preserveRecentGroups: 6
       maxUncompactedMessages: 0
   - id: task-plan
   - id: trajectory
@@ -129,6 +133,19 @@ plugins:
       maxSteps: 50
       maxToolCalls: 80
   - id: subagent
+    config:
+      readOnlyTools:
+        - eda_project_inspect
+        - eda_geometry_query
+        - eda_verify_all
+        - eda_verify_erc
+        - eda_verify_netlist
+        - eda_verify_drc
+        - eda_client_drc
+        - eda_client_netlist
+        - eda_pcb_ratlines
+        - eda_render_screenshot
+        - eda_design_rules
   - id: lineda-tui-logo
     packageName: lineda
     subpath: ./tui/plugins/logo
@@ -139,4 +156,4 @@ plugins:
   - id: cli-tui
     config:
       productName: LinEDA
-      productVersion: 1.2.3
+      productVersion: 1.2.5

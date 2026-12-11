@@ -217,6 +217,10 @@ export interface DesignComponentSpec {
   readonly footprint: string;
   readonly lcsc?: string | undefined;
   readonly device?: string | undefined;
+  /**
+   * 有意悬空的引脚，必须使用符号引脚编号字符串（如 ["6"]，不能用引脚名 "STDBY"）。
+   * 输入侧也接受顶层 design.ncPins: { "U2": ["6"] } 语法糖，校验时合并到本字段。
+   */
   readonly ncPins?: readonly string[] | undefined;
   readonly customPins?: readonly DesignPinSpec[] | undefined;
   readonly customPads?: readonly DesignPadSpec[] | undefined;
@@ -371,9 +375,14 @@ export interface DesignSpec {
 export interface DesignPcbEdgeAccess {
   readonly ref: string;
   readonly edge: "left" | "right" | "bottom" | "top";
-  /** 插口面中心与出线方向，使用封装本地坐标。 */
+  /** 插口面中心，使用封装本地坐标（mil，随器件 angle 旋转）。 */
   readonly mouthXMil: number;
   readonly mouthYMil: number;
+  /**
+   * 出线方向角，封装本地坐标：0=+X、逆时针为正，随器件 angle 一起旋转。
+   * 板边期望朝向（板坐标系）：right=0、top=90、left=180、bottom=270；
+   * 器件 angle=0 时 top 边应填 90，器件 angle≠0 时应填「期望朝向 - angle」。
+   */
   readonly outwardAngle: number;
   readonly maxInsetMil: number;
 }
@@ -381,7 +390,9 @@ export interface DesignPcbEdgeAccess {
 // ── 写盘前连通性预检、构建与记录级增量 Patch ────────────────────────────
 
 export interface ConnectivityIssue {
-  readonly code: "PRE001" | "PRE002" | "PRE003" | "PRE004" | "PRE005" | "PRE006" | "PRE007" | "PRE008" | "PRE009" | "PRE010" | "PRE011";
+  readonly code:
+    | "PRE001" | "PRE002" | "PRE003" | "PRE004" | "PRE005" | "PRE006" | "PRE007"
+    | "PRE008" | "PRE009" | "PRE010" | "PRE011" | "PRE012" | "PRE013" | "PRE014" | "PRE015" | "PRE016";
   readonly severity: "error" | "warning";
   readonly fieldPath?: string | undefined;
   readonly sheet?: string | undefined;

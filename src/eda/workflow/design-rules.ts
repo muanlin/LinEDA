@@ -6,7 +6,9 @@
  * 提炼为可直接注入提示词或按需查询的精炼约束。
  */
 
-export type EdaDesignRuleDomain = "schematic" | "power" | "signal" | "pour_and_rules" | "all";
+import { formatDesignDefaults } from "./design-defaults.ts";
+
+export type EdaDesignRuleDomain = "schematic" | "power" | "signal" | "pour_and_rules" | "defaults" | "all";
 
 export const SCHEMATIC_DESIGN_RULES: readonly string[] = [
   "紧凑模块化布局（参考工业级主板原理图标准）：按功能模块紧凑分组、居中偏上排布在 A4 图框核心区（单模块电源水平跨度约 450–700、竖直跨度约 250–380，避开右下标题栏），严禁把元件零散甩到图页四角留大片空白；",
@@ -43,6 +45,12 @@ export const POUR_AND_RULE_MANAGER_RULES: readonly string[] = [
 
 export function formatDesignRules(domain: EdaDesignRuleDomain): string {
   const sections: string[] = [];
+  if (domain === "all" || domain === "defaults") {
+    sections.push(formatDesignDefaults());
+  }
+  if (domain === "all") {
+    sections.push("以下区间仅用于核算与校验；未指定时一律取上方默认值。");
+  }
   if (domain === "all" || domain === "schematic") {
     sections.push("### 原理图规范\n" + SCHEMATIC_DESIGN_RULES.map((r, i) => `${i + 1}. ${r}`).join("\n"));
   }

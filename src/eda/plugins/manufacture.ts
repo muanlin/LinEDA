@@ -713,7 +713,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
         tools.register({
           name: "eda_pcb_autoroute",
           description:
-            "执行 PCB 自动布线并原生保存（默认 strategy='netclass_astar' 自研优先：采用 LinEDA 规则驱动双层正交 A* 布线器实现功率加粗、敏感信号避让 SW 与 EP 散热过孔并经官方 API 原生写入；嘉立创内置引擎 client_ultrafast / client / auto 作为可选策略。clearExisting=true 会删除所有已有走线与过孔，仅在用户明确要求整板重布且确认可丢弃铜线时使用；失败后不得用它重试。支持 fanoutFinePitch=true 原生批量扇出。",
+            "【底层】新设计布线优先用 eda_route_design；本工具用于 verifyOnly/resumePending 回读补线或用户指定引擎。执行 PCB 自动布线并原生保存（默认 strategy='netclass_astar' 自研优先：采用 LinEDA 规则驱动双层正交 A* 布线器实现功率加粗、敏感信号避让 SW 与 EP 散热过孔并经官方 API 原生写入；嘉立创内置引擎 client_ultrafast / client / auto 作为可选策略。clearExisting=true 会删除所有已有走线与过孔，仅在用户明确要求整板重布且确认可丢弃铜线时使用；失败后不得用它重试。支持 fanoutFinePitch=true 原生批量扇出。",
           parameters: {
             type: "object",
             properties: {
@@ -961,7 +961,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
         tools.register({
           name: "eda_sch_auto_layout",
           description:
-            "可选工具：调用官方原理图自动布局/自动布线与功能分组整体变换接口（SCH_Document.autoLayout / autoRouting 与 SCH_SourceDocument.getFunctionGroups / transformFunctionGroup）。原理图布局与连线默认优先使用 LinEDA 自研紧凑确定性 autoWire，本工具用于局部功能分组平移或显式对比官方排版（需 Build 模式）。",
+            "【备选】仅在用户明确要求或主流程工具无法满足时使用。可选工具：调用官方原理图自动布局/自动布线与功能分组整体变换接口（SCH_Document.autoLayout / autoRouting 与 SCH_SourceDocument.getFunctionGroups / transformFunctionGroup）。原理图布局与连线默认优先使用 LinEDA 自研紧凑确定性 autoWire，本工具用于局部功能分组平移或显式对比官方排版（需 Build 模式）。",
           parameters: {
             type: "object",
             properties: {
@@ -1008,7 +1008,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
         tools.register({
           name: "eda_pcb_auto_layout",
           description:
-            "可选工具：调用嘉立创EDA专业版官方 PCB 异步作业式自动布局引擎（PCB_Document.startAutoLayout + getAutoJobStatus 轮询）。PCB 布局默认优先使用 LinEDA 自研连通性功能分区 autoPlace，本工具按需显式调用对比（需 Build 模式）。",
+            "【备选】仅在用户明确要求或主流程工具无法满足时使用。可选工具：调用嘉立创EDA专业版官方 PCB 异步作业式自动布局引擎（PCB_Document.startAutoLayout + getAutoJobStatus 轮询）。PCB 布局默认优先使用 LinEDA 自研连通性功能分区 autoPlace，本工具按需显式调用对比（需 Build 模式）。",
           parameters: {
             type: "object",
             properties: {
@@ -1093,7 +1093,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
         tools.register({
           name: "eda_pcb_import_exchange",
           description:
-            "导入外部自动布线/布局交换文件至当前 PCB（支持 Specctra SES、JRouter Route JSON、AutoLayout JSON，配合 eda_export_mfg(includeDsn=true) 打通外部高级布线闭环，需 Build 模式）。",
+            "【备选】仅在用户明确要求或主流程工具无法满足时使用。导入外部自动布线/布局交换文件至当前 PCB（支持 Specctra SES、JRouter Route JSON、AutoLayout JSON，配合 eda_export_mfg(includeDsn=true) 打通外部高级布线闭环，需 Build 模式）。",
           parameters: {
             type: "object",
             properties: {

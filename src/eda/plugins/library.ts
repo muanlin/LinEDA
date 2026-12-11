@@ -48,6 +48,14 @@ function bboxSizeMm(bbox?: BoundingBox2D): readonly [number, number] | undefined
   return [wMm, hMm];
 }
 
+function passiveSearchHint(query: string): string | undefined {
+  const isPassive = /\b\d+(?:\.\d+)?\s*(?:uf|nf|pf|ohm|k|m|ω)\b/i.test(query);
+  if (!isPassive) return undefined;
+  const value = /\b\d+(?:\.\d+)?\s*(?:uf|nf|pf|ohm|k|m|ω)\b/i.exec(query)?.[0]?.replace(/\s+/g, "");
+  const footprint = /\b(0201|0402|0603|0805|1206|1210)\b/i.exec(query)?.[1];
+  return `被动器件请用简短关键词'${value ?? "<值>"} ${footprint ?? "<封装>"}'（如 '100nF 0603'），或换用已核实的料号；不要凭记忆猜测 C 编号。`;
+}
+
 export interface EdaLibraryPluginConfig {
   readonly cacheFilePath?: string | false | undefined;
 }
@@ -193,6 +201,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
                   query: capped[idx],
                   count: entry.items.length,
                   noMatch: entry.items.length === 0,
+                  ...(entry.items.length === 0 && capped[idx] ? { hint: passiveSearchHint(capped[idx]) } : {}),
                   fromCache: entry.fromCache,
                   items: entry.items.map(summarizeDevice)
                 }))
@@ -214,6 +223,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
             return JSON.stringify({
               count: items.length,
               noMatch: items.length === 0,
+              ...(items.length === 0 && query ? { hint: passiveSearchHint(query) } : {}),
               items: items.map(summarizeDevice)
             });
           }

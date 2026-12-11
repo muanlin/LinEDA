@@ -328,7 +328,15 @@ if ((!items || !items.length) && query) {
   if (byWd) {
     const primaryHits = byWd.get(wdPrimary) || [];
     const fallbackHits = wdPrimary !== query ? (byWd.get(query) || []) : [];
-    items = primaryHits.length > 0 ? primaryHits : fallbackHits;
+    const seen = new Set();
+    items = [...primaryHits, ...fallbackHits].filter((d) => {
+      const attrs = d.otherProperty || d.attributes || {};
+      const key = d.uuid || String(attrs['Supplier Part'] || attrs['LCSC Part'] || d.supplierId || '') + '|' + String(d.name || d.displayTitle || d.title || '');
+      if (!key || key === '|') return true;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
   }
   if (!items || !items.length) {
     items = await fuzzySearch(query, sys, effLimit, page || 1);
@@ -363,7 +371,15 @@ if (batchMap) {
   for (const m of kwMeta) {
     const primaryHits = batchMap.get(m.wdPrimary) || [];
     const fallbackHits = m.wdPrimary !== m.wdFallback ? (batchMap.get(m.wdFallback) || []) : [];
-    const chosen = primaryHits.length > 0 ? primaryHits : fallbackHits;
+    const seen = new Set();
+    const chosen = [...primaryHits, ...fallbackHits].filter((d) => {
+      const attrs = d.otherProperty || d.attributes || {};
+      const key = d.uuid || String(attrs['Supplier Part'] || attrs['LCSC Part'] || d.supplierId || '') + '|' + String(d.name || d.displayTitle || d.title || '');
+      if (!key || key === '|') return true;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
     if (chosen.length > 0) {
       out[m.index] = chosen.map((d) => mapDeviceSummary(d, sys, null)).filter(Boolean);
     }
@@ -524,6 +540,8 @@ export function rankAndFilterLibraryItems(
       t
     )
   );
+  const isCapQuery = /\b\d+(?:\.\d+)?\s*(?:uf|nf|pf)\b/i.test(qLower);
+  const isResQuery = /\b\d+(?:\.\d+)?\s*(?:ohm|k|m|ω)\b/i.test(qLower);
 
   // 去重（按 uuid 或 supplierId+name）
   const seen = new Set<string>();
@@ -604,8 +622,6 @@ export function rankAndFilterLibraryItems(
 
     // 3.5 通用贴片阻容搜索降噪：查询包含 0402/0603/0805/1206 与容值/阻值时，优先标准 MLCC/贴片电阻，抑制电解电容与 U? 异常前缀
     const smdChipMatch = /\b(0402|0603|0805|1206)\b/i.exec(qLower);
-    const isCapQuery = /\b\d+(?:\.\d+)?\s*(?:uf|nf|pf)\b/i.test(qLower);
-    const isResQuery = /\b\d+(?:\.\d+)?\s*(?:ohm|k|m|ω)\b/i.test(qLower);
     if (smdChipMatch) {
       const code = smdChipMatch[1]!.toLowerCase();
       if (fpLower === `c${code}` || fpLower === `r${code}` || fpLower.includes(code)) {
@@ -630,9 +646,21 @@ export function rankAndFilterLibraryItems(
     return score;
   };
 
+  const passiveRelevant = (item: EdaLibraryDeviceItem): boolean => {
+    const prefix = item.designatorPrefix?.trim().toUpperCase() ?? "";
+    const footprint = (item.footprintName ?? "").trim();
+    if (isCapQuery) {
+      return prefix.startsWith("C") || /^c(0201|0402|0603|0805|1206|1210)/i.test(footprint);
+    }
+    if (isResQuery) {
+      return prefix.startsWith("R") || /^r\d{4}/i.test(footprint);
+    }
+    return true;
+  };
+  const relevantPool = (isCapQuery || isResQuery) ? pool.filter(passiveRelevant) : pool;
   const footprintMatched = options.requireFootprintMatch && fpPref
-    ? pool.filter((item) => (item.footprintName ?? "").trim().toLowerCase().replace(/[^a-z0-9]/g, "") === fpPref.replace(/[^a-z0-9]/g, ""))
-    : pool;
+    ? relevantPool.filter((item) => (item.footprintName ?? "").trim().toLowerCase().replace(/[^a-z0-9]/g, "") === fpPref.replace(/[^a-z0-9]/g, ""))
+    : relevantPool;
   return [...footprintMatched]
     .map((item, idx) => ({ item, idx, score: scoreItem(item) }))
     .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx))

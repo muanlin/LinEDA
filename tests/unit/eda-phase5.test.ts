@@ -29,6 +29,9 @@ import edaManufacturePlugin from "../../src/eda/plugins/manufacture.ts";
 import edaWorkflowPlugin from "../../src/eda/plugins/workflow.ts";
 import type { EdaEventMap } from "../../src/eda/contracts/events.ts";
 import { evaluateRepairConvergence } from "../../src/eda/workflow/orchestrator.ts";
+import { createDecisionLedger } from "../../src/eda/workflow/decision-ledger.ts";
+import { formatDesignRules } from "../../src/eda/workflow/design-rules.ts";
+import { trackRepeatedSignature } from "../../src/eda/shared/convergence.ts";
 import { clearOfflineDraftMark } from "../../src/eda/eprj3/offline-draft.ts";
 import type { CliExecOutput, CliProcessRunner } from "../../src/eda/cli/locator.ts";
 
@@ -187,6 +190,31 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
     assert.match(maxHit.reason ?? "", /上限/);
   });
 
+  await t.test("决策收敛附加回归：默认决策、冻结账本与重复签名", () => {
+    const defaults = formatDesignRules("defaults");
+    assert.match(defaults, /0603/);
+    assert.ok(formatDesignRules("all").startsWith("### 默认决策"));
+
+    const ledger = createDecisionLedger();
+    const first = ledger.record([{ key: " PCB.Process ", value: "2-layer", source: "default", note: "默认工艺" }]);
+    assert.deepEqual(first.recorded, ["pcb.process"]);
+    assert.equal(ledger.record([{ key: "pcb.process", value: "2-layer", source: "default" }]).rejected.length, 0);
+    const conflict = ledger.record([{ key: "pcb.process", value: "4-layer", source: "user" }]);
+    assert.match(conflict.rejected[0]?.reason ?? "", /已冻结/);
+    assert.throws(() => ledger.reopen("pcb.process", "4-layer", "短"), /至少需要 8/);
+    const reopened = ledger.reopen("pcb.process", "4-layer", "工具错误明确要求变更工艺");
+    assert.equal(reopened.value, "4-layer");
+    assert.equal(reopened.reopened?.length, 1);
+    assert.match(ledger.render(36), /已冻结决策|已截断/);
+
+    ledger.clear();
+    assert.equal(ledger.list().length, 0);
+    const history: string[] = [];
+    assert.equal(trackRepeatedSignature(history, "PRE001|sch", 3).stop, false);
+    assert.equal(trackRepeatedSignature(history, "PRE001|sch", 3).stop, false);
+    assert.equal(trackRepeatedSignature(history, "PRE001|sch", 3).stop, true);
+  });
+
   await t.test("2. eda-manufacture 与 eda-workflow 端到端闭环（含多模态 PNG 产物与透明交付报告）", async () => {
     const workDir = await mkdtemp(join(tmpdir(), "lineda-phase5-"));
     const capturedEvents: number[] = [];
@@ -233,10 +261,20 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
         "eda_pcb_autoroute",
         "eda_render_screenshot",
         "eda_export_mfg",
-        "eda_delivery_report"
+        "eda_delivery_report",
+        "eda_decision_log",
+        "eda_independent_review"
       ]) {
         assert.ok(registry.get(tool), `应注册工具 ${tool}`);
       }
+
+      const unavailableReview = await executor.execute({
+        id: "p5-independent-review",
+        name: "eda_independent_review",
+        rawArguments: JSON.stringify({ projectDir: "demo" })
+      });
+      assert.equal(unavailableReview.ok, true);
+      assert.match(unavailableReview.output, /subagent-unavailable|改用 \/eda-review/);
 
       const built = await runtime.getService(Eprj3EngineServiceKey).buildDesign(SIMPLE_SPEC, {
         projectDir: "demo",

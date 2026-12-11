@@ -17,6 +17,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { runInNewContext } from "node:vm";
 import type {
   DesignSpec,
   EdaLibraryDeviceGeometry,
@@ -993,6 +994,9 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
     let sawBatchSearchApi = false;
     let sawFootprintGet3d = false;
     let capturedSearchArgs: Record<string, unknown> | undefined;
+    let capturedBatchScript: string | undefined;
+    let capturedSingleArgs: Record<string, unknown> | undefined;
+    let capturedSingleScript: string | undefined;
     const mockCli: JlcCliService = {
       doctor: async () => ({
         ok: true,
@@ -1008,28 +1012,44 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
         if (code.includes("batchSearchDevices") && code.includes("uid: 'lcsc'") && opts?.args?.["searchQueries"]) {
           sawBatchSearchApi = true;
           capturedSearchArgs = opts.args;
+          capturedBatchScript = code;
           return {
             ok: true,
             value: [
               [
                 {
-                  uuid: "dev-basic",
+                  uuid: "dev-diode",
                   libraryUuid: "sys",
-                  name: "RC0603FR-0710KL",
+                  name: "Bridge diode",
                   supplierId: "C25804",
-                  designator: "R?",
-                  symbolUuid: "sym-r",
-                  symbolName: "RES",
-                  footprintUuid: "fp-r0603",
-                  footprintName: "R0603",
+                  designator: "D?",
+                  symbolUuid: "sym-d",
+                  symbolName: "DIODE",
+                  footprintUuid: "fp-d0603",
+                  footprintName: "D0603",
                   isBasic: true,
-                  has3DModel: true,
-                  model3dName: "R0603_STEP",
-                  manufacturer: "YAGEO"
+                  has3DModel: false
+                },
+                {
+                  uuid: "dev-cap",
+                  libraryUuid: "sys",
+                  name: "100nF 0603",
+                  supplierId: "C25805",
+                  designator: "C?",
+                  symbolUuid: "sym-c",
+                  symbolName: "CAP",
+                  footprintUuid: "fp-c0603",
+                  footprintName: "C0603",
+                  isBasic: false
                 }
               ]
             ]
           };
+        }
+        if (code.includes("const { lcsc, query, preferBasic, limit, page } = __CLI__.args;")) {
+          capturedSingleArgs = opts?.args;
+          capturedSingleScript = code;
+          return { ok: true, value: [] };
         }
         if (code.includes("lib_Footprint.get(")) {
           sawFootprintGet3d = true;
@@ -1068,12 +1088,123 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
     };
 
     const lib = createEdaLibraryService(mockCli);
-    const batchRes = await lib.searchDevicesBatch!([{ query: "10k 0603", preferBasic: true, limit: 4 }]);
+    const batchRes = await lib.searchDevicesBatch!([{ query: "100nF 0603", preferBasic: true, limit: 4 }]);
     assert.equal(sawBatchSearchApi, true, "批量检索应走官方 batchSearchDevices({ uid: 'lcsc' }) 路径");
     const sq = capturedSearchArgs?.["searchQueries"] as Array<Record<string, unknown>> | undefined;
     assert.equal(sq?.[0]?.["preferBasic"], true);
-    assert.equal(batchRes[0]?.items[0]?.isBasic, true);
-    assert.equal(batchRes[0]?.items[0]?.has3DModel, true);
+    assert.equal(batchRes[0]?.items.length, 1, "不相关 basic 二极管应被被动器件闸门过滤");
+    assert.equal(batchRes[0]?.items[0]?.uuid, "dev-cap", "合并后的有效电容应保留并排在首位");
+    assert.ok(capturedBatchScript);
+    const scriptOutput: unknown = await runInNewContext(
+      `(async () => { ${capturedBatchScript} })()`,
+      {
+        __CLI__: { args: capturedSearchArgs },
+        eda: {
+          lib_LibrariesList: {
+            getSystemLibraryUuid: async () => "sys",
+            getAllLibrariesList: async () => []
+          },
+          lib_Device: {
+            batchSearchDevices: async (args: { readonly queries: readonly { readonly wd: string }[] }) =>
+              args.queries.map(({ wd }, index) => ({
+                wd,
+                devices: index === 0
+                  ? [
+                      {
+                        uuid: "dev-diode",
+                        name: "Bridge diode",
+                        otherProperty: {
+                          "Supplier Part": "C25804",
+                          "JLCPCB Part Class": "basic",
+                          "Designator": "D?"
+                        },
+                        symbolUuid: "sym-d",
+                        symbolName: "DIODE",
+                        footprintUuid: "fp-d0603",
+                        footprintName: "D0603"
+                      }
+                    ]
+                  : [
+                        {
+                          uuid: "dev-diode",
+                          name: "Bridge diode",
+                          supplierId: "C25804",
+                          designator: "D?",
+                          footprintName: "D0603"
+                        },
+                      {
+                        uuid: "dev-cap",
+                        name: "100nF 0603",
+                        supplierId: "C25806",
+                        designator: "C?",
+                        symbolUuid: "sym-c",
+                        footprintUuid: "fp-c0603",
+                        footprintName: "C0603"
+                      }
+                    ]
+              }))
+          }
+        }
+      }
+    );
+    assert.ok(Array.isArray(scriptOutput));
+    const merged = scriptOutput[0];
+    assert.ok(Array.isArray(merged));
+    assert.equal(merged.length, 2, "basic 与原始查询结果应合并，并按器件去重");
+    assert.ok(typeof merged[0] === "object" && merged[0] !== null && "uuid" in merged[0]);
+    assert.ok(typeof merged[1] === "object" && merged[1] !== null && "uuid" in merged[1]);
+    const rankedBatch = rankAndFilterLibraryItems(merged as EdaLibraryDeviceItem[], {
+      query: "100nF 0603", requireLcsc: true, limit: 4
+    });
+    assert.equal(rankedBatch.length, 1);
+    assert.equal(rankedBatch[0]?.uuid, "dev-cap", "basic 二极管不得覆盖原始查询的电容结果");
+
+    await lib.searchDevices({ query: "100nF 0603", preferBasic: true });
+    assert.ok(capturedSingleScript);
+    const singleOutput: unknown = await runInNewContext(
+      `(async () => { ${capturedSingleScript} })()`,
+      {
+        __CLI__: { args: capturedSingleArgs },
+        eda: {
+          lib_LibrariesList: {
+            getSystemLibraryUuid: async () => "sys",
+            getAllLibrariesList: async () => []
+          },
+          lib_Device: {
+            batchSearchDevices: async (args: { readonly queries: readonly { readonly wd: string }[] }) =>
+              args.queries.map(({ wd }, index) => ({
+                wd,
+                devices: index === 0
+                  ? [
+                      {
+                        uuid: "dev-diode",
+                        name: "Bridge diode",
+                        otherProperty: {
+                          "Supplier Part": "C25804",
+                          "JLCPCB Part Class": "basic",
+                          "Designator": "D?"
+                        },
+                        footprintName: "D0603"
+                      }
+                    ]
+                  : [
+                        { uuid: "dev-diode", name: "Bridge diode", supplierId: "C25804", designator: "D?", footprintName: "D0603" },
+                      { uuid: "dev-cap", name: "100nF 0603", supplierId: "C25806", designator: "C?", footprintName: "C0603" }
+                    ]
+              }))
+          }
+        }
+      }
+    );
+    assert.ok(Array.isArray(singleOutput));
+    assert.equal(singleOutput.length, 2, "单条搜索也应合并 basic 与原始查询，并按器件去重");
+    assert.ok(typeof singleOutput[0] === "object" && singleOutput[0] !== null && "uuid" in singleOutput[0]);
+    assert.ok(typeof singleOutput[1] === "object" && singleOutput[1] !== null && "uuid" in singleOutput[1]);
+    const rankedSingle = rankAndFilterLibraryItems(singleOutput as EdaLibraryDeviceItem[], {
+      query: "100nF 0603", requireLcsc: true, limit: 4
+    });
+    assert.equal(rankedSingle.length, 1);
+    assert.equal(rankedSingle[0]?.uuid, "dev-cap");
 
     const geom = await lib.resolveDeviceGeometry({ lcsc: "C25804" });
     assert.equal(sawFootprintGet3d, true, "resolveDeviceGeometry 应调用 lib_Footprint.get 检查 model3D");

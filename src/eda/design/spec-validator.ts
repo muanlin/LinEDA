@@ -240,7 +240,7 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
     throw new Error("design.components 必须是非空数组");
   }
   const seenRefs = new Set<string>();
-  const components: DesignComponentSpec[] = raw["components"].map((item, idx) => {
+  const parsedComponents: DesignComponentSpec[] = raw["components"].map((item, idx) => {
     const ctx = `design.components[${idx}]`;
     if (!isRecord(item)) throw new Error(`${ctx} 必须是对象`);
     const ref = reqString(item, "ref", ctx);
@@ -287,6 +287,38 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
       ...(customPads !== undefined ? { customPads } : {}),
       ...(footprintBBox !== undefined ? { footprintBBox } : {})
     };
+  });
+
+  // 顶层 ncPins 语法糖：{ 位号: [引脚编号] }，合并进组件级 ncPins，
+  // 避免声明被静默丢弃导致 PRE010 反复报错（引脚编号字符串，数字自动转字符串）
+  const topLevelNc = new Map<string, readonly string[]>();
+  if (raw["ncPins"] !== undefined) {
+    if (!isRecord(raw["ncPins"])) {
+      throw new Error('design.ncPins 必须是 { 位号: [引脚编号字符串] } 对象，例如 {"U2":["6"]}');
+    }
+    for (const [ref, pins] of Object.entries(raw["ncPins"])) {
+      const ctx = `design.ncPins['${ref}']`;
+      if (!seenRefs.has(ref)) {
+        throw new Error(`${ctx} 位号 '${ref}' 未在 design.components 中定义`);
+      }
+      if (!Array.isArray(pins) || pins.length === 0) {
+        throw new Error(`${ctx} 必须是非空引脚编号数组`);
+      }
+      topLevelNc.set(ref, pins.map((p, pi) => {
+        if (typeof p !== "string" && typeof p !== "number") {
+          throw new Error(`${ctx}[${pi}] 必须是引脚编号字符串或数字`);
+        }
+        const trimmed = String(p).trim();
+        if (trimmed === "") throw new Error(`${ctx}[${pi}] 引脚编号不能为空`);
+        return trimmed;
+      }));
+    }
+  }
+  const components: DesignComponentSpec[] = parsedComponents.map((comp) => {
+    const extra = topLevelNc.get(comp.ref);
+    if (!extra) return comp;
+    const merged = [...new Set([...(comp.ncPins ?? []), ...extra])];
+    return { ...comp, ncPins: merged };
   });
 
   // nets

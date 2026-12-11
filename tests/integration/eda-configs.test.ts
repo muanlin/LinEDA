@@ -28,6 +28,7 @@ import {
 } from "lincode/host";
 import {
   AgentInstructionRegistryKey,
+  CompactionServiceKey,
   CommandRegistryKey,
   ModeServiceKey,
   PermissionServiceKey,
@@ -158,8 +159,10 @@ for (const expectation of EXPECTATIONS) {
 
       if (isBailianConfig) {
         const provider = runtime.getService(ModelProviderKey);
-        assert.equal(provider.name, `阿里云百炼:${expectation.file.includes("bailian-pro") ? "deepseek-v4-pro" : "deepseek-v4.1-flash-1017"}`);
+        assert.equal(provider.name, `阿里云百炼:${expectation.file.includes("bailian-pro") ? "deepseek-v4-pro-0813" : "deepseek-v4.1-flash-1017"}`);
         assert.equal(provider.thinkingLevel, "enabled");
+        assert.equal(provider.contextWindow, 1_000_000);
+        assert.equal(provider.maxOutputTokens, 384_000);
         const switcher = runtime.getService(ModelSwitcherKey);
         assert.equal(switcher.getCurrentModel(), provider);
         assert.deepEqual(new Set(switcher.listEntries().map((entry) => entry.id)), new Set([
@@ -237,20 +240,18 @@ for (const expectation of EXPECTATIONS) {
         10000
       );
       const edaInstructions = collected.find((text) => text.includes("eda_workflow_stage"));
+      const hasDeepSeekOverlay = collected.some((text) => text.includes("DeepSeek V4 Pro 执行补充"));
       assert.ok(
         edaInstructions,
         "缺少 eda-workflow 动态指令贡献"
       );
+      assert.ok(edaInstructions.length < 2000, "全局 EDA 指令应保持精简，具体规范按需读取");
       assert.match(edaInstructions, /question 工具/);
       assert.match(edaInstructions, /output\/<工程名>/);
       assert.match(edaInstructions, /未经用户明确授权不得覆盖/);
-      assert.match(edaInstructions, /停止并报告阻塞/);
-      assert.match(edaInstructions, /每个引脚只能属于一个网络/);
+      assert.match(edaInstructions, /convergence-stop/);
       assert.doesNotMatch(edaInstructions, /500mA/);
-      assert.match(edaInstructions, /update_plan/);
-      assert.match(edaInstructions, /暂定假设/);
-      assert.match(edaInstructions, /铺铜成功不证明 GND 已连通/);
-      assert.match(edaInstructions, /不要重复整板自动布线/);
+      assert.match(edaInstructions, /eda_design_rules\(domain='defaults'\)/);
 
       const stageTool = runtime.getService(ToolRegistryKey).get("eda_workflow_stage");
       assert.ok(stageTool);
@@ -262,6 +263,42 @@ for (const expectation of EXPECTATIONS) {
       assert.equal(researchStage.nextTool, "eda_research");
       assert.equal(researchStage.nextStage, "schematic");
       assert.match(researchStage.nextWhen, /DesignSpec/);
+      const schematic = await stageTool.execute({ stage: "schematic" });
+      assert.ok(typeof schematic === "string");
+      assert.match((JSON.parse(schematic) as { guidance: string }).guidance, /每个引脚只属于一个网络/);
+      const pcb = await stageTool.execute({ stage: "pcb" });
+      assert.ok(typeof pcb === "string");
+      assert.match((JSON.parse(pcb) as { guidance: string }).guidance, /铺铜创建成功不等于网络已连通/);
+      assert.match((JSON.parse(pcb) as { guidance: string }).guidance, /不得清空整板走线/);
+
+      const rulesTool = runtime.getService(ToolRegistryKey).get("eda_design_rules");
+      assert.ok(rulesTool);
+      const defaultRules = await rulesTool.execute({});
+      assert.match(defaultRules, /默认决策/);
+      assert.doesNotMatch(defaultRules, /原理图规范|热回路/);
+      const powerRules = await rulesTool.execute({ domain: "power" });
+      assert.match(powerRules, /热回路/);
+      assert.doesNotMatch(powerRules, /USB D\+/);
+
+      if (expectation.file.includes("bailian-pro")) {
+        assert.ok(hasDeepSeekOverlay, "Pro profile 应注入专用决策提示");
+        const compaction = runtime.getService(CompactionServiceKey);
+        const history = Array.from({ length: 7 }, () => ({
+          role: "user" as const,
+          content: "x".repeat(68_000)
+        }));
+        const pressure = compaction.evaluatePressure(history, "cfg-pressure");
+        assert.equal(pressure.maxContextTokens, 262_144);
+        assert.ok(pressure.needsCompaction, "Pro profile 应在约 118K tokens 的运行预算前压缩");
+        const compactionConfig = appConfig.plugins.find((plugin) => plugin.id === "compaction-basic")?.config as
+          | Record<string, unknown>
+          | undefined;
+        assert.equal(compactionConfig?.["thresholdRatio"], 0.45);
+        assert.equal(compactionConfig?.["preserveRecentGroups"], 6);
+      } else {
+        assert.equal(hasDeepSeekOverlay, false, "其他模型 profile 不应注入 V4 Pro 专用提示");
+      }
+
       if (runtime.hasService(CommandRegistryKey)) {
         const commands = runtime.getService(CommandRegistryKey);
         const newBoard = await commands.executeWithResult("/eda-new 设计一个 5V 转 3.3V 电源", ws, {

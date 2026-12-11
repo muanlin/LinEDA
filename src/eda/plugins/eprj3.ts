@@ -26,6 +26,7 @@ import {
 } from "../contracts/eda.ts";
 import { createEprj3EngineService } from "../eprj3/service.ts";
 import { withEdaOutcome } from "../shared/outcome.ts";
+import { trackRepeatedSignature } from "../shared/convergence.ts";
 
 export interface EdaEprj3PluginConfig {
   readonly rootDir: string;
@@ -321,7 +322,8 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
       const DESIGN_SPEC_SCHEMA_HINT =
         "结构化 DesignSpec 对象：{ projectName, schematicTitle?, pcbTitle?, sheets?, " +
         "board: { widthMm, heightMm, layers?: 2|4 }, " +
-        "components: [{ ref, value, symbol, footprint, device?, lcsc, ncPins? }], " +
+        "components: [{ ref, value, symbol, footprint, device?, lcsc, ncPins?: ['6'] }], " +
+        "ncPins?: { [ref]: ['6'] }（顶层悬空声明语法糖，自动合并进组件级；两处都必须用引脚编号字符串，不能用引脚名如 'STDBY'）, " +
         "nets: { [netName]: ['U1.1','R1.2'] }, " +
         "evidence?: [{ ref, sourceUrl, locator, finding }], " +
         "batteryCharging?: { chargerRef, cellMaxChargeVoltage, cellMaxChargeCurrentMa, usbInputLimitMa }, " +
@@ -330,14 +332,17 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
         "intent?: [{ kind:'usb_c_cc'|'ldo_decoupling'|'voltage_divider'|'led_current_limit'|'diff_pair'|'buck_converter', description, refs, params? }] }。" +
         "铁律：① 所有器件必须先经 eda_lib_search + eda_lib_resolve 核验真实立创 C 编号与封装，填 lcsc 即可自动注入真实引脚/焊盘/封装外框；" +
         "② 设 sch.autoWire: true；以 autoPlaceGroups 按信号流提供位号分组，由工具生成默认落点，也可显式提供 10 mil 单位的落点；" +
-        "③ 插接器先按机械图填写 edgeAccess，插口中心和出线角为封装本地坐标，同时锁定 pcb.place。关键去耦同时给出 pin/nearPin 以按焊盘中心约束；" +
-        "④ 工程绘制与保存必须使用嘉立创EDA专业版 CLI。";
+        "③ 插接器先按机械图填写 edgeAccess，插口中心和出线角为封装本地坐标（outwardAngle：0=+X、逆时针为正，随器件 angle 旋转；器件 angle=0 时 top 边填 90、right 填 0、bottom 填 270、left 填 180），同时锁定 pcb.place（locked: true）。关键去耦同时给出 pin/nearPin 以按焊盘中心约束；" +
+        "④ 工程绘制与保存必须使用嘉立创EDA专业版 CLI；" +
+        "⑤ Q/D/J 等分立器件的引脚编号一律以 eda_lib_pins/eda_lib_resolve 返回为准，禁止按惯例假设（如 1=阳极、2=C）；预检报错中括号内的引脚名是权威数据，与假设冲突时先修正假设；有意悬空用 ncPins，禁止造共享 'NC' 网络。";
 
       const normalizeProjectDirArg = (rawDir: string): string => {
         const trimmed = rawDir.trim().replace(/[\\/]+$/, "");
         // 若调用方误将文件夹路径写成 foo/bar.eprj3，自动去掉多余的 .eprj3 后缀以免生成嵌套 .eprj3/.eprj3
         return trimmed.toLowerCase().endsWith(".eprj3") ? trimmed.slice(0, -6) : trimmed;
       };
+
+      const planAttempts = new Map<string, string[]>();
 
       let latestPlan: {
         readonly id: string;
@@ -366,6 +371,9 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
           const { design, footprintNotes } = input;
           latestPlan = undefined;
           const report = engine.planDesign(design);
+          if (report.ok) {
+            planAttempts.delete(report.projectName);
+          }
           const planId = report.ok ? randomUUID() : undefined;
           if (planId !== undefined) latestPlan = { id: planId, input };
           const includeGeometry = args["includeGeometry"] === true;
@@ -388,18 +396,35 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
                 ...(footprintNotes.length ? { footprintNotes } : {})
               };
           const firstIssue = report.errors[0];
+          let convergence: { readonly attempt: number; readonly stop: boolean; readonly reason: string } | undefined;
+          if (!report.ok) {
+            const firstError = report.errors[0];
+            const signature = `${firstError?.code ?? "UNKNOWN"}|${firstError?.fieldPath ?? ""}`;
+            const history = planAttempts.get(report.projectName) ?? [];
+            const tracked = trackRepeatedSignature(history, signature, 3);
+            planAttempts.set(report.projectName, history);
+            if (tracked.stop || tracked.attempt >= 8) {
+              convergence = {
+                attempt: tracked.attempt,
+                stop: true,
+                reason: tracked.stop ? "相同预检错误签名连续出现 3 次" : "该工程累计预检失败达到 8 次"
+              };
+            }
+          }
           const nextStep = report.ok
             ? "将 planId 交给 eda_project_build；新建时可省略 projectDir，设计变更后重新预检。"
-            : firstIssue
+            : convergence
+              ? "停止修改 DesignSpec；向用户报告该错误、已尝试的修正与需要用户提供的信息。"
+              : firstIssue
               ? `按 ${firstIssue.fieldPath ?? "对应 DesignSpec 字段"} 修正：${firstIssue.fixHint}；然后重新运行 eda_design_plan。`
               : "检查预检错误详情，修正 DesignSpec 后重新运行 eda_design_plan。";
           return JSON.stringify(withEdaOutcome(
-            { ...payload, ...(planId !== undefined ? { planId } : {}) },
+            { ...payload, ...(planId !== undefined ? { planId } : {}), ...(convergence ? { convergence } : {}) },
             {
-              status: report.ok ? "succeeded" : "failed",
+              status: convergence ? "failed" : (report.ok ? "succeeded" : "failed"),
               summary: report.ok ? "离线写入预检通过。" : firstIssue?.message ?? "离线写入预检未通过。",
               nextStep,
-              ...(!report.ok && firstIssue ? { code: firstIssue.code } : {})
+              ...(convergence ? { code: "convergence-stop" } : (!report.ok && firstIssue ? { code: firstIssue.code } : {}))
             }
           ));
         }

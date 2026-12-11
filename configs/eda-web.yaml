@@ -16,6 +16,8 @@ plugins:
         - eda_project_inspect
         - eda_geometry_query
         - eda_project_plan
+        - eda_decision_log
+        - eda_independent_review
         - eda_design_plan
         - eda_cli_doctor
         - eda_cli_doc_api
