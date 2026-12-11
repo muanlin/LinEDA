@@ -229,12 +229,17 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
                   additionalProperties: false
                 }
               },
-              bypassCache: { type: "boolean", description: "是否跳过缓存强制重查（默认 false）" }
+              bypassCache: { type: "boolean", description: "是否跳过缓存强制重查（默认 false）" },
+              includeGeometry: {
+                type: "boolean",
+                description: "默认 false，仅返回器件摘要、引脚/焊盘数量和 cacheRef；需要完整坐标时设 true。也可改用 eda_lib_pins / eda_lib_footprint 按需查询。"
+              }
             },
             additionalProperties: false
           },
           execute: async (args) => {
             const bypassCache = args["bypassCache"] === true;
+            const includeGeometry = args["includeGeometry"] === true;
             const rawItems = Array.isArray(args["items"]) ? args["items"] : undefined;
             if (rawItems && rawItems.length > 0) {
               const capped = rawItems.slice(0, 16);
@@ -272,26 +277,36 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
                   };
                 }
                 const sizeMm = bboxSizeMm(entry.geometry.footprintBBox);
+                const cacheRef = {
+                  ...(entry.query.lcsc ? { lcsc: entry.query.lcsc } : {}),
+                  ...(entry.query.name ? { name: entry.query.name } : {}),
+                  ...(entry.query.subPartName ? { subPartName: entry.query.subPartName } : {})
+                };
                 return {
                   ok: true,
                   device: summarizeDevice(entry.geometry.device),
-                  pins: entry.geometry.pins.map((p) => ({
-                    n: p.number,
-                    name: p.name,
-                    x: p.x,
-                    y: p.y,
-                    ...(p.rotation !== undefined ? { r: p.rotation } : {})
-                  })),
-                  pads: entry.geometry.pads.map((p) => ({
-                    n: p.number,
-                    x: p.x,
-                    y: p.y,
-                    w: p.width,
-                    h: p.height,
-                    ...(p.holeDiameter ? { d: p.holeDiameter } : {})
-                  })),
+                  pinCount: entry.geometry.pins.length,
+                  padCount: entry.geometry.pads.length,
                   ...(sizeMm ? { footprintSizeMm: sizeMm } : {}),
-                  fromCache: entry.geometry.fromCache
+                  fromCache: entry.geometry.fromCache,
+                  cacheRef,
+                  ...(includeGeometry ? {
+                    pins: entry.geometry.pins.map((p) => ({
+                      n: p.number,
+                      name: p.name,
+                      x: p.x,
+                      y: p.y,
+                      ...(p.rotation !== undefined ? { r: p.rotation } : {})
+                    })),
+                    pads: entry.geometry.pads.map((p) => ({
+                      n: p.number,
+                      x: p.x,
+                      y: p.y,
+                      w: p.width,
+                      h: p.height,
+                      ...(p.holeDiameter ? { d: p.holeDiameter } : {})
+                    }))
+                  } : {})
                 };
               });
               return JSON.stringify({
@@ -311,14 +326,24 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
               bypassCache
             });
             const sizeMm = bboxSizeMm(geom.footprintBBox);
+            const cacheRef = {
+              ...(lcsc ? { lcsc } : {}),
+              ...(name ? { name } : {}),
+              ...(subPartName ? { subPartName } : {})
+            };
             return JSON.stringify({
               device: summarizeDevice(geom.device),
-              pins: geom.pins,
-              pads: geom.pads,
+              pinCount: geom.pins.length,
+              padCount: geom.pads.length,
               ...(sizeMm ? { footprintSizeMm: sizeMm } : {}),
-              ...(geom.symbolBBox ? { symbolBBox: geom.symbolBBox } : {}),
-              ...(geom.footprintBBox ? { footprintBBox: geom.footprintBBox } : {}),
-              fromCache: geom.fromCache
+              fromCache: geom.fromCache,
+              cacheRef,
+              ...(includeGeometry ? {
+                pins: geom.pins,
+                pads: geom.pads,
+                ...(geom.symbolBBox ? { symbolBBox: geom.symbolBBox } : {}),
+                ...(geom.footprintBBox ? { footprintBBox: geom.footprintBBox } : {})
+              } : {})
             });
           }
         }),

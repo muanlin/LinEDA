@@ -1,0 +1,170 @@
+name: LinEDA package release
+
+on:
+  push:
+    tags: ['v*']
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lineda-package-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      publish: ${{ steps.candidate.outputs.publish }}
+      version: ${{ steps.candidate.outputs.version }}
+      runtime: ${{ steps.candidate.outputs.runtime }}
+      upstream_sha: ${{ steps.candidate.outputs.upstream_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - id: candidate
+        name: Select a stable release candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p candidate
+          package_version=$(node -p "require('./package.json').version")
+          runtime=$(node -p "/^file:deps\/lincode-([0-9]+\.[0-9]+\.[0-9]+)\.tgz$/.exec(require('./package.json').dependencies.lincode)[1]")
+          latest_tag() {
+            gh release list --repo "$1" --exclude-drafts --exclude-pre-releases --limit 100 \
+              --json isLatest,tagName --jq '.[] | select(.isLatest) | .tagName'
+          }
+          stable_tag() { [[ "$1" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; }
+          export LATEST_EDA_TAG="$(latest_tag "$GITHUB_REPOSITORY")"
+          if [[ -n "$LATEST_EDA_TAG" ]]; then stable_tag "$LATEST_EDA_TAG"; fi
+          is_newer() {
+            node --input-type=module -e 'import { compareVersion } from "./src/update/releases.ts"; process.exit(compareVersion(process.argv[1], process.argv[2]) > 0 ? 0 : 1)' "$1" "$2"
+          }
+          upstream_sha=''
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            stable_tag "$GITHUB_REF_NAME"
+            test "$GITHUB_REF_NAME" = "v$package_version"
+            if [[ -n "$LATEST_EDA_TAG" ]] && ! is_newer "$package_version" "${LATEST_EDA_TAG#v}"; then
+              echo "Release $GITHUB_REF_NAME is already published or superseded."
+              exit 0
+            fi
+            version=$package_version
+            cp "deps/lincode-$runtime.tgz" candidate/
+          else
+            upstream=$(latest_tag muanlin/LinCode)
+            if [[ -z "$upstream" ]]; then exit 0; fi
+            stable_tag "$upstream"
+            selected=${upstream#v}
+            if ! is_newer "$selected" "$runtime"; then exit 0; fi
+            if [[ -n "$LATEST_EDA_TAG" ]]; then
+              gh release download "$LATEST_EDA_TAG" --repo "$GITHUB_REPOSITORY" --pattern lineda-update.json --dir candidate
+              published_runtime=$(node -p "require('./candidate/lineda-update.json').lincodeVersion")
+              stable_tag "v$published_runtime"
+              if ! is_newer "$selected" "$published_runtime"; then exit 0; fi
+            fi
+            version=$(node --input-type=module -e '
+              import { compareVersion } from "./src/update/releases.ts";
+              const base = process.argv[1], latest = process.argv[2];
+              const [major, minor, patch] = (latest && compareVersion(latest, base) > 0 ? latest : base).split(".").map(Number);
+              console.log([major, minor, patch + 1].join("."));
+            ' "$package_version" "${LATEST_EDA_TAG#v}")
+            runtime=$selected
+            git clone --depth 1 --branch "$upstream" https://github.com/muanlin/LinCode.git "$RUNNER_TEMP/lincode"
+            upstream_sha=$(git -C "$RUNNER_TEMP/lincode" rev-parse HEAD)
+            (cd "$RUNNER_TEMP/lincode" && test "$(node -p "require('./package.json').version")" = "$runtime" &&
+              npm ci --ignore-scripts --no-audit --no-fund &&
+              npm pack --pack-destination "$GITHUB_WORKSPACE/candidate")
+          fi
+          test -s "candidate/lincode-$runtime.tgz"
+          printf 'publish=true\nversion=%s\nruntime=%s\nupstream_sha=%s\n' "$version" "$runtime" "$upstream_sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.candidate.outputs.publish == 'true'
+        with:
+          name: lincode-candidate
+          path: candidate/lincode-*.tgz
+          if-no-files-found: error
+
+  verify:
+    needs: prepare
+    if: needs.prepare.outputs.publish == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: lincode-candidate
+          path: deps
+      - name: Install candidate and run compatibility regression
+        shell: bash
+        env:
+          PRODUCT_VERSION: ${{ needs.prepare.outputs.version }}
+          RUNTIME_VERSION: ${{ needs.prepare.outputs.runtime }}
+        run: |
+          set -euo pipefail
+          node scripts/release-package.mjs prepare "$PRODUCT_VERSION" "$RUNTIME_VERSION"
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run typecheck
+          npm test
+          npm run plugin:check
+          mkdir -p release
+          npm pack --pack-destination release
+          node scripts/release-package.mjs manifest "$PRODUCT_VERSION" "$RUNTIME_VERSION"
+          node scripts/verify-pack.mjs --tgz "release/lineda-$PRODUCT_VERSION.tgz"
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: lineda-release
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: lineda-release
+          path: release
+      - name: Publish verified LinEDA package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCT_VERSION: ${{ needs.prepare.outputs.version }}
+          RUNTIME_VERSION: ${{ needs.prepare.outputs.runtime }}
+          UPSTREAM_SHA: ${{ needs.prepare.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          # This job runs only after both compatibility jobs succeed.
+          node --input-type=module -e '
+            import { readFileSync, writeFileSync } from "node:fs";
+            const path = "release/lineda-update.json";
+            const manifest = JSON.parse(readFileSync(path, "utf8"));
+            manifest.compatibility = { windows: true, linux: true };
+            writeFileSync(path, JSON.stringify(manifest, null, 2) + "\n");
+          '
+          notes="LinEDA $PRODUCT_VERSION bundles LinCode $RUNTIME_VERSION."
+          if [[ -n "$UPSTREAM_SHA" ]]; then notes="$notes LinCode source commit: $UPSTREAM_SHA."; fi
+          gh release create "v$PRODUCT_VERSION" "release/lineda-$PRODUCT_VERSION.tgz" release/lineda-update.json \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "LinEDA v$PRODUCT_VERSION" --notes "$notes"

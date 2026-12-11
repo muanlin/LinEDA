@@ -1,0 +1,136 @@
+# LinEDA - 阿里云百炼 DeepSeek V4 Pro + 全套 EDA 插件 Web 工作台配置（独立 LinCode 宿主）
+# 运行方式：node bin/lineda.ts --config configs/eda-bailian-pro-web.yaml
+# 产品默认：defaultMode=build、defaultPermission=auto-safe（自动审批；高危命令与保护路径仍拦截）、protectedSourceDirs、会话路径 .lineda/sessions。
+# LinEDA 整包更新由产品更新器处理。
+plugins:
+  - id: model-bailian
+    packageName: lineda
+    subpath: ./plugins/model-bailian
+    config:
+      profile: pro
+  - id: storage-jsonl
+    config:
+      dir: ".lineda/sessions"
+  - id: mode-manager
+    config:
+      defaultMode: build
+      defaultPermission: auto-safe
+  - id: policy-mode
+    config:
+      requireApprovalInBuild: true
+      protectedSourceDirs:
+        - src
+        - bin
+        - scripts
+        - tests
+        - configs
+        - package.json
+        - tsconfig.json
+      additionalReadOnlyTools:
+        - eda_project_inspect
+        - eda_geometry_query
+        - eda_project_plan
+        - eda_design_plan
+        - eda_cli_doctor
+        - eda_cli_doc_api
+        - eda_cli_sessions
+        - eda_cli_functions
+        - eda_cli_format_validate
+        - eda_lib_search
+        - eda_lib_resolve
+        - eda_lib_pins
+        - eda_lib_footprint
+        - eda_lib_cbb
+        - eda_verify_all
+        - eda_verify_erc
+        - eda_verify_netlist
+        - eda_verify_drc
+        - eda_client_netlist
+        - eda_client_drc
+        - eda_pcb_ratlines
+        - eda_render_screenshot
+        - eda_delivery_report
+        - eda_design_rules
+        - eda_research
+        - eda_workflow_stage
+        - eda_skill_guide
+        - eda_skill_check
+      additionalBuildTools:
+        - eda_project_build
+        - eda_project_retry_publish
+        - eda_cli_open_preview
+        - eda_cli_invoke
+        - eda_cli_mode
+        - eda_cli_server
+        - eda_sch_replace_component
+        - eda_sch_auto_layout
+        - eda_pcb_stackup
+        - eda_pcb_rules
+        - eda_pcb_auto_layout
+        - eda_pcb_fanout
+        - eda_pcb_pour
+        - eda_pcb_autoroute
+        - eda_route_design
+        - eda_pcb_transaction
+        - eda_pcb_import_exchange
+        - eda_export_mfg
+  - id: tools
+    config:
+      toolTimeoutMs: 300000
+  - id: sandbox-local
+  - id: tool-files-read
+  - id: tool-document
+  - id: tool-code-search
+  - id: tool-question
+  - id: eda-eprj3
+    packageName: lineda
+    subpath: ./eda/plugins/eprj3
+  - id: eda-verify
+    packageName: lineda
+    subpath: ./eda/plugins/verify
+  - id: eda-cli
+    packageName: lineda
+    subpath: ./eda/plugins/cli
+  - id: eda-library
+    packageName: lineda
+    subpath: ./eda/plugins/library
+  - id: eda-manufacture
+    packageName: lineda
+    subpath: ./eda/plugins/manufacture
+  - id: eda-workflow
+    packageName: lineda
+    subpath: ./eda/plugins/workflow
+  - id: eda-jlc-skill
+    packageName: lineda
+    subpath: ./eda/plugins/jlc-skill
+  - id: context-basic
+    config:
+      maxMessages: 1000
+      maxToolOutputChars: 16000
+      olderToolOutputChars: 3000
+      recentFullGroups: 8
+      maxTotalChars: 2400000
+  - id: compaction-basic
+    config:
+      maxContextTokens: 1000000
+      thresholdRatio: 0.75
+      preserveRecentGroups: 12
+      maxUncompactedMessages: 0
+  - id: task-plan
+  - id: trajectory
+  - id: hooks
+  - id: commands
+  - id: session-manager
+  - id: plugin-manager
+  - id: agent-loop
+    config:
+      maxSteps: 50
+      maxToolCalls: 80
+  - id: subagent
+  - id: web-ui
+    config:
+      host: 127.0.0.1
+      port: 3847
+  - id: eda-web-panel
+    packageName: lineda
+    subpath: ./eda/plugins/web-panel

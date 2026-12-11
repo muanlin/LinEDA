@@ -738,6 +738,7 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       let sawStartAutoRoutingDefault = false;
       let modifiedParts = 0;
       let moveOnDisk = false;
+      let rollbackDone = false;
       let openedProject: string | undefined;
       let rejectSchematicSave = false;
 
@@ -817,8 +818,11 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
               dmt_EditorControl: { openDocument: async () => "tab-1" },
               pcb_PrimitiveLine: {
                 create: async () => a["name"] === "missing_primitive" ? undefined : createdTrack,
-                getAll: async () => a["name"] === "missing_primitive" ? [] : [createdTrack]
+                getAll: async () => a["name"] === "residual_after_rollback"
+                  ? rollbackDone ? [createdTrack] : []
+                  : a["name"] === "missing_primitive" ? [] : [createdTrack]
               },
+              pcb_PrimitiveVia: { getAll: async () => [] },
               pcb_PrimitiveComponent: {
                 getAll: async () => [{ getState_PrimitiveId: () => "r1", getState_Designator: () => "R1" }],
                 modify: async () => { modifiedParts += 1; }
@@ -831,6 +835,7 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
                 },
                 rollbackCommandGroup: async (id: string) => {
                   assert.equal(id, "tx-1");
+                  if (a["name"] === "residual_after_rollback") rollbackDone = true;
                   return a["name"] !== "fail_rollback";
                 },
                 save: async () => {
@@ -933,6 +938,8 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       });
       assert.equal(txFail.ok, false);
       assert.equal(txFail.rolledBack, true);
+      assert.equal(txFail.rollbackConfirmed, true);
+      assert.equal(txFail.diskConfirmed, true);
       const noRollback = await mfg.runPcbTransaction!("FullNativeProj", {
         action: "execute", name: "fail_rollback", operations: [{ op: "move_component", ref: "missing", xMil: 500 }]
       });
@@ -947,6 +954,16 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       assert.equal(failedSave.saved, false);
       const track = { op: "add_track" as const, net: "TEST_UNSAVED", layerId: 1,
         startX: 50, startY: 60, endX: 90, endY: 60, widthMil: 10 };
+      const residual = await mfg.runPcbTransaction!("FullNativeProj", {
+        action: "execute",
+        name: "residual_after_rollback",
+        operations: [track, { op: "move_component", ref: "NO_SUCH", xMil: 500 }]
+      });
+      assert.equal(residual.rolledBack, true);
+      assert.equal(residual.rollbackConfirmed, false);
+      assert.equal(residual.diskConfirmed, true);
+      assert.match(residual.message, /回滚未确认/);
+      assert.match(residual.errors.join(" "), /画布几何仍有残留/);
       const rejected = await mfg.runPcbTransaction!("FullNativeProj", {
         action: "execute", name: "missing_primitive", operations: [track]
       });
@@ -959,7 +976,9 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       assert.equal(unpersisted.committed, true);
       assert.equal(unpersisted.saved, false);
       assert.equal(unpersisted.ok, false);
-      assert.match(unpersisted.message, /TEST_UNSAVED.*未落盘/);
+      assert.match(unpersisted.message, /V555 走线回读不匹配/);
+      assert.match(unpersisted.message, /TEST_UNSAVED/);
+      assert.match(unpersisted.message, /期望 .*实际同网同层几何/);
 
       // Item 3: 原理图/PCB 官方自动布局与分组变换
       const grps = await mfg.runSchAutoLayout!("FullNativeProj", { action: "list_groups" });

@@ -118,8 +118,11 @@ plugins:
   - id: lineda-tui-logo
     packageName: lineda
     subpath: ./tui/plugins/logo
+  - id: lineda-updater
+    packageName: lineda
+    subpath: ./tui/plugins/update
   # productVersion 须与 package.json 版本同步。
   - id: cli-tui
     config:
       productName: LinEDA
-      productVersion: 1.2.2
+      productVersion: 1.2.3

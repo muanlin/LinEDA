@@ -16,7 +16,7 @@ import type { DesignSpec } from "../../src/eda/contracts/eda.ts";
 import { autoPlaceSchematic } from "../../src/eda/design/auto-wire.ts";
 import { runPrewriteConnectivityGate } from "../../src/eda/design/connectivity-gate.ts";
 import { materializeDesignSpec } from "../../src/eda/design/project-builder.ts";
-import { readEdaSource, searchEdaSources } from "../../src/eda/workflow/research.ts";
+import { EdaResearchError, readEdaSource, searchEdaSources } from "../../src/eda/workflow/research.ts";
 
 function htmlResponse(body: string, url: string, contentType = "text/html; charset=utf-8"): Response {
   const res = new Response(body, { status: 200, headers: { "content-type": contentType } });
@@ -86,6 +86,24 @@ test("readEdaSource: 直连原厂 HTML 本地取正文并摘录关键词", async
   assert.equal(res.excerpts.length, 1);
   assert.match(res.excerpts[0] ?? "", /2\.7V to 36V/);
   assert.ok(!(res.excerpts[0] ?? "").includes("var x"));
+});
+
+test("readEdaSource: 拒绝白名单外网址并区分正文缺失", async () => {
+  await assert.rejects(
+    () => readEdaSource("https://example.com/datasheet.pdf", [], AbortSignal.timeout(5000), fetch),
+    (error: unknown) => error instanceof EdaResearchError && error.code === "url-rejected"
+  );
+  const request: typeof fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.hostname === "r.jina.ai") {
+      return htmlResponse("Warning: access denied\n", url.href, "text/plain");
+    }
+    return new Response("blocked", { status: 403 });
+  };
+  await assert.rejects(
+    () => readEdaSource("https://www.ti.com/product/sample", [], AbortSignal.timeout(5000), request),
+    (error: unknown) => error instanceof EdaResearchError && error.code === "body-not-found"
+  );
 });
 
 test("readEdaSource: 直连跳转出允许域时回退 Jina 转码", async () => {

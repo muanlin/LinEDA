@@ -361,7 +361,31 @@ export function createEdaJlcSkillService(options: JlcSkillAdapterOptions): EdaJl
     },
 
     async readGuide(docName?: string): Promise<{ readonly title: string; readonly content: string }> {
-      if (!docName || docName.trim() === "" || docName.trim().toUpperCase() === "SKILL") {
+      if (!docName || docName.trim() === "") {
+        const [docs, recipes] = await Promise.all([
+          readdir(join(skillDir, "docs"), { withFileTypes: true }),
+          readdir(join(skillDir, "recipe"), { withFileTypes: true })
+        ]);
+        const docNames = docs
+          .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith(".md"))
+          .map((entry) => entry.name.slice(0, -3))
+          .sort();
+        const recipeNames = recipes
+          .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith(".json"))
+          .map((entry) => entry.name.slice(0, -5))
+          .sort();
+        return {
+          title: "easyeda-eprj3-skill 索引",
+          content: [
+            "按需读取官方 Skill 内容；本次未展开完整指南或器件几何。",
+            `文档章节: ${docNames.join(", ")}`,
+            `参考电路 Recipe: ${recipeNames.join(", ")}`,
+            "使用 eda_skill_guide(action='doc', name='<章节名>') 读取章节；name='SKILL' 读取完整 SKILL.md。",
+            "使用 eda_skill_guide(action='recipe', name='<recipe名>') 读取单个参考电路。"
+          ].join("\n")
+        };
+      }
+      if (docName.trim().toUpperCase() === "SKILL") {
         const content = await readFile(join(skillDir, "SKILL.md"), "utf8");
         return { title: "SKILL.md", content };
       }

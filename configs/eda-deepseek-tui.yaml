@@ -1,15 +1,13 @@
-# LinEDA - DeepSeek V4.1 Flash (1M 上下文) + 全套 EDA 插件 TUI 配置（独立 LinCode 宿主）
+# LinEDA - 阿里云百炼 DeepSeek V4.1 Flash 1017 + 全套 EDA 插件 TUI 配置（独立 LinCode 宿主）
 # 运行方式：node dist/bin/lineda.js --config configs/eda-deepseek-tui.yaml
 # 产品默认：defaultMode=build、defaultPermission=auto-safe（自动审批；高危命令与保护路径仍拦截）、protectedSourceDirs、会话路径 .lineda/sessions。
-# updater 插件不装配：LinCode 自更新不适用于应用包形态，依赖更新检查由 LinEDA 入口实现。
+# LinEDA 整包更新由产品更新器处理。
 plugins:
-  - id: model-deepseek
+  - id: model-bailian
+    packageName: lineda
+    subpath: ./plugins/model-bailian
     config:
-      model: deepseek-flash
-      thinking: low
-      maxCalls: 500
-      defaultMaxTokens: 32768
-      timeoutMs: 120000
+      profile: flash
   - id: storage-jsonl
     config:
       dir: ".lineda/sessions"
@@ -124,19 +122,21 @@ plugins:
   - id: hooks
   - id: commands
   - id: dialog-selector
-  - id: model-switcher
   - id: session-manager
   - id: plugin-manager
   - id: agent-loop
     config:
-      maxSteps: 100
-      maxToolCalls: 200
+      maxSteps: 50
+      maxToolCalls: 80
   - id: subagent
   - id: lineda-tui-logo
     packageName: lineda
     subpath: ./tui/plugins/logo
+  - id: lineda-updater
+    packageName: lineda
+    subpath: ./tui/plugins/update
   # productVersion 须与 package.json 版本同步。
   - id: cli-tui
     config:
       productName: LinEDA
-      productVersion: 1.2.2
+      productVersion: 1.2.3

@@ -34,7 +34,7 @@ export const SIGNAL_PCB_DESIGN_RULES: readonly string[] = [
 ];
 
 export const POUR_AND_RULE_MANAGER_RULES: readonly string[] = [
-  "布线前优先用 eda_pcb_rules(action='configure') 在嘉立创EDA设计规则管理器中按网络类设定线宽与间距规则（Power 建议 defaultMil=24–36 主干加粗、minMil=8–10 允许 SOT-23/QFN 细间距引脚缩颈避免 DRC 报线宽不足；Signal 8–10mil；Clearance >=6.5mil），规则会自动同步至 eda_pcb_autoroute（支持 clearExisting=true 清旧线、fanoutFinePitch=true 细间距扇出与 client_ultrafast 极速引擎，局部改线可用 eda_geometry_query(detail='routing', net=...) 查走线 ID）；",
+  "布线前优先用 eda_pcb_rules(action='configure') 在嘉立创EDA设计规则管理器中按网络类设定线宽与间距规则（Power 建议 defaultMil=24–36 主干加粗、minMil=8–10 允许 SOT-23/QFN 细间距引脚缩颈避免 DRC 报线宽不足；Signal 8–10mil；Clearance >=6.5mil），规则会自动同步至 eda_pcb_autoroute（支持 fanoutFinePitch=true 细间距扇出与 client_ultrafast 极速引擎，局部改线可用 eda_geometry_query(detail='routing', net=...) 查走线 ID）。clearExisting=true 会删除全部既有走线和过孔，只能在用户明确要求整板重布且确认可丢弃铜线时使用；路由失败不得以清空铜线重试；",
   "铺铜连接方式（eda_pcb_pour 的 padConnection / multiLayerPadConnection）须按工艺与电流权衡：",
   "  - 发散/花焊盘（spoke，默认桥宽 10–12 mil）：适用于常规 SMD/THT 焊盘，防止焊接时散热过快导致虚焊、冷焊或立碑；",
   "  - 全连接/直连（direct）：适用于 >=2A 大电流电源/地铺铜、大电流通孔/过孔与 EP 散热焊盘，降低寄生电阻与热阻；",

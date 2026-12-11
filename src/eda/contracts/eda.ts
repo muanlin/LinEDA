@@ -383,8 +383,10 @@ export interface DesignPcbEdgeAccess {
 export interface ConnectivityIssue {
   readonly code: "PRE001" | "PRE002" | "PRE003" | "PRE004" | "PRE005" | "PRE006" | "PRE007" | "PRE008" | "PRE009" | "PRE010" | "PRE011";
   readonly severity: "error" | "warning";
+  readonly fieldPath?: string | undefined;
   readonly sheet?: string | undefined;
   readonly net?: string | undefined;
+  readonly relatedNets?: readonly string[] | undefined;
   readonly ref?: string | undefined;
   readonly pin?: string | undefined;
   readonly coord?: { readonly x: number; readonly y: number; readonly unit: "sheet_10mil" | "pcb_mil" } | undefined;
@@ -1219,6 +1221,8 @@ export interface EdaPcbTransactionResult {
   readonly groupId?: string | undefined;
   readonly appliedCount: number;
   readonly rolledBack: boolean;
+  readonly rollbackConfirmed?: boolean | undefined;
+  readonly diskConfirmed?: boolean | undefined;
   readonly committed?: boolean | undefined;
   readonly saved?: boolean | undefined;
   readonly confirmedCount?: number | undefined;

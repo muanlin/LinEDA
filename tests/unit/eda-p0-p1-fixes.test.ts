@@ -158,6 +158,10 @@ test("P0-2 & P0-4 & P1-2: sch.autoWire + pcb.autoPlace + 新增预设 + PRE007 �
     const planShort = eprj3.planDesign(shortedSpec);
     assert.equal(planShort.ok, false);
     assert.ok(planShort.errors.some((e) => e.code === "PRE007"), `应触发 PRE007 异网短路拦截，实际: ${JSON.stringify(planShort.errors)}`);
+    const shortIssue = planShort.errors.find((issue) => issue.code === "PRE007");
+    assert.equal(shortIssue?.fieldPath, "sch");
+    assert.deepEqual(shortIssue?.relatedNets, ["GND", "VIN"]);
+    assert.match(shortIssue?.fixHint ?? "", /design\.nets/);
 
     // 4. Buck 硬件暗知识反例：精准拦截 I006(BOOT接地) + I007(SW并10uF电容) + I008(RT接VIN) + I009(续流二极管反接)
     const badBuckSpec: DesignSpec = {

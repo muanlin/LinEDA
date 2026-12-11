@@ -30,6 +30,18 @@ const BROWSER_HEADERS: Readonly<Record<string, string>> = {
   "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"
 };
 
+export type EdaResearchErrorCode = "url-rejected" | "network-unavailable" | "body-not-found";
+
+export class EdaResearchError extends Error {
+  readonly code: EdaResearchErrorCode;
+
+  constructor(code: EdaResearchErrorCode, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "EdaResearchError";
+    this.code = code;
+  }
+}
+
 function isSourceUrl(url: URL): boolean {
   return url.protocol === "https:" && !url.username && !url.password && !url.port &&
     SOURCE_DOMAINS.some((domain) => url.hostname === domain || url.hostname.endsWith(`.${domain}`));
@@ -65,7 +77,12 @@ async function fetchText(url: URL, signal: AbortSignal, request: typeof fetch): 
     redirect: "follow",
     headers: BROWSER_HEADERS
   });
-  if (response.status !== 200) throw new Error(`资料服务未返回可用正文（HTTP ${response.status}，${url.hostname}）`);
+  if (response.status !== 200) {
+    throw new EdaResearchError(
+      "body-not-found",
+      `资料服务未返回可用正文（HTTP ${response.status}，${url.hostname}）`
+    );
+  }
   return response.text();
 }
 
@@ -228,8 +245,20 @@ export async function searchEdaSources(
 export async function readEdaSource(
   source: string, terms: readonly string[], signal: AbortSignal, request: typeof fetch = fetch
 ): Promise<{ sourceUrl: string; excerpts: readonly string[]; missingTerms?: readonly string[] }> {
-  const url = new URL(source);
-  if (!isSourceUrl(url)) throw new Error("当前资料入口仅支持已配置的原厂与嘉立创 HTTPS 网址");
+  let url: URL;
+  try {
+    url = new URL(source);
+  } catch (error: unknown) {
+    throw new EdaResearchError("url-rejected", "资料网址格式无效；请提供允许域名下的 HTTPS 原厂网址。", {
+      cause: error
+    });
+  }
+  if (!isSourceUrl(url)) {
+    throw new EdaResearchError(
+      "url-rejected",
+      "资料网址不在原厂与嘉立创 HTTPS 允许域内；请使用器件厂商或嘉立创官网的链接。"
+    );
+  }
   url.hash = "";
   let document = "";
   const cred = deepseekCredentials();
@@ -249,17 +278,24 @@ export async function readEdaSource(
         headers: BROWSER_HEADERS
       });
       const finalUrl = new URL(response.url);
-      if (!isSourceUrl(finalUrl)) throw new Error(`资料页跳转超出允许域：${finalUrl.hostname}`);
-      if (response.status !== 200) throw new Error(`资料服务未返回可用正文（HTTP ${response.status}，${finalUrl.hostname}）`);
+      if (!isSourceUrl(finalUrl)) {
+        throw new EdaResearchError("url-rejected", `资料页跳转超出允许域：${finalUrl.hostname}`);
+      }
+      if (response.status !== 200) {
+        throw new EdaResearchError(
+          "body-not-found",
+          `资料服务未返回正文（HTTP ${response.status}，${finalUrl.hostname}）`
+        );
+      }
       const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
       if (contentType.includes("application/pdf") ||
           finalUrl.pathname.toLowerCase().endsWith(".pdf") || url.pathname.toLowerCase().endsWith(".pdf")) {
         const pdf = Buffer.from(await response.arrayBuffer());
         if (pdf.subarray(0, 5).toString("ascii") !== "%PDF-") {
-          throw new Error("原厂地址返回的内容不是 PDF");
+          throw new EdaResearchError("body-not-found", "原厂地址声明为 PDF，但响应内容不是有效 PDF。");
         }
         document = extractPdfTextFromBuffer(pdf);
-        if (!document.trim()) throw new Error("PDF 手册未提取到可读文本");
+        if (!document.trim()) throw new EdaResearchError("body-not-found", "PDF 手册未提取到可读文本。");
       } else {
         document = htmlToText(await response.text());
       }
@@ -268,10 +304,14 @@ export async function readEdaSource(
       const text = await fetchText(new URL(`https://r.jina.ai/${url.href}`), signal, request);
       document = text.replace(/\r\n/g, "\n");
       const header = document.slice(0, 1500);
-      if (/^Warning:.*(?:returned error|captcha|access denied|redirected)|^Title: https?:\/\//im.test(header)) {
-        throw new Error("资料转码服务返回跳转、拦截或错误页，未取得原厂正文");
+      if (!document.trim() ||
+          /^Warning:.*(?:returned error|captcha|access denied|redirected)|^Title: https?:\/\//im.test(header)) {
+        throw new EdaResearchError("body-not-found", "未找到可读正文：资料站或转码服务返回了空内容、跳转、拦截或错误页。");
       }
     }
+  }
+  if (!document.trim()) {
+    throw new EdaResearchError("body-not-found", "已连接资料页面，但未找到可读取的正文内容。");
   }
   if (!terms.length) return { sourceUrl: url.href, excerpts: [document.slice(0, 7500)] };
   const lines = document.split("\n");

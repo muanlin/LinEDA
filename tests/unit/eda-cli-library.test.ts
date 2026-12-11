@@ -487,9 +487,20 @@ test("Phase 3: 嘉立创EDA CLI 桥接、版本门禁、会话零泄漏与官方
       });
       assert.equal(batchResolveRes.ok, true);
       assert.match(batchResolveRes.output, /"fromCache":true/);
-      assert.match(batchResolveRes.output, /"pins":\[/);
-      assert.match(batchResolveRes.output, /"pads":\[/);
+      assert.match(batchResolveRes.output, /"cacheRef":\{"lcsc":"C6186"\}/);
+      assert.match(batchResolveRes.output, /"pinCount":/);
+      assert.doesNotMatch(batchResolveRes.output, /"pins":\[/);
       assert.equal(mock.state.invokeCount, invokesBeforePins + 1, "批量解析缓存命中不应额外调用 CLI");
+
+      const fullResolveRes = await executor.execute({
+        id: "t-resolve-full",
+        name: "eda_lib_resolve",
+        rawArguments: JSON.stringify({ items: [{ lcsc: "C6186" }], includeGeometry: true })
+      });
+      assert.equal(fullResolveRes.ok, true);
+      assert.match(fullResolveRes.output, /"pins":\[/);
+      assert.match(fullResolveRes.output, /"pads":\[/);
+      assert.equal(mock.state.invokeCount, invokesBeforePins + 1, "展开缓存几何不应额外调用 CLI");
 
       // 紧接着查同一颗器件的封装应命中缓存，不再额外触发 CLI invoke
       const fpRes = await executor.execute({

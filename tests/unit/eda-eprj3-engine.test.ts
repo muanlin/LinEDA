@@ -335,18 +335,65 @@ test("Phase 2: DesignSpec 校验、写盘前连通性预检、构建、几何提
         assert.match(inspectRes.output, /TypeC_3V3_LDO/);
         assert.ok(events.includes("loaded:TypeC_3V3_LDO"));
 
+        const design = createTypeCLdoDesignSpec();
+        const plan = await executor.execute({
+          id: "plan-for-build",
+          name: "eda_design_plan",
+          rawArguments: JSON.stringify({ design })
+        });
+        assert.equal(plan.ok, true, plan.output);
+        const planResult: unknown = JSON.parse(plan.output);
+        assert.ok(typeof planResult === "object" && planResult !== null &&
+          "ok" in planResult && planResult.ok === true &&
+          "planId" in planResult && typeof planResult.planId === "string" &&
+          "outcome" in planResult && typeof planResult.outcome === "object" &&
+          planResult.outcome !== null, plan.output);
+        const planId = planResult.planId;
         const deniedBuild = await executor.execute({
           id: "c2",
           name: "eda_project_build",
           rawArguments: JSON.stringify({
             projectDir: "boards/plan-denied",
-            design: createTypeCLdoDesignSpec()
+            planId
           })
         });
         assert.equal(deniedBuild.ok, false);
         assert.match(deniedBuild.output, /Plan 只读模式/);
 
         mode.setMode("build");
+        const previewBuild = (input: object) => executor.execute({
+          id: "preview-build",
+          name: "eda_project_build",
+          rawArguments: JSON.stringify({ projectDir: "boards/preview-build", planOnly: true, ...input })
+        });
+        const reused = await previewBuild({ planId });
+        const direct = await previewBuild({ design });
+        assert.equal(reused.ok, true, reused.output);
+        assert.equal(direct.ok, true, direct.output);
+        assert.deepEqual(JSON.parse(reused.output), JSON.parse(direct.output));
+        assert.equal(existsSync(join(workspaceRoot, "boards", "preview-build")), false);
+        for (const input of [{}, { design, planId }]) {
+          const ambiguous = await previewBuild(input);
+          const result: unknown = JSON.parse(ambiguous.output);
+          assert.ok(typeof result === "object" && result !== null);
+          assert.equal("ok" in result ? result.ok : undefined, false, ambiguous.output);
+          assert.match(ambiguous.output, /只能传其中一个/);
+          assert.match(ambiguous.output, /"status":"failed"/);
+        }
+        const newerPlan = await executor.execute({
+          id: "newer-plan",
+          name: "eda_design_plan",
+          rawArguments: JSON.stringify({ design: { ...design, projectName: "Newer_Design" } })
+        });
+        assert.equal(newerPlan.ok, true, newerPlan.output);
+        assert.match(newerPlan.output, /"planId"/);
+        const expired = await previewBuild({ planId });
+        const expiredResult: unknown = JSON.parse(expired.output);
+        assert.ok(typeof expiredResult === "object" && expiredResult !== null);
+        assert.equal("ok" in expiredResult ? expiredResult.ok : undefined, false, expired.output);
+        assert.match(expired.output, /planId 无效或已过期/);
+        assert.match(expired.output, /"status":"failed"/);
+
         for (const buildMode of [undefined, "auto", "offline"]) {
           const build = await executor.execute({
             id: "c3-" + String(buildMode),
@@ -357,10 +404,39 @@ test("Phase 2: DesignSpec 校验、写盘前连通性预检、构建、几何提
               mode: buildMode
             })
           });
-          assert.equal(build.ok, false, build.output);
-          assert.match(build.output, buildMode === "offline" ? /mode|仅支持/ : /启用 eda-cli 与 eda-library/);
+          if (buildMode === "offline") {
+            assert.equal(build.ok, false, build.output);
+            assert.match(build.output, /mode|仅支持/);
+            continue;
+          }
+          const buildResult: unknown = JSON.parse(build.output);
+          assert.ok(typeof buildResult === "object" && buildResult !== null);
+          assert.equal("ok" in buildResult ? buildResult.ok : undefined, false, build.output);
+          assert.match(build.output, /启用 eda-cli 与 eda-library/);
+          assert.match(build.output, /"status":"failed"/);
           assert.equal(existsSync(join(workspaceRoot, "boards", "from-tool")), false);
         }
+        const netEntries = Object.entries(design.nets);
+        const firstNet = netEntries[0];
+        const secondNet = netEntries[1];
+        assert.ok(firstNet && secondNet && firstNet[1][0]);
+        const badNetlist = {
+          ...design,
+          nets: {
+            ...design.nets,
+            [secondNet[0]]: [...secondNet[1], firstNet[1][0]]
+          }
+        };
+        const failedPlan = await executor.execute({
+          id: "plan-pre007",
+          name: "eda_design_plan",
+          rawArguments: JSON.stringify({ design: badNetlist })
+        });
+        assert.equal(failedPlan.ok, true, failedPlan.output);
+        assert.match(failedPlan.output, /"fieldPath":"nets"/);
+        assert.match(failedPlan.output, /"relatedNets":\[/);
+        assert.match(failedPlan.output, /"status":"failed"/);
+        assert.match(failedPlan.output, /design\.nets/);
         assert.ok(!events.includes("changed:build:TypeC_3V3_LDO"));
       } finally {
         await runtime.shutdown();

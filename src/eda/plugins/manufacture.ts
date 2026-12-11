@@ -7,6 +7,7 @@
  * - 写入/交付（需 Build 模式）：`eda_pcb_pour`、`eda_pcb_autoroute`、`eda_export_mfg`
  */
 
+import { readFile } from "node:fs/promises";
 import { basename, resolve } from "node:path";
 import {
   definePlugin,
@@ -14,7 +15,8 @@ import {
   PLUGIN_API_VERSION,
   ToolRegistryKey,
   type PluginDefinition,
-  type ToolArtifact
+  type ToolArtifact,
+  type ContentPart
 } from "lincode/sdk";
 import {
   EdaManufactureServiceKey,
@@ -30,6 +32,7 @@ import {
   type EdaPcbViaRuleSpec
 } from "../contracts/eda.ts";
 import { createEdaManufactureService } from "../manufacture/service.ts";
+import { withEdaOutcome } from "../shared/outcome.ts";
 
 export interface EdaManufacturePluginConfig {
   readonly rootDir: string;
@@ -710,7 +713,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
         tools.register({
           name: "eda_pcb_autoroute",
           description:
-            "执行 PCB 自动布线并原生保存（默认 strategy='netclass_astar' 自研优先：采用 LinEDA 规则驱动双层正交 A* 布线器实现功率加粗、敏感信号避让 SW 与 EP 散热过孔并经官方 API 原生写入；嘉立创内置引擎 client_ultrafast / client / auto 作为可选策略按需切换；支持 clearExisting=true 清空旧线与 fanoutFinePitch=true 原生批量扇出）。",
+            "执行 PCB 自动布线并原生保存（默认 strategy='netclass_astar' 自研优先：采用 LinEDA 规则驱动双层正交 A* 布线器实现功率加粗、敏感信号避让 SW 与 EP 散热过孔并经官方 API 原生写入；嘉立创内置引擎 client_ultrafast / client / auto 作为可选策略。clearExisting=true 会删除所有已有走线与过孔，仅在用户明确要求整板重布且确认可丢弃铜线时使用；失败后不得用它重试。支持 fanoutFinePitch=true 原生批量扇出。",
           parameters: {
             type: "object",
             properties: {
@@ -723,7 +726,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               },
               clearExisting: {
                 type: "boolean",
-                description: "清空旧走线后整板重布（默认 false，保留并复用已有铜线和过孔）"
+                description: "破坏性操作：清空全部旧走线和过孔后整板重布（默认 false）。仅当用户明确要求整板重布并确认可丢弃现有铜线时才设 true；失败后不得以此重试"
               },
               verifyOnly: { type: "boolean", description: "只回读当前会话中待核对的布线批次，不执行布线或再次保存" },
               resumePending: {
@@ -848,9 +851,20 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
                 mimeType: "image/png",
                 title: `${img.kind.toUpperCase()} - ${basename(img.filePath)}`
               }));
+              const contentParts: ContentPart[] = await Promise.all(res.images.map(async (img) => ({
+                type: "image" as const,
+                source: {
+                  type: "base64" as const,
+                  mediaType: "image/png" as const,
+                  data: (await readFile(img.filePath)).toString("base64")
+                },
+                alt: `${img.kind.toUpperCase()} screenshot of ${projectDir}`,
+                detail: "high" as const
+              })));
               return {
                 output: JSON.stringify(res),
-                artifacts
+                artifacts,
+                contentParts
               };
             }
           })
@@ -1060,7 +1074,19 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               ...(typeof args["rollbackOnError"] === "boolean" ? { rollbackOnError: args["rollbackOnError"] } : {}),
               ...(typeof args["save"] === "boolean" ? { save: args["save"] } : {})
             });
-            return JSON.stringify(res);
+            return JSON.stringify(withEdaOutcome({ ...res }, {
+              status: res.ok
+                ? "succeeded"
+                : res.rolledBack && res.rollbackConfirmed && res.diskConfirmed
+                  ? "failed"
+                  : "partial",
+              summary: res.message,
+              nextStep: res.ok
+                ? "继续运行 PCB DRC 并复核修改结果。"
+                : res.rolledBack && res.rollbackConfirmed && res.diskConfirmed
+                  ? "事务已验证恢复到写入前状态；按 errors 中的具体原因修正后再提交。"
+                  : "画布或磁盘状态未确认；隔离会话已关闭。不要再次写入，先在嘉立创EDA客户端打开目标工程并核对实际几何。"
+            }));
           }
         }),
 

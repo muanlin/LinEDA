@@ -52,6 +52,11 @@ describe("eda-jlc-skill 官方 Skill 适配插件", () => {
       assert.ok(info.availableRecipes.length >= 15);
       assert.ok(info.availableDocs.includes("ai-layout"));
 
+      const index = await skill.readGuide();
+      assert.equal(index.title, "easyeda-eprj3-skill 索引");
+      assert.match(index.content, /name='SKILL' 读取完整 SKILL\.md/);
+      assert.ok(index.content.length < 2_000);
+
       const guide = await skill.readGuide("SKILL");
       assert.equal(guide.title, "SKILL.md");
       assert.ok(guide.content.includes("EasyEDA Pro eprj3"));

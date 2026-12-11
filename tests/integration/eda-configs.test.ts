@@ -1,7 +1,7 @@
 /**
  * LinEDA - 正式配置装配集成测试（独立 LinCode 宿主）
  *
- * 验证五套 eda-* 正式配置在独立宿主下：
+ * 验证七套 eda-* 正式配置在独立宿主下：
  * 1. 全部可装配，EDA 插件按各配置预期数量经 LinEDA 包子路径加载；
  * 2. 模式与权限默认值符合产品约定（交互四套 build+auto-safe、基准 build+allow-all）；
  * 3. 产品默认 Build 模式放行 EDA 只读与写入工具，切回 Plan 后写入工具拒绝；
@@ -28,13 +28,17 @@ import {
 } from "lincode/host";
 import {
   AgentInstructionRegistryKey,
+  CommandRegistryKey,
   ModeServiceKey,
   PermissionServiceKey,
   PluginManagerKey,
   PolicyServiceKey,
   TuiLogoKey,
+  ModelProviderKey,
+  ModelSwitcherKey,
   ToolRegistryKey
 } from "lincode/sdk";
+import { BAILIAN_SHARED_DEFAULTS } from "../../src/eda/shared/bailian-config.ts";
 import { resolveLinEdaPackageRoot } from "../../src/eda/shared/package-root.ts";
 import { APP_VERSION } from "../../src/version.ts";
 
@@ -54,6 +58,8 @@ const EXPECTATIONS: readonly ConfigExpectation[] = [
   { file: "eda-web.yaml", edaPlugins: 8, hasWebPanel: true, mode: "build", permission: "auto-safe", sessionDir: ".lineda/sessions" },
   { file: "eda-deepseek-tui.yaml", edaPlugins: 7, hasWebPanel: false, mode: "build", permission: "auto-safe", sessionDir: ".lineda/sessions" },
   { file: "eda-deepseek-web.yaml", edaPlugins: 8, hasWebPanel: true, mode: "build", permission: "auto-safe", sessionDir: ".lineda/sessions" },
+  { file: "eda-bailian-pro-tui.yaml", edaPlugins: 7, hasWebPanel: false, mode: "build", permission: "auto-safe", sessionDir: ".lineda/sessions" },
+  { file: "eda-bailian-pro-web.yaml", edaPlugins: 8, hasWebPanel: true, mode: "build", permission: "auto-safe", sessionDir: ".lineda/sessions" },
   { file: "eda-benchmark.yaml", edaPlugins: 6, hasWebPanel: false, mode: "build", permission: "allow-all", sessionDir: ".lineda/benchmark-sessions" }
 ];
 
@@ -61,7 +67,7 @@ function ensureDistBuilt(): void {
   const entries = [
     "eda/plugins/eprj3", "eda/plugins/verify", "eda/plugins/cli", "eda/plugins/library",
     "eda/plugins/manufacture", "eda/plugins/workflow", "eda/plugins/web-panel",
-    "eda/plugins/jlc-skill", "eda/contracts/eda", "tui/plugins/logo"
+    "eda/plugins/jlc-skill", "eda/contracts/eda", "tui/plugins/logo", "plugins/model-bailian"
   ];
   const stale = entries.some((rel) => {
     const distFile = resolve(APP_ROOT, "dist/src", `${rel}.js`);
@@ -93,10 +99,17 @@ for (const expectation of EXPECTATIONS) {
   test(`正式配置: ${expectation.file} 独立宿主装配与默认值`, async () => {
     ensureDistBuilt();
     const ws = await mkdtemp(join(tmpdir(), "lineda-cfg-"));
-    // DeepSeek provider 构造要求非空密钥；装配阶段不发网络请求，用占位值离线验证
-    const prevApiKey = process.env["DEEPSEEK_API_KEY"];
-    if (expectation.file.includes("deepseek") || expectation.file.includes("benchmark")) {
-      process.env["DEEPSEEK_API_KEY"] = prevApiKey ?? "offline-assembly-placeholder";
+    // 模型 provider 构造要求非空密钥；装配阶段不发网络请求，用占位值离线验证
+    const isBailianConfig =
+      expectation.file.includes("deepseek") || expectation.file.includes("bailian-pro");
+    const apiKeyEnvName = expectation.file === "eda-benchmark.yaml"
+      ? "DEEPSEEK_API_KEY"
+      : isBailianConfig
+        ? "BAILIAN_API_KEY"
+        : undefined;
+    const prevApiKey = apiKeyEnvName === undefined ? undefined : process.env[apiKeyEnvName];
+    if (apiKeyEnvName !== undefined) {
+      process.env[apiKeyEnvName] = prevApiKey ?? "offline-assembly-placeholder";
     }
     let runtime: Awaited<ReturnType<typeof startFromAppConfig>> | undefined;
     try {
@@ -105,6 +118,17 @@ for (const expectation of EXPECTATIONS) {
         workspaceDir: ws,
         workspaceStateDir: ".lineda"
       });
+
+      if (isBailianConfig) {
+        const model = appConfig.plugins.find((plugin) => plugin.id === "model-bailian");
+        assert.ok(model, "百炼配置缺少 model-bailian");
+        const modelConfig = model.config as Record<string, unknown>;
+        const profile = expectation.file.includes("bailian-pro") ? "pro" : "flash";
+        const expectedModel = BAILIAN_SHARED_DEFAULTS.profiles[profile];
+        assert.deepEqual(modelConfig, { profile });
+        assert.equal(model.packageName, "lineda");
+        assert.equal(model.subpath, "./plugins/model-bailian");
+      }
 
       // 会话路径显式保留 .lineda（不落入宿主默认 .lincode）
       if (expectation.sessionDir) {
@@ -131,6 +155,20 @@ for (const expectation of EXPECTATIONS) {
         silentLogger: true,
         persistPluginState: false
       });
+
+      if (isBailianConfig) {
+        const provider = runtime.getService(ModelProviderKey);
+        assert.equal(provider.name, `阿里云百炼:${expectation.file.includes("bailian-pro") ? "deepseek-v4-pro" : "deepseek-v4.1-flash-1017"}`);
+        assert.equal(provider.thinkingLevel, "enabled");
+        const switcher = runtime.getService(ModelSwitcherKey);
+        assert.equal(switcher.getCurrentModel(), provider);
+        assert.deepEqual(new Set(switcher.listEntries().map((entry) => entry.id)), new Set([
+          "bailian/deepseek-v4-pro", "bailian/deepseek-v4-pro-0813", "bailian/deepseek-v4.1-flash-1017"
+        ]));
+        assert.equal(switcher.switchModel("bailian/deepseek-v4-pro-0813").entry.active, true);
+        assert.equal(switcher.switchModel("deepseek-v4-pro").provider.name, "阿里云百炼:deepseek-v4-pro");
+        assert.equal(switcher.switchModel("initial").provider, provider);
+      }
 
       assert.equal(runtime.hasService(TuiLogoKey), isTui);
       if (isTui) {
@@ -198,15 +236,41 @@ for (const expectation of EXPECTATIONS) {
         { sessionId: "cfg-test", mode: expectation.mode, input: "设计一个 5V 转 3.3V 电源" },
         10000
       );
+      const edaInstructions = collected.find((text) => text.includes("eda_workflow_stage"));
       assert.ok(
-        collected.some((text) => text.includes("eda_workflow_stage")),
+        edaInstructions,
         "缺少 eda-workflow 动态指令贡献"
       );
+      assert.match(edaInstructions, /question 工具/);
+      assert.match(edaInstructions, /output\/jlc\/<工程名>/);
+      assert.match(edaInstructions, /未经用户明确授权不得覆盖/);
+      assert.match(edaInstructions, /停止并报告阻塞/);
+      assert.match(edaInstructions, /每个引脚只能属于一个网络/);
+      assert.match(edaInstructions, /500mA 不得改成 600mA/);
+      assert.match(edaInstructions, /铺铜成功不证明 GND 已连通/);
+      assert.match(edaInstructions, /不要重复整板自动布线/);
+
+      const stageTool = runtime.getService(ToolRegistryKey).get("eda_workflow_stage");
+      assert.ok(stageTool);
+      const research = await stageTool.execute({ stage: "research" });
+      assert.equal(typeof research, "string");
+      assert.match(research, /output\/jlc\/<工程名>.*eda_research/);
+      if (runtime.hasService(CommandRegistryKey)) {
+        const commands = runtime.getService(CommandRegistryKey);
+        const newBoard = await commands.executeWithResult("/eda-new 设计一个 5V 转 3.3V 电源", ws, {
+          info() {}, warn() {}, error() {}, raw() {}
+        });
+        assert.equal(newBoard.action, "prompt");
+        assert.match(newBoard.prompt ?? "", /output\/jlc\/<工程名>/);
+      }
+      assert.match(edaInstructions, /不要向用户逐段输出内部推演/);
     } finally {
       await runtime?.shutdown();
       await rm(ws, { recursive: true, force: true });
-      if (prevApiKey === undefined) delete process.env["DEEPSEEK_API_KEY"];
-      else process.env["DEEPSEEK_API_KEY"] = prevApiKey;
+      if (apiKeyEnvName !== undefined) {
+        if (prevApiKey === undefined) delete process.env[apiKeyEnvName];
+        else process.env[apiKeyEnvName] = prevApiKey;
+      }
     }
   });
 }

@@ -7,7 +7,7 @@
  * 3. `src/sdk.ts` 只做再导出，不得包含实现；
  * 4. EDA 契约正典的全部 ServiceKey 必须同步导出于 sdk.ts 且引用相等；
  * 5. `src/**` 严格 0 处 `any` 类型逃逸；
- * 6. `bin/lineda.ts` 只允许依赖 lincode 宿主、EDA 包根辅助与产品版本。
+ * 6. `bin/lineda.ts` 只允许依赖 lincode 宿主、EDA 包根辅助、产品版本与更新器。
  */
 
 import test from "node:test";
@@ -128,7 +128,7 @@ test("架构边界与契约同步守卫（应用包形态）", async (t) => {
     assert.deepEqual(violations, [], `src 存在 any 逃逸:\n${violations.join("\n")}`);
   });
 
-  await t.test("6. bin/lineda.ts 只允许依赖 lincode 宿主、EDA 包根辅助与产品版本", () => {
+  await t.test("6. bin/lineda.ts 只允许依赖 lincode 宿主、EDA 包根辅助、产品版本与更新器", () => {
     const file = resolve(process.cwd(), "bin", "lineda.ts");
     const content = readFileSync(file, "utf-8");
     const violations: string[] = [];
@@ -142,7 +142,10 @@ test("架构边界与契约同步守卫（应用包形态）", async (t) => {
           spec.startsWith("node:") ||
           spec === "lincode" || spec.startsWith("lincode/") ||
           spec === "../src/version.ts" ||
-          spec === "../src/eda/shared/package-root.ts";
+          spec === "../src/update/installer.ts" ||
+          spec === "../src/update/releases.ts" ||
+          spec === "../src/eda/shared/package-root.ts" ||
+          spec === "../src/eda/shared/bailian-config.ts";
         if (!ok) violations.push(spec);
       }
     }

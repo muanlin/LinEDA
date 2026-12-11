@@ -99,10 +99,38 @@ function transactionDiskMismatches(
   }
   for (const t of tracks) {
     if (isRouteTrackCovered(t, board.tracks)) continue;
-    issues.push(`走线 ${t.net} L${t.layerId} (${t.startX},${t.startY})→(${t.endX},${t.endY}) 未落盘`);
+    const actual = board.tracks
+      .filter((candidate) => candidate.netName === t.net && candidate.layerId === t.layerId)
+      .slice(0, 3)
+      .map((candidate) => ({
+        widthMil: candidate.width,
+        start: candidate.start,
+        end: candidate.end
+      }));
+    issues.push(
+      `V555 走线回读不匹配；期望 ${JSON.stringify({
+        net: t.net, layerId: t.layerId, widthMil: t.widthMil,
+        start: { x: t.startX, y: t.startY }, end: { x: t.endX, y: t.endY }
+      })}；实际同网同层几何 ${JSON.stringify(actual)}`
+    );
   }
   for (const via of vias) {
-    if (!isRouteViaPresent(via, board.vias)) issues.push(`过孔 ${via.net} (${via.xMil},${via.yMil}) 未落盘`);
+    if (!isRouteViaPresent(via, board.vias)) {
+      const actual = board.vias
+        .filter((candidate) => candidate.netName === via.net)
+        .slice(0, 3)
+        .map((candidate) => ({
+          center: candidate.center,
+          holeDiameter: candidate.holeDiameter,
+          viaDiameter: candidate.viaDiameter
+        }));
+      issues.push(
+        `V555 过孔回读不匹配；期望 ${JSON.stringify({
+          net: via.net, center: { x: via.xMil, y: via.yMil },
+          holeDiameter: via.holeMil, viaDiameter: via.diameterMil
+        })}；实际同网几何 ${JSON.stringify(actual)}`
+      );
+    }
   }
   const moves = Map.groupBy(operations.filter((op) => op.op === "move_component"), (op) => op.ref);
   for (const [ref, changes] of moves) {
@@ -116,10 +144,62 @@ function transactionDiskMismatches(
         !close(component.origin.y, changes.findLast((op) => op.yMil !== undefined)?.yMil) ||
         (angle !== undefined && Math.abs(((component.angle - angle) % 360 + 540) % 360 - 180) > POSITION_TOLERANCE_MIL) ||
         (layer && component.layerId !== (layer === "top" ? 1 : 2))) {
-      issues.push(`器件 ${ref} 的修改未落盘`);
+      issues.push(
+        `V555 器件 ${ref} 回读不匹配；期望 ${JSON.stringify({
+          x: changes.findLast((op) => op.xMil !== undefined)?.xMil,
+          y: changes.findLast((op) => op.yMil !== undefined)?.yMil,
+          angle,
+          layer
+        })}；实际 ${JSON.stringify(component ? {
+          origin: component.origin, angle: component.angle, layerId: component.layerId
+        } : null)}`
+      );
     }
   }
   return issues;
+}
+
+function transactionGeometrySnapshot(board: Eprj3PcbGeometry): string {
+  const components = board.components.map((part) => ({
+    ref: part.designator,
+    origin: part.origin,
+    angle: part.angle,
+    layerId: part.layerId
+  })).sort((a, b) => a.ref.localeCompare(b.ref));
+  const tracks = board.tracks.map((track) => ({
+    net: track.netName,
+    layerId: track.layerId,
+    width: track.width,
+    start: track.start,
+    end: track.end
+  })).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  const vias = board.vias.map((via) => ({
+    net: via.netName,
+    center: via.center,
+    holeDiameter: via.holeDiameter,
+    viaDiameter: via.viaDiameter
+  })).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  return JSON.stringify({ components, tracks, vias });
+}
+
+function rollbackDiskMismatch(
+  expected: Eprj3PcbGeometry,
+  actual: Eprj3PcbGeometry
+): string {
+  const brief = (board: Eprj3PcbGeometry) => ({
+    components: board.components.map((part) => ({
+      ref: part.designator, origin: part.origin, angle: part.angle, layerId: part.layerId
+    })),
+    tracks: board.tracks.map((track) => ({
+      net: track.netName, layerId: track.layerId, width: track.width,
+      start: track.start, end: track.end
+    })),
+    vias: board.vias.map((via) => ({
+      net: via.netName, center: via.center,
+      holeDiameter: via.holeDiameter, viaDiameter: via.viaDiameter
+    }))
+  });
+  return `V555 回滚后磁盘几何未恢复；期望 ${JSON.stringify(brief(expected))}；实际 ${JSON.stringify(brief(actual))}`;
 }
 
 const WAIT_LIST_HELPER = `
@@ -785,6 +865,25 @@ async function verifyCopper(tracks, vias) {
   if (missingTrack || missingVia) {
     throw new Error((missingTrack ? trackLabel(missingTrack) : viaLabel(missingVia)) + " 未通过提交前回读");
   }
+}
+async function readRollbackGeometry(operations) {
+  const refs = new Set(operations.filter((op) => op.op === "move_component").map((op) => op.ref));
+  const components = [];
+  if (refs.size) {
+    for (const component of await eda.pcb_PrimitiveComponent.getAll()) {
+      const ref = typeof component?.getState_Designator === "function"
+        ? String(component.getState_Designator() || "") : "";
+      if (!refs.has(ref)) continue;
+      const state = { ref };
+      for (const [key, method] of [
+        ["x", "getState_X"], ["y", "getState_Y"], ["angle", "getState_Rotation"], ["layer", "getState_Layer"]
+      ]) {
+        if (typeof component?.[method] === "function") state[key] = component[method]();
+      }
+      components.push(state);
+    }
+  }
+  return { tracks: await readTracks(), vias: await readVias(), components };
 }
 async function waitForPcbPersist() {
   if (typeof eda.sch_SourceDocument?.waitForPersistReady === "function") {
@@ -1463,6 +1562,9 @@ const primitiveIds = [];
 const tracks = [];
 const vias = [];
 let rolledBack = false;
+let rollbackConfirmed = false;
+let rollbackExpected;
+let rollbackActual;
 let committed = false;
 let saved = false;
 if (action === "undo" || action === "redo") {
@@ -1492,6 +1594,7 @@ for (const c of allComps || []) {
 }
 
 if (operations.length === 0) throw new Error("execute 至少需要一项 PCB 操作");
+rollbackExpected = await readRollbackGeometry(operations);
 const groupId = await beginGroup(name);
 for (const [index, op] of operations.entries()) {
   try {
@@ -1540,6 +1643,10 @@ if (!committed) {
     await rollbackGroup(groupId);
     rolledBack = true;
     appliedCount = 0;
+    await new Promise((r) => setTimeout(r, 350));
+    rollbackActual = await readRollbackGeometry(operations);
+    rollbackConfirmed = JSON.stringify(rollbackActual) === JSON.stringify(rollbackExpected);
+    if (!rollbackConfirmed) errors.push("回滚后画布几何仍有残留，磁盘状态待隔离会话关闭后复核");
   } catch (error) {
     errors.push("回滚失败，PCB 状态待核对：" + messageOf(error));
   }
@@ -1553,7 +1660,7 @@ if (!committed) {
   }
 }
 return { ok: committed && errors.length === 0, action: "execute", groupId, appliedCount, appliedIndexes,
-  primitiveIds, rolledBack, committed, saved, errors };
+  primitiveIds, rolledBack, rollbackConfirmed, rollbackExpected, rollbackActual, committed, saved, errors };
 `;
 
 const CLIENT_PCB_IMPORT_EXCHANGE_SCRIPT = `
@@ -2703,7 +2810,28 @@ export function createEdaManufactureService(
         const rolledBack = rec["rolledBack"] === true;
         const errors = Array.isArray(rec["errors"]) ? rec["errors"].map(String) : [];
         const committed = rec["committed"] === true;
+        const rollbackConfirmed = rolledBack && rec["rollbackConfirmed"] === true;
         let saved = false;
+        let diskConfirmed: boolean | undefined;
+        if (rolledBack) {
+          diskConfirmed = false;
+          let diskMismatch = "回滚命令组已关闭隔离会话，但无法回读目标 PCB";
+          for (const waitMs of [0, 400, 1000]) {
+            if (waitMs) await delay(waitMs);
+            try {
+              const board = (await eprj3.queryGeometry(projectDir)).pcbs.find((item) => item.relPath === original.relPath);
+              if (!board) throw new Error("无法从磁盘回读目标 PCB");
+              if (transactionGeometrySnapshot(original) === transactionGeometrySnapshot(board)) {
+                diskConfirmed = true;
+                break;
+              }
+              diskMismatch = rollbackDiskMismatch(original, board);
+            } catch (error: unknown) {
+              diskMismatch = error instanceof Error ? error.message : String(error);
+            }
+          }
+          if (!diskConfirmed) errors.push(diskMismatch);
+        }
         if (committed && rec["saved"] === true && req.save !== false) {
           const applied = Array.isArray(rec["appliedIndexes"])
             ? rec["appliedIndexes"].flatMap((i: unknown) => typeof i === "number" && operations[i] ? [operations[i]] : [])
@@ -2726,12 +2854,18 @@ export function createEdaManufactureService(
           errors.push(...mismatches);
         }
         const ok = rec["ok"] === true && committed && (req.save === false || saved) && errors.length === 0;
+        const message = rolledBack
+          ? rollbackConfirmed && diskConfirmed
+            ? `PCB 事务失败；命令组回滚已由画布和磁盘回读确认：${errors.join("；")}`
+            : `PCB 事务回滚未确认（画布=${rollbackConfirmed ? "一致" : "有残留或不可读"}，磁盘=${diskConfirmed ? "一致" : "不一致或不可读"}）；隔离会话已关闭，必须复核工程状态：${errors.join("；")}`
+          : ok
+            ? `PCB 事务 ${req.action} 完成（${saved ? "磁盘确认" : "客户端确认"} ${appliedCount} 项）`
+            : `PCB 事务 ${req.action} 未完成：${errors.join("；") || "缺少提交或保存确认"}`;
         return {
-          ok, action: req.action, ...(groupId ? { groupId } : {}), appliedCount, rolledBack, committed, saved,
+          ok, action: req.action, ...(groupId ? { groupId } : {}), appliedCount, rolledBack,
+          ...(rolledBack ? { rollbackConfirmed, diskConfirmed } : {}), committed, saved,
           ...(saved ? { confirmedCount: appliedCount } : {}), errors,
-          message: rolledBack ? `PCB 事务已回滚：${errors.join("；")}`
-            : ok ? `PCB 事务 ${req.action} 完成（${saved ? "磁盘确认" : "客户端确认"} ${appliedCount} 项）`
-            : `PCB 事务 ${req.action} 未完成：${errors.join("；") || "缺少提交或保存确认"}`
+          message
         };
       });
     },

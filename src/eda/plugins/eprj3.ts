@@ -8,6 +8,7 @@
  * 公开入口：`lineda/eda/plugins/eprj3`（默认导出插件定义，供独立 LinCode 宿主装配）。
  */
 
+import { randomUUID } from "node:crypto";
 import { basename, resolve } from "node:path";
 import {
   PLUGIN_API_VERSION,
@@ -20,9 +21,11 @@ import {
   Eprj3EngineServiceKey,
   JlcCliServiceKey,
   type EdaLibraryService,
+  type Eprj3BuildResult,
   type Eprj3ProjectSummary
 } from "../contracts/eda.ts";
 import { createEprj3EngineService } from "../eprj3/service.ts";
+import { withEdaOutcome } from "../shared/outcome.ts";
 
 export interface EdaEprj3PluginConfig {
   readonly rootDir: string;
@@ -336,17 +339,22 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
         return trimmed.toLowerCase().endsWith(".eprj3") ? trimmed.slice(0, -6) : trimmed;
       };
 
+      let latestPlan: {
+        readonly id: string;
+        readonly input: Awaited<ReturnType<typeof hydrateDesignFromLibrary>>;
+      } | undefined;
+
       const planTool: ToolDefinition = {
         name: "eda_design_plan",
         description:
-          "只读预检 DesignSpec：注入器件库几何、生成原理图和 PCB 落点并检查连通性、布局与器件距离。PCB 坐标及距离使用 mil。不会写盘。",
+          "只读预检 DesignSpec：注入器件库几何、生成原理图和 PCB 落点并检查连通性、布局与器件距离。PCB 坐标及距离使用 mil。不会写盘。成功时返回 planId，请直接交给 eda_project_build。失败时默认仅返回问题和计数；只有明确需要绝对坐标时才设置 includeGeometry=true。",
         parameters: {
           type: "object",
           properties: {
             design: { type: "object", description: DESIGN_SPEC_SCHEMA_HINT },
             includeGeometry: {
               type: "boolean",
-              description: "是否返回全量 resolvedPins/resolvedPads 坐标明细（默认 false，零错误时仅返回计数摘要以大幅节省 Token）"
+              description: "是否返回全量 resolvedPins/resolvedPads 坐标明细（默认 false；成功或失败均仅返回问题、警告和计数，确需坐标定位时才设 true）"
             }
           },
           required: ["design"],
@@ -354,9 +362,13 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
         },
         async execute(args) {
           const library = ctx.getOptional(EdaLibraryServiceKey);
-          const { design: hydrated, footprintNotes } = await hydrateDesignFromLibrary(args["design"], library);
-          const report = engine.planDesign(hydrated);
-          const includeGeometry = args["includeGeometry"] === true || !report.ok;
+          const input = await hydrateDesignFromLibrary(args["design"], library);
+          const { design, footprintNotes } = input;
+          latestPlan = undefined;
+          const report = engine.planDesign(design);
+          const planId = report.ok ? randomUUID() : undefined;
+          if (planId !== undefined) latestPlan = { id: planId, input };
+          const includeGeometry = args["includeGeometry"] === true;
           const payload = includeGeometry
             ? { ...report, ...(footprintNotes.length ? { footprintNotes } : {}) }
             : {
@@ -375,7 +387,21 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
                 ),
                 ...(footprintNotes.length ? { footprintNotes } : {})
               };
-          return JSON.stringify(payload);
+          const firstIssue = report.errors[0];
+          const nextStep = report.ok
+            ? "将 planId 和目标 projectDir 交给 eda_project_build；设计变更后重新预检。"
+            : firstIssue
+              ? `按 ${firstIssue.fieldPath ?? "对应 DesignSpec 字段"} 修正：${firstIssue.fixHint}；然后重新运行 eda_design_plan。`
+              : "检查预检错误详情，修正 DesignSpec 后重新运行 eda_design_plan。";
+          return JSON.stringify(withEdaOutcome(
+            { ...payload, ...(planId !== undefined ? { planId } : {}) },
+            {
+              status: report.ok ? "succeeded" : "failed",
+              summary: report.ok ? "离线写入预检通过。" : firstIssue?.message ?? "离线写入预检未通过。",
+              nextStep,
+              ...(!report.ok && firstIssue ? { code: firstIssue.code } : {})
+            }
+          ));
         }
       };
 
@@ -393,15 +419,16 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
       const buildTool: ToolDefinition = {
         name: "eda_project_build",
         description:
-          "基于 DesignSpec 构建 `.eprj3` 工程。通过嘉立创EDA专业版 CLI 绘制并保存原理图和 PCB。客户端断连、实例化或保存失败时停止。若发布错误返回暂存路径，使用 eda_project_retry_publish 重试。",
+          "通过嘉立创EDA专业版 CLI 构建并保存 `.eprj3` 工程。优先传入 eda_design_plan 最近成功返回的 planId，或直接传入 design，两者只能选一个。客户端断连、实例化或保存失败时停止。若发布错误返回暂存路径，使用 eda_project_retry_publish 重试。",
         parameters: {
           type: "object",
           properties: {
             projectDir: {
               type: "string",
-              description: "目标工程文件夹路径（相对于工程根目录，例如 '12V_to_5V_Buck'，勿加 .eprj3 后缀）"
+              description: "相对于工作区的目标工程目录。新建用 'output/jlc/12V_to_5V_Buck'，明确重建时沿用原目录。勿加 .eprj3 后缀。"
             },
             design: { type: "object", description: DESIGN_SPEC_SCHEMA_HINT },
+            planId: { type: "string", description: "最近一次成功预检返回的 planId；传此字段时省略 design" },
             planOnly: { type: "boolean", description: "true 时仅预检不落盘" },
             overwrite: { type: "boolean", description: "是否允许覆盖已有工程（默认 false）" },
             mode: {
@@ -411,29 +438,93 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
             },
             includeGeometry: {
               type: "boolean",
-              description: "是否在返回值中包含 plan.resolvedPins/resolvedPads 全量坐标（默认 false，大幅节省 Token）"
+              description: "是否在返回值中包含 plan.resolvedPins/resolvedPads 全量坐标（默认 false；成功或失败均仅返回问题、警告和计数，确需坐标定位时才设 true）"
             }
           },
-          required: ["projectDir", "design"],
+          required: ["projectDir"],
           additionalProperties: false
         },
         async execute(args) {
+          const buildFailure = (message: string, nextStep: string, code?: string): string =>
+            JSON.stringify(withEdaOutcome(
+              { ok: false, written: false, error: message },
+              {
+                status: "failed",
+                summary: message,
+                nextStep,
+                ...(code ? { code } : {})
+              }
+            ));
           const mode = args["mode"];
           if (mode !== undefined && mode !== "client" && mode !== "auto") {
-            throw new Error("工程构建仅支持嘉立创EDA CLI。需要预检时请使用 eda_design_plan。");
+            return buildFailure(
+              "工程构建仅支持嘉立创EDA CLI。",
+              "使用 client 或 auto 模式；只需预检时调用 eda_design_plan。",
+              "unsupported-build-mode"
+            );
           }
-          const library = ctx.getOptional(EdaLibraryServiceKey);
-          const { design: hydrated, footprintNotes } = await hydrateDesignFromLibrary(args["design"], library);
-          const result = await engine.buildDesign(hydrated, {
-            projectDir: normalizeProjectDirArg(String(args["projectDir"] ?? "")),
-            ...(typeof args["planOnly"] === "boolean" ? { planOnly: args["planOnly"] } : {}),
-            ...(typeof args["overwrite"] === "boolean" ? { overwrite: args["overwrite"] } : {}),
-            mode: "client"
-          });
+          const design = args["design"];
+          const planId = args["planId"];
+          if ((planId === undefined) === (design === undefined)) {
+            return buildFailure(
+              "构建需要 planId 或 design，且只能传其中一个。",
+              "提供最近一次成功预检的 planId，或直接提供 design；不可同时提供。"
+            );
+          }
+          const cached = planId === undefined ? undefined : latestPlan;
+          if (planId !== undefined && cached?.id !== planId) {
+            return buildFailure(
+              "planId 无效或已过期。",
+              "重新调用 eda_design_plan 获取最新 planId，然后重试构建。",
+              "expired-plan"
+            );
+          }
+          let hydrated: unknown;
+          let footprintNotes: readonly string[];
+          try {
+            const input = cached?.input ??
+              await hydrateDesignFromLibrary(design, ctx.getOptional(EdaLibraryServiceKey));
+            hydrated = input.design;
+            footprintNotes = input.footprintNotes;
+          } catch (error: unknown) {
+            const message = error instanceof Error ? error.message : String(error);
+            return buildFailure(
+              message,
+              "检查器件库服务和缓存连接后重新预检；若错误指出具体器件，先修正器件标识或几何。",
+              "library-hydration-failed"
+            );
+          }
+          let result: Eprj3BuildResult;
+          try {
+            result = await engine.buildDesign(hydrated, {
+              projectDir: normalizeProjectDirArg(String(args["projectDir"] ?? "")),
+              ...(typeof args["planOnly"] === "boolean" ? { planOnly: args["planOnly"] } : {}),
+              ...(typeof args["overwrite"] === "boolean" ? { overwrite: args["overwrite"] } : {}),
+              mode: "client"
+            });
+          } catch (error: unknown) {
+            const message = error instanceof Error ? error.message : String(error);
+            const stageDir =
+              typeof error === "object" && error !== null && "stageDir" in error &&
+              typeof error.stageDir === "string"
+                ? error.stageDir
+                : undefined;
+            return JSON.stringify(withEdaOutcome(
+              { ok: false, written: false, error: message, ...(stageDir ? { stageDir } : {}) },
+              {
+                status: stageDir ? "partial" : "failed",
+                summary: message,
+                nextStep: stageDir
+                  ? `已保留经客户端保存和回读验证的暂存成果。调用 eda_project_retry_publish，stageDir=${stageDir}；不要重新构建。`
+                  : "根据 error 修正明确指出的输入或恢复嘉立创EDA CLI 后重试；确认原因前不要重复写入。",
+                ...(stageDir ? { code: "publish-pending" } : {})
+              }
+            ));
+          }
           if (result.written && result.summary) {
             await emitPublished(result.summary);
           }
-          const includeGeometry = args["includeGeometry"] === true || !result.plan.ok;
+          const includeGeometry = args["includeGeometry"] === true;
           const compactPlan = includeGeometry
             ? result.plan
             : {
@@ -455,7 +546,19 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
             plan: compactPlan,
             ...(footprintNotes.length ? { footprintNotes } : {})
           };
-          return JSON.stringify(payload);
+          const firstIssue = result.plan.errors[0];
+          const success = result.ok && result.written;
+          return JSON.stringify(withEdaOutcome(payload, {
+            status: success ? "succeeded" : result.ok ? "partial" : "failed",
+            summary: success ? "客户端构建、保存、回读与发布均已确认。" :
+              firstIssue?.message ?? "工程尚未完成客户端保存和发布。",
+            nextStep: success
+              ? "运行客户端 DRC、铺铜复核和截图检查；这些客户端实测项目尚不能由离线构建替代。"
+              : firstIssue
+                ? `按 ${firstIssue.fieldPath ?? "对应 DesignSpec 字段"} 修正：${firstIssue.fixHint}；再预检并构建。`
+                : "检查 saved、written 和错误详情；若返回 stageDir，使用 eda_project_retry_publish，不要重新构建。",
+            ...(!success && firstIssue ? { code: firstIssue.code } : {})
+          }));
         }
       };
 
@@ -473,9 +576,29 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
         async execute(args) {
           const stageDir = args["stageDir"];
           if (typeof stageDir !== "string" || !stageDir.trim()) throw new Error("stageDir 必须是非空路径");
-          const summary = await engine.retryPublish(stageDir);
-          await emitPublished(summary);
-          return JSON.stringify({ ok: true, written: true, instantiationMode: "client", summary });
+          try {
+            const summary = await engine.retryPublish(stageDir);
+            await emitPublished(summary);
+            return JSON.stringify(withEdaOutcome(
+              { ok: true, written: true, instantiationMode: "client", summary },
+              {
+                status: "succeeded",
+                summary: "已将原暂存成果发布到目标工程。",
+                nextStep: "继续客户端 DRC、铺铜与截图复核；无需重新构建。"
+              }
+            ));
+          } catch (error: unknown) {
+            const message = error instanceof Error ? error.message : String(error);
+            return JSON.stringify(withEdaOutcome(
+              { ok: false, written: false, stageDir, error: message },
+              {
+                status: "partial",
+                summary: message,
+                nextStep: `暂存成果尚未发布。先检查目标是否被客户端占用或是否已被修改，再用同一 stageDir=${stageDir} 调用 eda_project_retry_publish；不要覆盖目标或重新构建。`,
+                code: "publish-pending"
+              }
+            ));
+          }
         }
       };
 

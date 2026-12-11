@@ -256,6 +256,10 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
       assert.equal(shotRes.ok, true);
       assert.equal(shotRes.artifacts?.length, 2);
       assert.equal(shotRes.artifacts?.[0]?.kind, "image");
+      assert.equal(shotRes.contentParts?.length, 2);
+      assert.ok(shotRes.contentParts?.every((part) =>
+        part.type === "image" && part.source.type === "base64" && part.source.data.length > 0
+      ));
       const firstShotPath = shotRes.artifacts?.[0]?.path;
       assert.ok(firstShotPath);
       assert.equal(existsSync(firstShotPath), true);
@@ -326,7 +330,10 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
       const newRes = await commands.executeWithResult("/eda-new Type-C 5V转3.3V LDO", workDir, io);
       assert.equal(newRes.handled, true);
       assert.equal(newRes.action, "prompt");
-      assert.match(newRes.prompt ?? "", /eda_workflow_stage.*research/);
+      assert.match(newRes.prompt ?? "", /output\/jlc\/<工程名>/);
+      assert.match(newRes.prompt ?? "", /无需扫描、复用已有工程/);
+      assert.match(newRes.prompt ?? "", /使用联网研究、官方器件库和 EDA 工具推进至交付/);
+      assert.match(newRes.prompt ?? "", /question 工具一次性询问/);
     } finally {
       await runtime.shutdown();
       await rm(workDir, { recursive: true, force: true });

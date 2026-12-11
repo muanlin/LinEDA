@@ -11,9 +11,9 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -73,8 +73,9 @@ try {
   // 3. 从独立工程目录 headless 冒烟（Mock 配置，固定回复）+ 产品版本输出
   const smoke = spawnSync(
     process.execPath,
-    [join(appRoot, "dist/bin/lineda.js"), "--print", "你好", "--no-update-check"],
-    { cwd: projectDir, encoding: "utf-8" }
+    [join(appRoot, "dist/bin/lineda.js"), "--config", join(appRoot, "configs/eda-mock-tui.yaml"),
+      "--no-local-config", "--print", "你好", "--no-update-check"],
+    { cwd: projectDir, encoding: "utf-8", env: { ...process.env, LINEDA_DEFAULT_PROFILE: "mock" } }
   );
   assert.equal(smoke.status, 0, `产品入口冒烟失败: ${smoke.stderr}`);
   assert.ok(smoke.stdout.includes("已就绪 LinEDA"), `冒烟回复异常: ${smoke.stdout}`);
@@ -88,18 +89,19 @@ try {
   assert.ok(versionOut.stdout.includes("LinCode runtime v"), `缺少运行时版本: ${versionOut.stdout}`);
   console.log(`[verify-pack] headless 冒烟通过 · ${versionOut.stdout.trim()}`);
 
-  // 工作区没有 .env 时，从本地凭证装配 DeepSeek；退出交互，不发送模型请求。
+  // 工作区没有 .env 时，从旧凭证名装配百炼；退出交互，不发送模型请求。
   const credentialsPath = join(parent, "test-credentials.json");
   writeFileSync(credentialsPath, JSON.stringify({ DEEPSEEK_API_KEY: "offline-pack-test" }));
-  const deepSeekEnv = { ...process.env, LINCODE_CREDENTIALS_PATH: credentialsPath };
-  delete deepSeekEnv.DEEPSEEK_API_KEY;
-  const deepSeek = spawnSync(
+  const bailianEnv = { ...process.env, LINCODE_CREDENTIALS_PATH: credentialsPath };
+  delete bailianEnv.DEEPSEEK_API_KEY;
+  delete bailianEnv.BAILIAN_API_KEY;
+  const bailian = spawnSync(
     process.execPath,
     [join(appRoot, "dist/bin/lineda.js"), "--config", join(appRoot, "configs/eda-deepseek-tui.yaml"), "--no-update-check"],
-    { cwd: projectDir, env: deepSeekEnv, input: "/exit\n", encoding: "utf-8", timeout: 15_000 }
+    { cwd: projectDir, env: bailianEnv, input: "/exit\n", encoding: "utf-8", timeout: 15_000 }
   );
-  assert.equal(deepSeek.status, 0, `DeepSeek 本地凭证装配失败: ${deepSeek.stderr}`);
-  assert.match(deepSeek.stdout, /DeepSeek.*deepseek-flash/i);
+  assert.equal(bailian.status, 0, `百炼旧凭证名迁移失败: ${bailian.stderr}`);
+  assert.match(bailian.stdout, /阿里云百炼.*deepseek-v4\.1-flash-1017/i);
 
   // 4. 装配 + LDO 离线链路（脚本置于应用目录，cwd 为工程目录）
   copyFileSync(join(repoRoot, "examples/08-typec-ldo-benchmark/design.spec.json"), join(projectDir, "design.spec.json"));
@@ -113,7 +115,7 @@ import { Eprj3EngineServiceKey, EdaVerifyServiceKey } from "lineda/sdk";
 const appRoot = resolve(import.meta.dirname, "node_modules/lineda");
 const req = createRequire(resolve(appRoot, "package.json"));
 const { startFromAppConfig, resolveBootstrapAppConfig } = await import(pathToFileURL(req.resolve("lincode/host")).href);
-const { ToolRegistryKey, TuiLogoKey } = await import(pathToFileURL(req.resolve("lincode/sdk")).href);
+const { CommandRegistryKey, ToolRegistryKey, TuiLogoKey } = await import(pathToFileURL(req.resolve("lincode/sdk")).href);
 const lcPkg = JSON.parse(await readFile(req.resolve("lincode/package.json"), "utf-8"));
 const ws = process.cwd();
 const { appConfig } = await resolveBootstrapAppConfig({
@@ -125,6 +127,23 @@ const runtime = await startFromAppConfig(appConfig, {
   includeCli: false, silentLogger: true
 });
 try {
+  const requests = [];
+  const notices = [];
+  const originalFetch = globalThis.fetch;
+  let updateCheck;
+  try {
+    globalThis.fetch = async (url) => {
+      requests.push(String(url));
+      if (String(url).endsWith('/muanlin/LinCode/releases/latest')) return Response.json({ tag_name: 'v' + lcPkg.version });
+      throw new Error('Unexpected network request in package smoke test');
+    };
+    const capture = (line) => notices.push(line);
+    const commands = runtime.getService(CommandRegistryKey);
+    assertUpdateMenu(commands.search('/up'));
+    updateCheck = await commands.executeWithResult('/update rely', ws, {
+      info: capture, warn: capture, error: capture, raw: capture
+    });
+  } finally { globalThis.fetch = originalFetch; }
   const names = runtime.getService(ToolRegistryKey).list().map((t) => t.name);
   const spec = JSON.parse(await readFile(resolve(ws, "design.spec.json"), "utf-8"));
   const eprj3 = runtime.getService(Eprj3EngineServiceKey);
@@ -136,6 +155,8 @@ try {
   const pcbJ1 = geometry.pcbs[0].components.find((c) => c.designator === "J1");
   console.log("RESULT:" + JSON.stringify({
     lincodeVersion: lcPkg.version,
+    updateCheck: updateCheck.handled && updateCheck.action === 'none' && requests.length === 1 &&
+      requests[0].includes('/muanlin/LinCode/') && notices.some((line) => line.includes('无需升级')),
     logoRows: runtime.getService(TuiLogoKey).renderLines(false).length,
     tools: names.filter((n) => n.startsWith("eda_")),
     buildOk: build.ok, written: build.written, mode: build.instantiationMode,
@@ -144,12 +165,16 @@ try {
     gates: report.gatesExecuted, schJ1: schJ1.origin, pcbJ1: pcbJ1.origin
   }));
 } finally { await runtime.shutdown(); }
+function assertUpdateMenu(entries) {
+  if (!entries.some((entry) => entry.name === '/update rely')) throw new Error('更新菜单缺少 /update rely');
+}
 `);
   const probe = spawnSync(process.execPath, [probePath], { cwd: projectDir, encoding: "utf-8" });
   assert.equal(probe.status, 0, `打包态链路验证失败: ${probe.stderr}`);
   const line = probe.stdout.split("\n").find((l) => l.startsWith("RESULT:"));
   assert.ok(line, `缺少结果输出: ${probe.stdout}`);
   const result = JSON.parse(line.slice("RESULT:".length));
+  assert.equal(result.updateCheck, true, "安装包启动后 /update rely 应只访问 LinCode 发布渠道");
 
   // 5. 断言：工具集、离线链路、单位红线、工程落点
   assert.equal(result.logoRows, 4, "安装包应能装配 LinEDA TUI Logo 插件");
@@ -167,7 +192,7 @@ try {
   assert.deepEqual([...result.gates].sort(), ["drc", "erc", "format", "intent", "lint", "netlist"]);
   assert.deepEqual(result.schJ1, { x: 100, y: 400 }, "原理图坐标必须为 10 mil 单位");
   assert.deepEqual(result.pcbJ1, { x: 260, y: 580 }, "PCB 坐标必须为 mil 单位");
-  assert.ok(result.projectDir.startsWith(projectDir), "工程必须写入启动目录");
+  assert.equal(relative(realpathSync(result.projectDir), realpathSync(join(projectDir, "typec-ldo"))), "", "工程必须写入启动目录");
   assert.ok(existsSync(join(projectDir, "typec-ldo/.lineda-offline-draft.json")), "离线草稿标记缺失");
   console.log(`[verify-pack] 打包安装 + 产品入口 + LDO 离线链路全部通过（LinCode 运行时 v${result.lincodeVersion}${swappedLinCode ? "，替换版本" : "，随包版本"}）`);
   console.log(`[verify-pack] 包: ${tgzPath}`);

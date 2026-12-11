@@ -707,11 +707,13 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
         errors.push({
           code: "PRE007",
           severity: "error",
+          fieldPath: "nets",
           net: netName,
+          relatedNets: [prevNet, netName],
           ...(refPart ? { ref: refPart } : {}),
           ...(pinPart ? { pin: pinPart } : {}),
-          message: `网表声明冲突：引脚 '${ep}' 同时出现在网络 '${prevNet}' 与 '${netName}' 中`,
-          fixHint: `请检查 design.nets，确保 '${ep}' 仅归属于唯一网络`
+          message: `网表声明冲突：引脚 '${ep}' 同时出现在网络 '${prevNet}' 与 '${netName}' 中（字段 design.nets）`,
+          fixHint: `检查 design.nets.${JSON.stringify(prevNet)} 与 design.nets.${JSON.stringify(netName)}，确保 '${ep}' 仅归属于其中一个网络`
         });
       } else {
         declaredNetOwnership.set(ep, netName);
@@ -750,10 +752,12 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
     errors.push({
       code: "PRE007",
       severity: "error",
+      fieldPath: "sch",
       ...(firstPin ? { sheet: firstPin.sheet, coord: { x: firstPin.x, y: firstPin.y, unit: "sheet_10mil" } } : {}),
       net: shortedNets.join("+"),
+      relatedNets: shortedNets,
       message: `原理图异网电气短路：不同声明网络 [${shortedNets.join(", ")}] 通过导线或网络符号合并为同一连通分量（${samplePins}）`,
-      fixHint: "请排查上述网络交叉重合的导线或同名旗标，或直接启用 sch.autoWire: true 由引擎生成无短路走线"
+      fixHint: `检查 design.nets 中的 ${shortedNets.map((name) => JSON.stringify(name)).join(", ")}，再定位对应 sch.wires 或 sch.flags 的合并点；不要修改无关网络`
     });
   }
 

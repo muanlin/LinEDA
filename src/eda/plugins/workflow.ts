@@ -23,12 +23,16 @@ import {
 } from "../contracts/eda.ts";
 import { createEdaWorkflowService, routeAndReviewDesign } from "../workflow/orchestrator.ts";
 import { formatDesignRules, type EdaDesignRuleDomain } from "../workflow/design-rules.ts";
-import { readEdaSource, searchEdaSources } from "../workflow/research.ts";
+import { EdaResearchError, readEdaSource, searchEdaSources } from "../workflow/research.ts";
+import { withEdaOutcome } from "../shared/outcome.ts";
+
+const NEW_PROJECT_INSTRUCTION =
+  "用户要求新建、从零设计，或提出板卡设计需求但未指定修改已有工程时，直接以 output/jlc/<工程名> 作为 projectDir 创建新工程。仅检查目标路径是否冲突；同名则取新目录名，保持 overwrite=false。无需扫描、复用已有工程或再次确认是否新建。";
 
 const DESIGN_STAGES = {
-  research: "以立创商城核对料号、订货型号、引脚和封装，允许经参数及引脚核对的同规格替代。查资料时记录影响选型的工况、原始 URL 和章节。资料有冲突时记录待复核项，勿用通用系列名掩盖不同电压后缀。为充电器声明电芯电压、电流和 USB 输入预算，打开原厂资料核对温控和 PROG 参数。",
-  schematic: "根据选型证据给出逐脚网表、外围取值与功能分组。把关键证据写入 DesignSpec.evidence（位号、网址、章节、适用工况）。用 sch.autoPlaceGroups 表达顺序并启用 sch.autoWire，只有必要位置才提供 10 mil 坐标。先用 eda_design_plan 预检，再以 mode='client' 构建实机工程。",
-  pcb: "插接器先用 pcb.edgeAccess 约束插口朝向和板边距离，并锁定落点。关键去耦用 pcb.autoPlace.proximity 的 pin/nearPin 约束焊盘距离。用 eda_route_design 下发网络类线宽与工艺间距并布线，按失败图元局部处理，保留已验证的制造规则。",
+  research: `${NEW_PROJECT_INSTRUCTION}用 eda_research 联网查原厂资料，用 eda_lib_search 和 eda_lib_resolve 核对料号、引脚和封装，独立查询可批量执行。记录影响选型的工况、原始 URL 和章节。资料有冲突时记录待复核项，勿用通用系列名掩盖不同电压后缀。为充电器声明电芯电压、电流和 USB 输入预算，打开原厂资料核对温控和 PROG 参数；关键安全规格仍不明确时，用 question 工具一次性询问。`,
+  schematic: "根据已核实的选型证据给出逐脚网表、外围取值与功能分组；用户明确给出的数值规格不可擅自改动，器件/公式与之不符时先报告并询问。调用预检前逐项检查每个网络成员均为 REF.PIN、每个引脚只属于一个网络、未连接脚明确列入 ncPins，且网络间没有误短；不得把网络名当作引脚，也不得在修正时重写已核实的无关网络。把关键证据写入 DesignSpec.evidence（位号、网址、章节、适用工况）。用 sch.autoPlaceGroups 表达顺序并启用 sch.autoWire，只有必要位置才提供 10 mil 坐标。先用 eda_design_plan 预检；每次按结构化错误只修正明确指出的字段并复检。格式修正后新暴露的电气错误，只要错误定位到具体网络/字段且有证据支持，就继续做最小修正；相同错误反复出现、无进展或原因不明时停止并报告。预检未通过时禁止构建；通过后再以 mode='client' 构建实机工程。",
+  pcb: "插接器先用 pcb.edgeAccess 约束插口朝向和板边距离，并锁定落点；预检返回约束错误时先核对工具定义中的插口面/坐标语义，不得盲猜坐标。关键去耦用 pcb.autoPlace.proximity 的 pin/nearPin 约束焊盘距离。优先调用 eda_route_design 设置网络类规则并执行一次保留现有铜线的布线。路由失败后先查错误、几何和飞线，只有找到明确根因才允许做一次局部修正并重试；相同结果、无进展或原因不明时停止，不得清空整板走线、切换多个引擎或依据飞线端点猜坐标继续试。clearExisting=true 会删除已有走线/过孔，仅在用户明确要求整板重布且确认可丢弃铜线时使用。铺铜创建成功不等于网络已连通，必须由飞线/连通性与 DRC 结果证明。",
   review: "逐脚校验并复核同一版原理图与 PCB 的客户端 DRC、DFM、丝印及机械可达性。出现 Import Changes 时查看差异，再用 CLI 同步、保存和回读后复跑，不因本地网表通过就忽略。制造文件按当前工程版本导出，requireManufacturingArtifacts=true 只核验产物，投产仍需人工检查与实测。"
 } as const;
 
@@ -36,13 +40,22 @@ const DESIGN_STAGES = {
  * 硬件设计工作流系统指令（原 agent-loop 内嵌 EDA 提示词迁至此处）。
  * 经宿主动态上下文接口按轮注入；旧入口的 agent-loop 不消费该接口，不会重复注入。
  */
-const EDA_WORKFLOW_INSTRUCTION =
-  "在可用 EDA 工具完成板卡设计时，使用 eda_workflow_stage 查看当前阶段的决策与工具。" +
-  "从用户需求与原厂资料判断拓扑和器件，表达网表及关键布局规则，由工具生成图纸。" +
+const EDA_WORKFLOW_INSTRUCTION = [
+  NEW_PROJECT_INSTRUCTION,
+  "用户指定修改已有工程时，只检查目标工程并优先增量修改。未经用户明确授权不得覆盖或整板重建已有工程。只有关键安全规格或设计范围仍无法确定时，才用 question 工具一次性询问。",
+  "围绕用户需求直接推进。用 eda_research 联网查原厂资料，批量使用 eda_lib_search 和 eda_lib_resolve 核对器件，再用预检、构建、布线和校验工具完成设计。需要阶段指导时查 eda_workflow_stage。用户已明确的数值和选择必须原样落实（例如 500mA 不得改成 600mA）。资料足以支持一个方案时直接实施。",
+  "构造 DesignSpec 后、调用 eda_design_plan 前，先自检网表：所有成员必须是 REF.PIN；每个引脚只能属于一个网络，未连接脚必须列入 ncPins；检查任何跨网重复引脚或电气短接。预检返回格式/电气错误时只修正指明字段，禁止为了让检查通过而改网名、任意并网或重写已核实的网表。",
+  "先运行 eda_design_plan。失败时按结构化错误逐项修正明确指出的字段并复检；格式问题修正后新出现的可定位电气错误不是停止条件，应根据具体网络和字段继续修正。只有同一错误反复出现、无进展、缺少证据或原因不明时才停止并报告阻塞。预检失败时绝不调用 eda_project_build；警告只按其明确的机械/电气条件处理，不得因警告盲猜坐标。",
+  "仅在需要定位问题且紧凑错误信息不足时，才对 eda_design_plan 或 eda_project_build 设置 includeGeometry=true；默认不要请求或复述全量坐标。",
+  "预检成功后，将返回的 planId 和目标 projectDir 交给 eda_project_build，省略 design。设计有改动时先重新预检并使用新的 planId。",
+  "PCB 先用 eda_route_design 进行一次保留现有铜线的规则布线。失败时先读取返回的错误和当前几何/飞线；只有证据指向具体根因时才做一次局部修正后重试。没有进展、再次失败或无法看清截图时停止；不要重复整板自动布线、切换多个引擎、手工猜测飞线坐标或设置 clearExisting=true。铺铜成功不证明 GND 已连通，须由连通性/飞线和 DRC 证据确认。",
+  "对每个新证据支持且可局部修正的问题继续推进；同一错误重复出现或连续修正没有进展时停止，避免猜测和死循环。事务返回 saved=false、回滚未确认或部分提交等不确定状态时，先只读回读确认实际工程状态，不得直接重复写入。",
+  "不要向用户逐段输出内部推演或重复候选方案；简要报告假设、决定、证据、剩余不确定性和下一步。"
+].join("") +
   "原理图和 PCB 的绘制及工程修改只能通过嘉立创EDA专业版 CLI 工具执行。CLI 断连或保存失败时报告具体错误，停止生成工程并等待恢复。" +
   "修改已有工程时沿用原 projectDir，由 CLI 打开并保存同一个项目。器件改动用 eda_sch_replace_component，PCB 局部改动用 eda_pcb_transaction，其他原生操作可用 eda_cli_invoke。只有新建或用户要求整板重建时才调用 eda_project_build。" +
   "按工具返回里的 ok、saved 和磁盘回读结果判断写入是否成功。布线 persistence=pending 时先用 verifyOnly=true 回读，确认已提交但只部分落盘后用 resumePending=true 从磁盘增量补线。飞线结果 hasMore=true 时，网络列表仅覆盖当前返回的飞线。" +
-  "按实际工具反馈修正设计；区分公式估算、软件校验和实测。没有波形或采样证据时只报告 555 频率、占空比和 LED 电流的设计目标。";
+  "按实际工具反馈修正设计，并区分公式估算、软件校验和实测结果。";
 
 function parseTrackRules(raw: unknown): EdaPcbTrackRuleSpec[] {
   if (!Array.isArray(raw) || raw.length === 0) throw new Error("trackRules 需要非空数组");
@@ -142,20 +155,50 @@ export function createEdaWorkflowPlugin(): PluginDefinition {
                   .slice(0, 4).map((term) => term.trim())
                 : [];
               try {
-                if (query) return JSON.stringify(await searchEdaSources(query, signal));
-                return JSON.stringify(await readEdaSource(url, terms, signal));
+                if (query) {
+                  const results = await searchEdaSources(query, signal);
+                  return JSON.stringify(withEdaOutcome({ results }, {
+                    status: results.length ? "succeeded" : "not_found",
+                    summary: results.length
+                      ? `检索到 ${results.length} 条允许域原厂资料。`
+                      : "联网检索完成，但未找到允许域内的原厂资料。",
+                    nextStep: results.length
+                      ? "选择匹配实际型号与规格的原厂来源，再按需读取相关章节。"
+                      : "改用完整型号或厂商关键词重试一次；仍无结果时通过官方器件库和本地手册核对，不要猜测参数。",
+                    ...(!results.length ? { code: "no-results" } : {})
+                  }));
+                }
+                const document = await readEdaSource(url, terms, signal);
+                return JSON.stringify(withEdaOutcome(document, {
+                  status: "succeeded",
+                  summary: `已读取 ${document.excerpts.length} 段原厂资料。`,
+                  nextStep: document.missingTerms?.length
+                    ? `正文未命中 ${document.missingTerms.join(", ")}；读取相关章节或换用更精确的官方资料链接。`
+                    : "仅将原厂正文支持的参数用于选型，并在 DesignSpec.evidence 记录网址与章节。"
+                }));
               } catch (err: unknown) {
                 const cause = err instanceof Error
                   ? (err.cause instanceof Error ? err.cause.message : err.message)
                   : String(err);
-                return JSON.stringify({
+                const code = err instanceof EdaResearchError ? err.code : "network-unavailable";
+                const nextStep = code === "url-rejected"
+                  ? "改用器件原厂或嘉立创官网允许域内的 HTTPS 页面；不要尝试绕过网址白名单。"
+                  : code === "body-not-found"
+                    ? "页面已访问但没有可读正文；换用原厂 HTML/PDF 页面或工作区已有 PDF，并用 read_document 读取。"
+                    : "联网入口不可用；停止重复联网请求，改用工作区已有 PDF、官方器件库和缓存继续，并标记缺失证据。";
+                return JSON.stringify(withEdaOutcome({
                   degraded: true,
-                  networkUnavailable: true,
+                  networkUnavailable: code === "network-unavailable",
+                  failureKind: code,
                   cause,
                   results: [],
-                  excerpts: [],
-                  guidance: "未取得可读的联网资料。已有本地 PDF 时用 read_document；否则用 eda_lib_search 核验真实料号，并以 eda_skill_guide 与本地 docs 核对参数。"
-                });
+                  excerpts: []
+                }, {
+                  status: "failed",
+                  summary: cause,
+                  nextStep,
+                  code
+                }));
               }
             }
           }),
@@ -185,7 +228,22 @@ export function createEdaWorkflowPlugin(): PluginDefinition {
               if (clearanceMil !== undefined && (typeof clearanceMil !== "number" || !Number.isFinite(clearanceMil) || clearanceMil <= 0)) {
                 throw new Error("clearanceMil 必须大于零");
               }
-              return JSON.stringify(await routeAndReviewDesign(eprj3, manufacture, projectDir.trim(), trackRules, clearanceMil, signal));
+              const result = await routeAndReviewDesign(
+                eprj3, manufacture, projectDir.trim(), trackRules, clearanceMil, signal
+              );
+              const summary = "message" in result && typeof result.message === "string"
+                ? result.message
+                : result.ok ? "规则布线与后续复核完成。" : "规则布线或复核未通过。";
+              const nextStep = "next" in result && typeof result.next === "string"
+                ? result.next
+                : result.ok
+                  ? "继续执行客户端 DRC、铺铜复核和截图检查。"
+                  : "查看返回的 stage、unknown、rules 或 route 详情，修复明确指出的问题后再决定是否重试。";
+              return JSON.stringify(withEdaOutcome({ ...result }, {
+                status: result.ok ? "succeeded" : "failed",
+                summary,
+                nextStep
+              }));
             }
           })] : []),
           tools.register({
@@ -261,10 +319,10 @@ export function createEdaWorkflowPlugin(): PluginDefinition {
             description: "启动新硬件设计，从资料与选型开始推进到 PCB 实测",
             usage: "/eda-new <需求描述>",
             execute: (cmdCtx) => {
-              const brief = cmdCtx.rawArgs.trim() || "请先询问我的目标电路功能、电源规格、接口、板框尺寸与工艺要求。";
+              const brief = cmdCtx.rawArgs.trim() || "请先询问我要设计的电路功能。";
               return {
                 action: "prompt",
-                prompt: `用户新板卡需求：${brief}\n请使用 eda_workflow_stage 从 research 开始，按资料和工具实际结果推进至交付。`
+                prompt: `用户新板卡需求：${brief}\n${NEW_PROJECT_INSTRUCTION}使用联网研究、官方器件库和 EDA 工具推进至交付。只有关键安全规格或设计范围仍无法确定时，才用 question 工具一次性询问。`
               };
             }
           }),

@@ -100,7 +100,7 @@ export function createEdaJlcSkillPlugin(): PluginDefinition<EdaJlcSkillPluginCon
       const guideTool: ToolDefinition = {
         name: "eda_skill_guide",
         description:
-          "只读查询嘉立创官方 `easyeda-eprj3-skill` 原版文档与参考电路 Recipe（action='info' 查看版本/脚本/Recipe 列表，action='doc' 阅读 SKILL.md 或 docs/*.md，action='recipes' 列出全部 18 套官方参考电路，action='recipe' 读取指定 Recipe JSON 如 buck-5v / ldo-3v3 / usb-c-power）。",
+          "按需查询嘉立创官方 `easyeda-eprj3-skill` 索引、章节与参考电路 Recipe（action='info' 查看索引，action='doc' 不传 name 返回章节索引、传章节名读取对应 docs/*.md、传 SKILL 读取完整指南；action='recipes' 列出 Recipe，action='recipe' 读取指定 JSON）。",
         parameters: {
           type: "object",
           properties: {

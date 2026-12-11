@@ -652,6 +652,59 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
       assert.equal(planObj["resolvedPins"], undefined, "ok=true 默认不应输出庞大 resolvedPins 明细");
       assert.ok(Number(planObj["resolvedPinCount"]) > 0);
 
+      const shortedSpec: DesignSpec = {
+        projectName: "Shorted_Token_Test",
+        board: { widthMm: 30, heightMm: 20, layers: 2 },
+        components: [
+          { ref: "R1", value: "1k", symbol: "RES", footprint: "R0603" },
+          { ref: "R2", value: "1k", symbol: "RES", footprint: "R0603" }
+        ],
+        nets: { VIN: ["R1.1", "R2.1"], GND: ["R1.2", "R2.2"] },
+        sch: {
+          place: [{ ref: "R1", x: 100, y: 200 }, { ref: "R2", x: 200, y: 200 }],
+          wires: [
+            { net: "VIN", points: [[80, 200], [80, 240], [180, 240], [180, 200]] },
+            { net: "GND", points: [[120, 200], [120, 240], [220, 240], [220, 200]] }
+          ]
+        }
+      };
+      const failedPlan = await executor.execute({
+        id: "t-plan-failed-compact",
+        name: "eda_design_plan",
+        rawArguments: JSON.stringify({ design: shortedSpec })
+      });
+      assert.equal(failedPlan.ok, true, failedPlan.output);
+      const failedPlanObj = JSON.parse(failedPlan.output) as Record<string, unknown>;
+      assert.equal(failedPlanObj["ok"], false);
+      assert.equal(failedPlanObj["resolvedPins"], undefined, "失败时默认也应省略全量几何");
+      assert.ok(Array.isArray(failedPlanObj["errors"]));
+      assert.ok((failedPlanObj["errors"] as unknown[]).some((error) =>
+        typeof error === "object" && error !== null && "code" in error && error.code === "PRE007"
+      ));
+
+      const failedPlanWithGeometry = await executor.execute({
+        id: "t-plan-failed-geometry",
+        name: "eda_design_plan",
+        rawArguments: JSON.stringify({ design: shortedSpec, includeGeometry: true })
+      });
+      const failedPlanGeometryObj = JSON.parse(failedPlanWithGeometry.output) as Record<string, unknown>;
+      assert.ok(failedPlanGeometryObj["resolvedPins"], "显式 includeGeometry=true 时仍可读取完整诊断坐标");
+
+      const failedBuild = await executor.execute({
+        id: "t-build-plan-failed-compact",
+        name: "eda_project_build",
+        rawArguments: JSON.stringify({
+          projectDir: "shorted-token-build",
+          design: shortedSpec,
+          planOnly: true
+        })
+      });
+      assert.equal(failedBuild.ok, true, failedBuild.output);
+      const failedBuildObj = JSON.parse(failedBuild.output) as { plan?: Record<string, unknown> };
+      assert.equal(failedBuildObj.plan?.["ok"], false);
+      assert.equal(failedBuildObj.plan?.["resolvedPins"], undefined, "构建预检失败时默认也应省略全量几何");
+      assert.ok(Array.isArray(failedBuildObj.plan?.["errors"]));
+
       // 使用 SDK 显式生成仅用于校验的测试草稿并缓存 DesignSpec
       const buildRes = await runtime.getService(Eprj3EngineServiceKey).buildDesign(spec, {
         projectDir: "tok-buck",
@@ -1043,6 +1096,8 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
       // 4) 权威设计规范知识库完整覆盖四大领域
       const allRules = formatDesignRules("all");
       assert.ok(allRules.includes("原理图规范") && allRules.includes("电源类 PCB 规范") && allRules.includes("信号与混合信号") && allRules.includes("铺铜"));
+      assert.match(allRules, /clearExisting=true 会删除全部既有走线和过孔/);
+      assert.match(allRules, /路由失败不得以清空铜线重试/);
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }
