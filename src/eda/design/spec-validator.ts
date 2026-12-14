@@ -12,6 +12,7 @@ import type {
   DesignIntentRule,
   DesignPadSpec,
   DesignPcbAutoPlaceOptions,
+  EdaPcbTrackRuleSpec,
   DesignPcbPlaceSpec,
   DesignPcbTrackSpec,
   DesignPcbViaSpec,
@@ -22,6 +23,33 @@ import type {
   DesignSchWireSpec,
   DesignSpec
 } from "../contracts/eda.ts";
+
+export function parseTrackRules(raw: unknown): EdaPcbTrackRuleSpec[] {
+  if (!Array.isArray(raw) || raw.length === 0) throw new Error("trackRules 需要非空数组");
+  const used = new Set<string>();
+  const ruleNames = new Set<string>();
+  return raw.map((entry: unknown) => {
+    if (typeof entry !== "object" || !entry || Array.isArray(entry)) throw new Error("线宽规则必须是对象");
+    const { name, nets, minMil, defaultMil } = entry as Record<string, unknown>;
+    if (Array.isArray(nets) && !nets.length) throw new Error("线宽规则的 nets 不可为空，请省略未指定网络的规则组");
+    if (typeof name !== "string" || !name.trim() || !Array.isArray(nets) || !nets.length ||
+        typeof minMil !== "number" || !Number.isFinite(minMil) || minMil <= 0 ||
+        typeof defaultMil !== "number" || !Number.isFinite(defaultMil) || defaultMil < minMil) {
+      throw new Error("每条线宽规则需 name、nets 和 0 < minMil ≤ defaultMil");
+    }
+    const key = name.trim().toUpperCase();
+    if (ruleNames.has(key)) throw new Error(`线宽规则名重复：${name}`);
+    ruleNames.add(key);
+    const validatedNets = nets.map((net: unknown) => {
+      if (typeof net !== "string" || !net.trim()) throw new Error("线宽规则需非空网络名");
+      const canonical = net.trim().toUpperCase();
+      if (used.has(canonical)) throw new Error(`网络 ${net} 已属于另一条线宽规则`);
+      used.add(canonical);
+      return net.trim();
+    });
+    return { name: name.trim(), nets: validatedNets, minMil, defaultMil };
+  });
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -372,13 +400,27 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
         throw new Error(`design.sch.autoPlaceGroups[${index}] 必须是非空位号数组`);
       }
       return group.map((ref: unknown) => {
-        if (typeof ref !== "string" || !components.some((part) => part.ref === ref) || grouped.has(ref)) {
-          throw new Error(`design.sch.autoPlaceGroups 包含未知或重复位号 '${String(ref)}'`);
+        if (typeof ref !== "string" || !components.some((part) => part.ref === ref)) {
+          throw new Error(
+            `design.sch.autoPlaceGroups 包含未知位号 '${String(ref)}'（分组内只能使用 design.components 中已定义的位号：${components.map((part) => part.ref).join(", ")}）`
+          );
+        }
+        if (grouped.has(ref)) {
+          throw new Error(`design.sch.autoPlaceGroups 包含重复位号 '${ref}'（每个位号只能出现在一个分组中）`);
         }
         grouped.add(ref);
         return ref;
       });
     });
+  }
+  const titles = schRaw["groupTitles"];
+  let groupTitles: string[] | undefined;
+  if (titles !== undefined) {
+    if (!autoPlaceGroups || !Array.isArray(titles) || titles.length !== autoPlaceGroups.length ||
+        titles.some((title: unknown) => typeof title !== "string" || !title.trim())) {
+      throw new Error("design.sch.groupTitles 需要与 autoPlaceGroups 一一对应的非空标题");
+    }
+    groupTitles = titles.map((title: string) => title.trim());
   }
   const schPlaceInput = schRaw["place"] === undefined && autoPlaceGroups ? [] : schRaw["place"];
   if (!Array.isArray(schPlaceInput)) {
@@ -500,6 +542,11 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
       const placement = pcbRaw["autoPlace"];
       const marginMil = optNumber(placement, "marginMil", "design.pcb.autoPlace");
       const clearanceMil = optNumber(placement, "clearanceMil", "design.pcb.autoPlace");
+      const trialRoute = placement["trialRoute"];
+      const trackRules = placement["trackRules"] === undefined ? undefined : parseTrackRules(placement["trackRules"]);
+      const routeClearanceMil = optNumber(placement, "routeClearanceMil", "design.pcb.autoPlace");
+      if (routeClearanceMil !== undefined && routeClearanceMil <= 0) throw new Error("routeClearanceMil 必须大于零");
+      if (trialRoute !== undefined && typeof trialRoute !== "boolean") throw new Error("trialRoute 必须是布尔值");
       const rawProximity = placement["proximity"];
       if (rawProximity !== undefined && !Array.isArray(rawProximity)) {
         throw new Error("design.pcb.autoPlace.proximity 必须是数组");
@@ -520,6 +567,9 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
         return { ref, nearRef, maxDistanceMil, pin, nearPin };
       });
       autoPlace = {
+        ...(trialRoute ? { trialRoute } : {}),
+        ...(trackRules ? { trackRules } : {}),
+        ...(routeClearanceMil !== undefined ? { routeClearanceMil } : {}),
         ...(marginMil !== undefined ? { marginMil } : {}),
         ...(clearanceMil !== undefined ? { clearanceMil } : {}),
         ...(proximity !== undefined ? { proximity } : {})
@@ -681,6 +731,7 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
       ...(schFlags !== undefined ? { flags: schFlags } : {}),
       ...(schGroups !== undefined ? { groups: schGroups } : {}),
       ...(autoWire !== undefined ? { autoWire } : {}),
+      ...(groupTitles ? { groupTitles } : {}),
       ...(autoPlaceGroups !== undefined ? { autoPlaceGroups } : {})
     },
     ...(pcb !== undefined ? { pcb } : {}),

@@ -26,9 +26,10 @@ import {
   instantiateDesignInClient,
   resolveSpecDevicesFromLibrary
 } from "../cli/instantiator.ts";
-import { runPrewriteConnectivityGate } from "../design/connectivity-gate.ts";
+
 import {
   buildEprj3Project,
+  checkMaterializedDesign,
   materializeDesignSpec,
   planDesignSpec
 } from "../design/project-builder.ts";
@@ -37,8 +38,8 @@ import { newProjectOutputDir, projectOutputDir } from "../shared/project-output.
 import { extractProjectGeometry } from "./geometry.ts";
 import { applyEprj3Patch } from "./patcher.ts";
 import { loadEprj3Project, summarizeLoadedProject } from "./project-loader.ts";
-import { markOfflineDraft } from "./offline-draft.ts";
-import { retryEprj3Publication } from "./project-write.ts";
+import { markOfflineDraft, saveDesignSnapshot } from "./project-metadata.ts";
+import { copyEprj3Project, retryEprj3Publication } from "./project-write.ts";
 
 export interface Eprj3EngineServiceDeps {
   readonly getCli?: (() => JlcCliService | undefined) | undefined;
@@ -74,11 +75,16 @@ export function createEprj3EngineService(
   workspaceRoot: string,
   deps?: Eprj3EngineServiceDeps
 ): Eprj3EngineService {
+  const pendingDesigns = new Map<string, DesignSpec>();
   const designSpecCache = new Map<string, DesignSpec>();
+  const autoPlaced = new Map<string, string[]>();
   const cacheKeyFor = (projectDir: string): string =>
     resolve(workspaceRoot, projectDir).replace(/[\\/]+$/, "").toLowerCase();
 
   return {
+    getAutoPlacedRefs(projectDir) {
+      return autoPlaced.get(cacheKeyFor(projectDir));
+    },
     getCachedDesignSpec(projectDir: string): DesignSpec | undefined {
       return designSpecCache.get(cacheKeyFor(projectDir));
     },
@@ -86,6 +92,15 @@ export function createEprj3EngineService(
     async inspectProject(projectDir: string): Promise<Eprj3ProjectSummary> {
       const loaded = await loadEprj3Project(workspaceRoot, projectDir);
       return summarizeLoadedProject(loaded);
+    },
+
+    async copyProject(projectDir, targetDir) {
+      const { summary, design } = await copyEprj3Project(workspaceRoot, projectDir, targetDir);
+      const key = cacheKeyFor(summary.projectDir);
+      if (design) designSpecCache.set(key, design);
+      else designSpecCache.delete(key);
+      autoPlaced.delete(key);
+      return summary;
     },
 
     async queryGeometry(projectDir: string): Promise<Eprj3GeometryReport> {
@@ -110,6 +125,7 @@ export function createEprj3EngineService(
         if (res.written) {
           await markOfflineDraft(res.projectDir, "离线矢量构建（mode='offline'）");
           designSpecCache.set(cacheKeyFor(res.projectDir), validateDesignSpec(rawSpec));
+          autoPlaced.delete(cacheKeyFor(res.projectDir));
         }
         return res;
       }
@@ -141,8 +157,10 @@ export function createEprj3EngineService(
         );
       }
 
-      const materialized = materializeDesignSpec(injectResolvedGeometry(validated, resolvedByRef));
-      const plan = runPrewriteConnectivityGate(materialized, true);
+      const resolved = injectResolvedGeometry(validated, resolvedByRef);
+      const trials: NonNullable<Eprj3PlanReport["placementTrials"]>[number][] = [];
+      const materialized = materializeDesignSpec(resolved, trials);
+      const plan = checkMaterializedDesign(resolved, materialized, trials);
       const projectDir = options.projectDir === undefined
         ? await newProjectOutputDir(workspaceRoot, materialized.projectName)
         : await resolveSafeWritePath(workspaceRoot, options.projectDir);
@@ -153,10 +171,22 @@ export function createEprj3EngineService(
       const inst = await instantiateDesignInClient({
         cli, library, workspaceRoot, spec: materialized, resolvedByRef,
         options: { ...options, projectDir, overwrite: options.projectDir !== undefined && options.overwrite === true }
+      }).catch((error: unknown) => {
+        if (error instanceof Error && "stageDir" in error && typeof error.stageDir === "string") {
+          pendingDesigns.set(cacheKeyFor(error.stageDir), materialized);
+        }
+        throw error;
       });
       if (!inst.ok) throw new ClientInstantiationError(inst.fallbackReason);
       const { loaded } = inst;
       designSpecCache.set(cacheKeyFor(loaded.projectDir), materialized);
+      const clientNotes = [...(inst.notes ?? [])];
+      await saveDesignSnapshot(workspaceRoot, loaded, materialized).catch(() => {
+        clientNotes.push("跨会话验证缓存未保存，重启后请为验证提供原 DesignSpec。");
+      });
+      const placed = new Set(validated.pcb?.place.map((p) => p.ref));
+      autoPlaced.set(cacheKeyFor(loaded.projectDir), options.overwrite ? [] :
+        materialized.components.filter((c) => !placed.has(c.ref)).map((c) => c.ref));
       return {
         ok: true,
         written: true,
@@ -165,13 +195,19 @@ export function createEprj3EngineService(
         plan,
         summary: summarizeLoadedProject(loaded),
         instantiationMode: "client",
-        clientNotes: inst.notes
+        clientNotes
       };
     },
 
-    async retryPublish(stageDir: string): Promise<Eprj3ProjectSummary> {
-      const loaded = await retryEprj3Publication(workspaceRoot, stageDir);
-      designSpecCache.delete(cacheKeyFor(loaded.projectDir));
+    async retryPublish(stageDir: string, asNew = false): Promise<Eprj3ProjectSummary> {
+      const loaded = await retryEprj3Publication(workspaceRoot, stageDir, asNew);
+      const spec = pendingDesigns.get(cacheKeyFor(stageDir));
+      if (spec) {
+        designSpecCache.set(cacheKeyFor(loaded.projectDir), spec);
+        await saveDesignSnapshot(workspaceRoot, loaded, spec).catch(() => undefined);
+      } else designSpecCache.delete(cacheKeyFor(loaded.projectDir));
+      pendingDesigns.delete(cacheKeyFor(stageDir));
+      autoPlaced.delete(cacheKeyFor(loaded.projectDir));
       return summarizeLoadedProject(loaded);
     },
 
@@ -179,7 +215,9 @@ export function createEprj3EngineService(
       projectDir: string,
       operations: readonly Eprj3PatchOperation[]
     ): Promise<Eprj3PatchResult> {
-      return applyEprj3Patch(workspaceRoot, projectDir, operations);
+      const result = await applyEprj3Patch(workspaceRoot, projectDir, operations);
+      autoPlaced.delete(cacheKeyFor(projectDir));
+      return result;
     }
   };
 }

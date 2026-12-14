@@ -4,11 +4,15 @@ import { resolveSafeWritePath } from "lincode/workspace";
 
 const OUTPUT_DIR = "output";
 
-export async function newProjectOutputDir(workspaceRoot: string, projectName: string): Promise<string> {
+export function assertProjectOutputName(projectName: string): void {
   if (!projectName || /[. ]$|[\u0000-\u001f\\/:*?"<>|]/u.test(projectName) ||
       /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/iu.test(projectName)) {
     throw new Error(`工程名不能用作输出目录：'${projectName}'`);
   }
+}
+
+export async function newProjectOutputDir(workspaceRoot: string, projectName: string): Promise<string> {
+  assertProjectOutputName(projectName);
   const root = await resolveSafeWritePath(workspaceRoot, OUTPUT_DIR);
   for (let index = 1; ; index += 1) {
     const name = index === 1 ? projectName : `${projectName}_${index}`;

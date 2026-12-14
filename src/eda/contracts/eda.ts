@@ -167,6 +167,13 @@ export interface Eprj3PcbBoardOutline {
   readonly polygon: readonly PcbPoint[];
 }
 
+export interface Eprj3PcbSlotGeometry {
+  readonly id: string;
+  readonly bbox: BoundingBox2D;
+  /** 仅原始 CIRCLE 保留精确圆孔，其余槽形按包围盒避让。 */
+  readonly circle?: { readonly center: PcbPoint; readonly radiusMil: number };
+}
+
 export interface Eprj3PcbGeometry {
   readonly pcbName: string;
   readonly relPath: string;
@@ -175,7 +182,8 @@ export interface Eprj3PcbGeometry {
   readonly tracks: readonly Eprj3PcbTrackGeometry[];
   readonly vias: readonly Eprj3PcbViaGeometry[];
   /** PCB 层 12 上的机械开槽，两层铜均须避让。 */
-  readonly slots?: readonly { readonly id: string; readonly bbox: BoundingBox2D }[] | undefined;
+  readonly slots?: readonly Eprj3PcbSlotGeometry[] | undefined;
+  readonly hasPours?: boolean | undefined;
   readonly hasBottomLayerComponents: boolean;
   readonly warnings: readonly string[];
 }
@@ -311,6 +319,11 @@ export interface DesignIntentRule {
 }
 
 export interface DesignPcbAutoPlaceOptions {
+  /** 仅在无预布铜的新双层板上对候选落点进行离线试布。 */
+  readonly trialRoute?: boolean | undefined;
+  /** 试布与正式布线共用，区别于器件外框间距 clearanceMil。 */
+  readonly routeClearanceMil?: number | undefined;
+  readonly trackRules?: readonly EdaPcbTrackRuleSpec[] | undefined;
   readonly marginMil?: number | undefined;
   readonly clearanceMil?: number | undefined;
   readonly proximity?: readonly DesignPcbProximity[] | undefined;
@@ -358,6 +371,8 @@ export interface DesignSpec {
     readonly groups?: readonly DesignSchGroupBoxSpec[] | undefined;
     /** 为 true 时根据 nets 与引脚坐标自动生成无断路、无异网短路的原理图连线与电源/地/网络端口符号 */
     readonly autoWire?: boolean | undefined;
+    /** 与 autoPlaceGroups 一一对应，用于自动生成分区方框。 */
+    readonly groupTitles?: readonly string[] | undefined;
     /** 依电路功能排序的器件分组，用于补齐未手工放置的落点。 */
     readonly autoPlaceGroups?: readonly (readonly string[])[] | undefined;
   };
@@ -381,7 +396,7 @@ export interface DesignPcbEdgeAccess {
   /**
    * 出线方向角，封装本地坐标：0=+X、逆时针为正，随器件 angle 一起旋转。
    * 板边期望朝向（板坐标系）：right=0、top=90、left=180、bottom=270；
-   * 器件 angle=0 时 top 边应填 90，器件 angle≠0 时应填「期望朝向 - angle」。
+   * 本地插拔方向由机械图确定，按「期望朝向 - 本地出线角」选择器件 angle。
    */
   readonly outwardAngle: number;
   readonly maxInsetMil: number;
@@ -392,7 +407,8 @@ export interface DesignPcbEdgeAccess {
 export interface ConnectivityIssue {
   readonly code:
     | "PRE001" | "PRE002" | "PRE003" | "PRE004" | "PRE005" | "PRE006" | "PRE007"
-    | "PRE008" | "PRE009" | "PRE010" | "PRE011" | "PRE012" | "PRE013" | "PRE014" | "PRE015" | "PRE016";
+    | "PRE008" | "PRE009" | "PRE010" | "PRE011" | "PRE012" | "PRE013" | "PRE014" | "PRE015" | "PRE016" | "PRE017"
+    | "PRE018" | "PRE019" | "PRE020" | "PRE021" | "PRE022";
   readonly severity: "error" | "warning";
   readonly fieldPath?: string | undefined;
   readonly sheet?: string | undefined;
@@ -406,6 +422,16 @@ export interface ConnectivityIssue {
 }
 
 export interface Eprj3PlanReport {
+  readonly placementTrials?: readonly {
+    readonly marginMil: number;
+    readonly gapMil: number;
+    readonly angleOffset: number;
+    readonly drcErrors: readonly string[];
+    readonly unroutedNets: readonly string[];
+    readonly vias: number;
+    readonly lengthMil: number;
+    readonly selected: boolean;
+  }[] | undefined;
   readonly ok: boolean;
   readonly projectName: string;
   readonly errors: readonly ConnectivityIssue[];
@@ -501,17 +527,20 @@ export interface Eprj3PatchResult {
 
 export interface Eprj3EngineService {
   inspectProject(projectDir: string): Promise<Eprj3ProjectSummary>;
+  copyProject(projectDir: string, targetDir: string): Promise<Eprj3ProjectSummary>;
   queryGeometry(projectDir: string): Promise<Eprj3GeometryReport>;
   planDesign(rawSpec: unknown): Eprj3PlanReport;
   buildDesign(rawSpec: unknown, options: Eprj3BuildOptions): Promise<Eprj3BuildResult>;
   resolveReportOutputDir?(projectDir: string, outDir?: string): Promise<string>;
-  retryPublish(stageDir: string): Promise<Eprj3ProjectSummary>;
+  retryPublish(stageDir: string, asNew?: boolean): Promise<Eprj3ProjectSummary>;
   patchProject(
     projectDir: string,
     operations: readonly Eprj3PatchOperation[]
   ): Promise<Eprj3PatchResult>;
   /** 获取该工程最近一次成功构建缓存的 DesignSpec，避免下游校验工具重复传递大段 JSON */
   getCachedDesignSpec?(projectDir: string): DesignSpec | undefined;
+  /** 仅本次新建客户端工程中由自动布局生成的位号。 */
+  getAutoPlacedRefs?(projectDir: string): readonly string[] | undefined;
 }
 
 export const Eprj3EngineServiceKey = defineServiceKey<Eprj3EngineService>("eda.eprj3");
@@ -562,6 +591,8 @@ export interface JlcCliApiDocResult {
   readonly ok: boolean;
   readonly className: string;
   readonly content: string;
+  /** search 无结果时给出的可直达类名提示 */
+  readonly hint?: string | undefined;
 }
 
 export interface JlcCliDocQueryOptions {
@@ -613,6 +644,8 @@ export interface JlcCliFormatValidateResult {
 }
 
 export interface JlcCliService {
+  /** 仅约束模型提交的任意脚本，不影响制造服务内部的受控回读。 */
+  registerInvokeGuard?(guard: (projectPath?: string) => void): () => void;
   doctor(options?: { readonly bootIfDisconnected?: boolean | undefined }): Promise<JlcCliDoctorReport>;
   openHeadlessSession(projectDir?: string): Promise<JlcCliSessionInfo>;
   attachOrOpenVisibleSession(projectDir: string): Promise<JlcCliSessionInfo>;
@@ -1032,6 +1065,10 @@ export interface EdaPcbRatlinesResult {
   readonly unroutedNets: readonly string[];
   readonly netLengths?: Readonly<Record<string, number>> | undefined;
   readonly items: readonly Readonly<Record<string, unknown>>[];
+  /** 每条飞线两端对应的焊盘/过孔/走线端点、所在层与应执行的动作。 */
+  readonly connections?: readonly Readonly<object>[] | undefined;
+  /** 单网局部寻路候选，提交后仍须回读、检查飞线和 DRC。 */
+  readonly operations?: readonly Readonly<Record<string, unknown>>[] | undefined;
   readonly message: string;
 }
 
@@ -1056,12 +1093,25 @@ export interface EdaClientDfmResult {
 
 export interface EdaAutoRouteResult {
   readonly ok: boolean;
+  readonly placementRepair?: Extract<EdaPcbTransactionOp, { op: "move_component" }> | undefined;
   /** null 表示客户端写入后尚未确认磁盘最终状态。 */
   readonly saved: boolean | null;
   readonly committed?: boolean | undefined;
-  readonly persistence?: "verified" | "pending" | "partial" | undefined;
+  /** "saved"：走线已提交并保存，仅坐标逐条回读未能全部对应（以飞线判断是否连通）。 */
+  readonly persistence?: "verified" | "saved" | "pending" | "partial" | undefined;
   readonly missingTracks?: number | undefined;
+  /** 原生保存后、关闭客户端前的几何缺段数，独立于磁盘回读。 */
+  readonly clientMissingTracks?: number | undefined;
+  /** 客户端仍打开时，磁盘最后一次采样未匹配的线段数。 */
+  readonly diskMissingBeforeClose?: number | undefined;
+  readonly canResume?: boolean | undefined;
   readonly missingVias?: number | undefined;
+  /** 客户端明确未能写入的走线与过孔数量（与仅回读未能对应的 missingTracks 不同）。 */
+  readonly unconfirmed?: number | undefined;
+  /** 增量写入后缺失走线与过孔均未减少：继续增量补线不会缩小缺口。 */
+  readonly stalled?: boolean | undefined;
+  /** 工具给出的下一步操作，调用方应直接照做。 */
+  readonly nextStep?: string | undefined;
   readonly requestedStrategy?: "client" | "client_ultrafast" | undefined;
   readonly strategy?: "netclass_astar" | "client" | "client_ultrafast" | "auto" | undefined;
   readonly tracksAdded?: number | undefined;
@@ -1221,6 +1271,8 @@ export type EdaPcbTransactionOp =
     };
 
 export interface EdaPcbTransactionRequest {
+  /** 内部局部布局修复使用，提交前在写锁内比对原始板。 */
+  readonly expectedBoard?: Eprj3PcbGeometry | undefined;
   readonly action: "execute" | "undo" | "redo";
   readonly name?: string | undefined;
   readonly operations?: readonly EdaPcbTransactionOp[] | undefined;
@@ -1258,7 +1310,34 @@ export interface EdaPcbExchangeImportResult {
   readonly message: string;
 }
 
+export interface EdaSchMarkNcItem {
+  readonly designator: string;
+  readonly pins: readonly string[];
+  readonly noConnected?: boolean | undefined;
+  readonly pageName?: string | undefined;
+}
+
+export interface EdaSchMarkNcResult {
+  readonly ok: boolean;
+  readonly marked: number;
+  readonly failed: readonly string[];
+  readonly saved: boolean;
+  readonly syncedToPcb?: boolean | undefined;
+  readonly message: string;
+}
+
+export interface EdaPcbImportChangesResult {
+  readonly ok: boolean;
+  readonly imported: boolean;
+  readonly saved: boolean;
+  readonly componentCount?: number | undefined;
+  readonly trackCount?: number | undefined;
+  readonly viaCount?: number | undefined;
+  readonly message: string;
+}
+
 export interface EdaManufactureService {
+  assertScriptAllowed?(projectPath?: string): void;
   exportClientNetlist(projectDir: string): Promise<EdaClientNetlistResult>;
   runClientSchDrc(projectDir: string): Promise<EdaClientDrcResult>;
   /** 运行官方客户端 PCB 详细 DRC（PCB_Drc.checkDetailed） */
@@ -1283,13 +1362,24 @@ export interface EdaManufactureService {
   /** 查询客户端实时未连飞线与指定网络走线长度（PCB_Document.getRatlines + PCB_Net.getNetLength） */
   queryClientRatlines?(
     projectDir: string,
-    options?: { readonly net?: string | undefined; readonly limit?: number | undefined }
+    options?: { readonly net?: string | undefined; readonly limit?: number | undefined; readonly planRepair?: boolean }
   ): Promise<EdaPcbRatlinesResult>;
   /** 原理图器件原地替换（SCH_SourcePrimitiveComponent.replace）或移动/旋转/镜像（update） */
   editSchComponent?(
     projectDir: string,
     req: EdaSchComponentEditRequest
   ): Promise<EdaSchComponentEditResult>;
+  /** 原地给已有原理图引脚标注或取消 NC 无连接标记（SCH_PrimitivePin.modify），可选原地同步到 PCB */
+  markSchNcPins?(
+    projectDir: string,
+    items: readonly EdaSchMarkNcItem[],
+    options?: { readonly syncToPcb?: boolean | undefined }
+  ): Promise<EdaSchMarkNcResult>;
+  /** 原地将原理图增量变更同步到 PCB（PCB_Document.importChanges），保留已有走线、过孔与铺铜 */
+  syncSchematicToPcb?(
+    projectDir: string,
+    options?: { readonly schematicName?: string | undefined }
+  ): Promise<EdaPcbImportChangesResult>;
   /** 原理图官方自动布局/自动布线与功能分组整体变换（SCH_Document + SCH_SourceDocument） */
   runSchAutoLayout?(
     projectDir: string,
@@ -1353,6 +1443,7 @@ export interface EdaDeliveryReport {
   readonly summary: Eprj3ProjectSummary;
   readonly offlineVerify: EdaVerifyReport;
   readonly clientSchDrc?: EdaClientDrcResult | undefined;
+  readonly ratlinesRemaining?: number | undefined;
   readonly clientPcbDrc?: EdaClientDrcResult | undefined;
   readonly clientDfm?: EdaClientDfmResult | undefined;
   readonly screenshots?: readonly EdaScreenshotItem[] | undefined;

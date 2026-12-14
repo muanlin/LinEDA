@@ -14,6 +14,7 @@ import type {
   Eprj3PcbBoardOutline,
   Eprj3PcbComponentGeometry,
   Eprj3PcbGeometry,
+  Eprj3PcbSlotGeometry,
   Eprj3PcbTrackGeometry,
   Eprj3PcbViaGeometry,
   Eprj3PinGeometry,
@@ -27,6 +28,7 @@ import {
   asPcbMil,
   computeBBox,
   footprintPadToPcb,
+  padBounds,
   pcbPoint,
   roundCoord,
   sheetPoint,
@@ -322,7 +324,7 @@ function extractSheetGeometry(sheet: LoadedSheetFile): Eprj3SheetGeometry {
   };
 }
 
-function parseBoardOutline(pcb: LoadedPcbFile): Eprj3PcbBoardOutline | undefined {
+export function parseBoardOutline(pcb: LoadedPcbFile): Eprj3PcbBoardOutline | undefined {
   for (const rec of pcb.mainDoc.activeList) {
     if (rec.type !== "POLY") continue;
     if (rec.body["polyType"] !== "BOARD_OUTLINE" && rec.body["layerId"] !== 11) continue;
@@ -426,8 +428,19 @@ function extractFootprintPads(
         ? String(rec.body["num"])
         : String(pads.length + 1);
     const defaultPad = isPlainRecord(rec.body["defaultPad"]) ? rec.body["defaultPad"] : undefined;
-    const width = asPcbMil(asFiniteNumber(defaultPad?.["width"], 20));
-    const height = asPcbMil(asFiniteNumber(defaultPad?.["height"], 20));
+    // 线段多边形的 path 是封装本地绝对坐标，常不带 width/height。保留连接中心，向两侧对称包住偏移。
+    const path = defaultPad?.["path"];
+    let extentX = 0, extentY = 0;
+    if (defaultPad?.["padType"] === "POLYGON" && Array.isArray(path) &&
+        path.every((v) => v === "L" || (typeof v === "number" && Number.isFinite(v)))) {
+      const coords = path.filter((v): v is number => typeof v === "number");
+      for (let i = 0; i + 1 < coords.length; i += 2) {
+        extentX = Math.max(extentX, Math.abs(coords[i]! - local.x));
+        extentY = Math.max(extentY, Math.abs(coords[i + 1]! - local.y));
+      }
+    }
+    const width = asPcbMil(extentX ? 2 * extentX : asFiniteNumber(defaultPad?.["width"], 20));
+    const height = asPcbMil(extentY ? 2 * extentY : asFiniteNumber(defaultPad?.["height"], 20));
     const rawPadAngle =
       typeof rec.body["padAngle"] === "number" && Number.isFinite(rec.body["padAngle"])
         ? rec.body["padAngle"]
@@ -445,15 +458,8 @@ function extractFootprintPads(
     const netName = padNetIndex.get(JSON.stringify([compId, padNum, rec.id])) ??
       padNetIndex.get(JSON.stringify([compId, padNum]));
 
-    const totalRad = ((((angle + padAngleDeg) % 360) + 360) % 360 * Math.PI) / 180;
-    const absCos = Math.abs(Math.cos(totalRad));
-    const absSin = Math.abs(Math.sin(totalRad));
-    const halfW = (width * absCos + height * absSin) / 2;
-    const halfH = (width * absSin + height * absCos) / 2;
-    cornerPoints.push(
-      { x: pcbAt.x - halfW, y: pcbAt.y - halfH },
-      { x: pcbAt.x + halfW, y: pcbAt.y + halfH }
-    );
+    const box = padBounds(pcbAt, width, height, angle + padAngleDeg);
+    cornerPoints.push({ x: box.minX, y: box.minY }, { x: box.maxX, y: box.maxY });
 
     pads.push({
       padId: rec.id,
@@ -509,7 +515,7 @@ function extractSlots(
   projectPoint: (x: number, y: number) => PcbPoint,
   componentId = ""
 ): NonNullable<Eprj3PcbGeometry["slots"]> {
-  const slots: { id: string; bbox: BoundingBox2D }[] = [];
+  const slots: Eprj3PcbSlotGeometry[] = [];
   for (const rec of doc.activeList) {
     if (rec.body["layerId"] !== 12 || (rec.type !== "FILL" && rec.type !== "POLY")) continue;
     const rawPath = rec.body["path"];
@@ -529,7 +535,7 @@ function extractSlots(
       if (typeof x !== "number" || typeof y !== "number" || typeof width !== "number" || width <= 0) continue;
       if (kind === "CIRCLE") {
         const center = projectPoint(x, y);
-        slots.push({ id, bbox: computeBBox([
+        slots.push({ id, circle: { center, radiusMil: width }, bbox: computeBBox([
           { x: center.x - width, y: center.y - width },
           { x: center.x + width, y: center.y + width }
         ]) });
@@ -642,6 +648,7 @@ function extractPcbGeometry(pcb: LoadedPcbFile): Eprj3PcbGeometry {
     tracks,
     vias,
     ...(slots.length ? { slots } : {}),
+    ...(pcb.mainDoc.activeList.some((record) => record.type === "POUR") ? { hasPours: true } : {}),
     hasBottomLayerComponents,
     warnings
   };

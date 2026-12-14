@@ -21,6 +21,9 @@ import {
 } from "lincode/sdk";
 import { BAILIAN_SHARED_DEFAULTS, type BailianProfile } from "../eda/shared/bailian-config.ts";
 
+type BailianWebSearchMode = "off" | "bailian" | "deepseek";
+type BailianReasoningEffort = "low" | "high" | "max";
+
 interface BailianModelConfig {
   readonly providerLabel: string;
   readonly baseUrl: string;
@@ -29,9 +32,17 @@ interface BailianModelConfig {
   readonly maxOutputTokens: number;
   readonly apiKeyEnvName: string;
   readonly enableThinking: boolean;
+  /** 空闲超时：响应连续这么久没有收到新数据就中断 */
   readonly timeoutMs: number;
+  /** 单次请求总时长上限 */
+  readonly maxRequestMs: number;
+  readonly webSearch: BailianWebSearchMode;
+  /** 仅在配置时发送 reasoning_effort（百炼上 deepseek-v4-pro-0813 默认 high，可选 low/high/max） */
+  readonly reasoningEffort: BailianReasoningEffort | undefined;
   readonly maxCalls: number;
   readonly defaultMaxTokens: number;
+  readonly temperature?: number | undefined;
+  readonly compactTools?: boolean | undefined;
 }
 
 interface BailianProviderOptions extends BailianModelConfig {
@@ -43,6 +54,17 @@ interface StreamToolCall {
   id: string;
   name: string;
   rawArguments: string;
+}
+
+type BailianAbortKind = "cancelled" | "idle" | "total";
+
+/** 单次请求的超时控制：空闲计时每收到一段数据就重置，另设不受数据到达影响的总时长上限 */
+interface RequestDeadline {
+  readonly signal: AbortSignal;
+  touch(): void;
+  dispose(): void;
+  failure(): BailianAbortKind | undefined;
+  timing(): string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -66,8 +88,36 @@ function readConfig(raw: unknown): BailianModelConfig {
   const contextWindow = raw["contextWindow"] ?? BAILIAN_SHARED_DEFAULTS.contextWindow;
   const maxOutputTokens = raw["maxOutputTokens"] ?? BAILIAN_SHARED_DEFAULTS.maxOutputTokens;
   const timeoutMs = raw["timeoutMs"];
+  const maxRequestMs = raw["maxRequestMs"];
+  const rawWebSearch = raw["webSearch"] ?? BAILIAN_SHARED_DEFAULTS.webSearch;
+  const rawReasoningEffort = raw["reasoningEffort"] ?? BAILIAN_SHARED_DEFAULTS.reasoningEffort;
   const maxCalls = raw["maxCalls"];
   const defaultMaxTokens = raw["defaultMaxTokens"];
+  const temperature = raw["temperature"];
+  const compactTools = raw["compactTools"] ?? false;
+  if (typeof compactTools !== "boolean") throw new Error("compactTools 必须为布尔值");
+  if (temperature !== undefined && (typeof temperature !== "number" || !Number.isFinite(temperature) ||
+      temperature < 0 || temperature > 2)) throw new Error("temperature 必须在 0 到 2 之间");
+  if (defaultMaxTokens !== undefined && (typeof defaultMaxTokens !== "number" ||
+      !Number.isSafeInteger(defaultMaxTokens) || defaultMaxTokens < 1)) throw new Error("defaultMaxTokens 必须为正整数");
+
+  if (rawWebSearch !== "off" && rawWebSearch !== "bailian" && rawWebSearch !== "deepseek") {
+    throw new Error("model-bailian.webSearch 必须是 off、bailian 或 deepseek");
+  }
+  if (
+    rawReasoningEffort !== undefined &&
+    rawReasoningEffort !== "low" &&
+    rawReasoningEffort !== "high" &&
+    rawReasoningEffort !== "max"
+  ) {
+    throw new Error("model-bailian.reasoningEffort 必须是 low、high 或 max");
+  }
+  const webSearch: BailianWebSearchMode =
+    rawWebSearch === "bailian" || rawWebSearch === "deepseek" ? rawWebSearch : "off";
+  const reasoningEffort: BailianReasoningEffort | undefined =
+    rawReasoningEffort === "low" || rawReasoningEffort === "high" || rawReasoningEffort === "max"
+      ? rawReasoningEffort
+      : undefined;
 
   if (
     typeof providerLabel !== "string" ||
@@ -109,6 +159,12 @@ function readConfig(raw: unknown): BailianModelConfig {
     apiKeyEnvName: apiKeyEnvName.trim(),
     enableThinking,
     timeoutMs: typeof timeoutMs === "number" && timeoutMs > 0 ? timeoutMs : BAILIAN_SHARED_DEFAULTS.timeoutMs,
+    maxRequestMs:
+      typeof maxRequestMs === "number" && maxRequestMs > 0 ? maxRequestMs : BAILIAN_SHARED_DEFAULTS.maxRequestMs,
+    webSearch,
+    compactTools,
+    temperature,
+    reasoningEffort,
     maxCalls: typeof maxCalls === "number" ? maxCalls : BAILIAN_SHARED_DEFAULTS.maxCalls,
     defaultMaxTokens:
       typeof defaultMaxTokens === "number" && defaultMaxTokens > 0
@@ -278,7 +334,7 @@ function readHistoryToolCallIds(messages: readonly ChatMessage[]): Set<string> {
   return ids;
 }
 
-function serializeMessages(messages: readonly ChatMessage[]): Array<Record<string, unknown>> {
+function serializeMessages(messages: readonly ChatMessage[], thinking: boolean): Array<Record<string, unknown>> {
   return messages.map((message) => {
     const out: Record<string, unknown> = {
       role: message.role,
@@ -290,7 +346,7 @@ function serializeMessages(messages: readonly ChatMessage[]): Array<Record<strin
         type: "function",
         function: { name: call.name, arguments: call.rawArguments }
       }));
-      if (typeof message.reasoningContent === "string" && message.reasoningContent.trim().length > 0) {
+      if (thinking && typeof message.reasoningContent === "string" && message.reasoningContent.trim().length > 0) {
         out["reasoning_content"] = message.reasoningContent;
       }
     }
@@ -299,6 +355,75 @@ function serializeMessages(messages: readonly ChatMessage[]): Array<Record<strin
     }
     return out;
   });
+}
+
+function preflightStop(messages: ModelRequest["messages"]): string | undefined {
+  const last = messages.at(-1);
+  if (last?.role !== "tool" || !["eda_design_plan", "eda_route_design"].includes(last.toolName ?? "")) return;
+  if (last.toolName === "eda_route_design" && !/"stage"\s*:\s*"netlist"/.test(last.content)) return;
+  return routeStopped([last]);
+}
+
+/** 仅消费当前工具组的结构化终止信号，下一条用户消息恢复工具。 */
+function routeStopped(messages: ModelRequest["messages"]): string | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message?.role !== "tool") break;
+    if (message.toolName !== "eda_route_design" && message.toolName !== "eda_pcb_autoroute" && message.toolName !== "eda_design_plan") continue;
+    try {
+      const result: unknown = JSON.parse(message.content);
+      if (isRecord(result) && isRecord(result["outcome"]) &&
+          result["outcome"]["code"] === "convergence-stop" && result["ok"] === false) {
+        if (message.toolName === "eda_design_plan" || result["stage"] === "netlist") {
+          return [result["outcome"]["summary"], result["outcome"]["nextStep"]].filter(Boolean).join("\n") || "预检未收敛，停止自动操作。";
+        }
+        const route = isRecord(result["route"]) ? result["route"] : result;
+        const nets = route["unroutedNets"];
+        const missing = route["missingTracks"];
+        const missingVias = route["missingVias"];
+        const detail = typeof route["message"] === "string" ? route["message"] : "";
+        const counts = typeof missing === "number" && !detail.includes("未确认走线")
+          ? `磁盘未确认 ${missing} 段走线${typeof missingVias === "number" ? `、${missingVias} 个过孔` : ""}。` : "";
+        return [...new Set([
+          "布线未通过，已停止自动操作。",
+          counts,
+          Array.isArray(nets) && nets.length ? `未连网络：${nets.join("、")}。` : "",
+          detail,
+          ...(Array.isArray(route["warnings"]) ? route["warnings"].filter((w) => typeof w === "string").slice(0, 3) : []),
+          typeof result["next"] === "string" ? result["next"] : "",
+          "请在客户端复核保存状态、飞线和 DRC，当前不能确认制造交付。"
+        ].filter(Boolean))].join("\n");
+      }
+    } catch {
+      // 截断的返回值不能证明已停止。
+    }
+  }
+  return undefined;
+}
+
+// 仅缩减发往模型的工具定义。宿主仍负责工具注册、权限和实际执行。
+function toolsForRequest(request: ModelRequest, compact: boolean): readonly ModelToolSpec[] {
+  const tools = request.tools ?? [];
+  if (!compact || !tools.some((t) => t.name === "discover_tools") ||
+      !tools.some((t) => t.name === "eda_design_plan")) return tools;
+  const requested = new Set<string>();
+  const turn = request.messages.slice(Math.max(0, request.messages.findLastIndex((m) => m.role === "user")));
+  for (const message of turn) {
+    if (message.role === "user") {
+      for (const tool of tools) if (message.content.includes(tool.name)) requested.add(tool.name);
+    }
+    for (const call of message.toolCalls ?? []) requested.add(call.name);
+    if (message.role === "tool" && message.toolName === "discover_tools") {
+      try {
+        const matches: unknown = JSON.parse(message.content);
+        if (Array.isArray(matches)) for (const item of matches) {
+          if (isRecord(item) && typeof item["name"] === "string") requested.add(item["name"]);
+        }
+      } catch { /* 截断时仍可用精确名称再次发现 */ }
+    }
+  }
+  return tools.filter(({ name }) => requested.has(name) ||
+    !/^(?:session_|eda_cli_(?!doctor$)|eda_pcb_(?:stackup|fanout|rules|autoroute|import_exchange|auto_layout)$|eda_sch_|eda_lib_cbb$|eda_skill_check$|(?:spawn|list|cancel)_subagent|run_subagents_parallel$|(?:export|convert)_document$)/.test(name));
 }
 
 function serializeTools(tools: readonly ModelToolSpec[]): Array<Record<string, unknown>> {
@@ -367,13 +492,17 @@ function errorMessage(raw: unknown): string | undefined {
   return typeof message === "string" ? message : undefined;
 }
 
-async function* readSseData(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+async function* readSseData(
+  body: ReadableStream<Uint8Array>,
+  onChunk: () => void
+): AsyncGenerator<string> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffered = "";
   try {
     while (true) {
       const { value, done } = await reader.read();
+      if (value) onChunk();
       buffered += decoder.decode(value, { stream: !done });
       let newline = buffered.indexOf("\n");
       while (newline >= 0) {
@@ -412,6 +541,21 @@ export class BailianModelProvider implements ModelProvider {
       const candidate = call.id.trim();
       const id = candidate && !used.has(candidate) ? candidate : `bailian_${randomUUID()}`;
       used.add(id);
+      // 只读预检偶发多余的尾部右花括号。仅接受可独立解析的完整对象，不补齐截断参数。
+      if (call.name === "eda_design_plan") {
+        const raw = call.rawArguments.trimEnd();
+        for (let extra = 0; extra <= 2; extra++) {
+          const candidate = raw.slice(0, raw.length - extra);
+          if (!candidate.endsWith("}")) break;
+          try {
+            const args: unknown = JSON.parse(candidate);
+            if (extra > 0 && isRecord(args) && (isRecord(args["design"]) || isRecord(args["patch"]))) {
+              return { ...call, id, rawArguments: candidate };
+            }
+            break;
+          } catch { /* 其余格式错误交给工具执行器报告 */ }
+        }
+      }
       return { ...call, id };
     });
   }
@@ -428,7 +572,79 @@ export class BailianModelProvider implements ModelProvider {
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
-  private async send(request: ModelRequest, stream: boolean): Promise<Response> {
+  /**
+   * 超时控制：旧实现用总时长一刀切，模型持续输出思考时也会在 timeoutMs 被掐断。
+   * 现在空闲计时随数据到达重置，总时长由 maxRequestMs 单独兜底。
+   */
+  private createDeadline(external: AbortSignal | undefined): RequestDeadline {
+    const controller = new AbortController();
+    let kind: BailianAbortKind | undefined;
+    const start = Date.now();
+    let headers: number | undefined;
+    let firstChunk: number | undefined;
+    let lastChunk: number | undefined;
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const arm = () => {
+      if (idleTimer !== undefined) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        kind ??= "idle";
+        controller.abort();
+      }, this.options.timeoutMs);
+    };
+    const totalTimer = setTimeout(() => {
+      kind ??= "total";
+      controller.abort();
+    }, this.options.maxRequestMs);
+    arm();
+    return {
+      signal: external ? AbortSignal.any([external, controller.signal]) : controller.signal,
+      touch: () => {
+        const now = Date.now();
+        if (headers === undefined) headers = now;
+        else {
+          firstChunk ??= now;
+          lastChunk = now;
+        }
+        arm();
+      },
+      timing: () => {
+        const elapsed = (time: number | undefined) => time === undefined ? "未收到" : `${time - start}ms`;
+        return `请求耗时 ${elapsed(Date.now())}，响应头 ${elapsed(headers)}，首块 ${elapsed(firstChunk)}，末块 ${elapsed(lastChunk)}。`;
+      },
+      dispose: () => {
+        clearTimeout(totalTimer);
+        if (idleTimer !== undefined) clearTimeout(idleTimer);
+      },
+      failure: () => (external?.aborted ? "cancelled" : kind)
+    };
+  }
+
+  private translateError(error: unknown, deadline: RequestDeadline): unknown {
+    const failure = deadline.failure();
+    if (failure === "cancelled") return new Error("阿里云百炼请求已取消");
+    if (failure === "idle") {
+      return new Error(
+        `阿里云百炼响应空闲超时：连续 ${this.options.timeoutMs}ms 未收到新数据，已中断本次请求。${deadline.timing()}`
+      );
+    }
+    if (failure === "total") {
+      return new Error(
+        `阿里云百炼请求达到总时长上限 (${this.options.maxRequestMs}ms)，已停止等待；` +
+          "可调大 maxRequestMs，或设置 reasoningEffort 降低思考强度。" + deadline.timing()
+      );
+    }
+    // 连接被服务端或网络中途断开（undici 报 terminated）：不是本地超时，说明原因并给出接续方式
+    const detail = error instanceof Error ? error.message : String(error);
+    if (/terminated|socket hang up|other side closed|ECONNRESET/i.test(detail)) {
+      return new Error(
+        "阿里云百炼连接在响应中途被断开，本步已输出的内容未保存。" + deadline.timing() +
+          "可回复「继续」从已确认的工具结果接续。涉及写入时先检查实际保存状态。"
+      );
+    }
+    return error;
+  }
+
+  private async send(request: ModelRequest, stream: boolean): Promise<{ response: Response; deadline: RequestDeadline }> {
     if (request.signal?.aborted) {
       throw new Error("阿里云百炼请求在发送前已取消");
     }
@@ -437,19 +653,31 @@ export class BailianModelProvider implements ModelProvider {
     }
     this.callsUsed += 1;
 
-    const timeoutSignal = AbortSignal.timeout(this.options.timeoutMs);
-    const signal = request.signal
-      ? AbortSignal.any([request.signal, timeoutSignal])
-      : timeoutSignal;
+    const deadline = this.createDeadline(request.signal);
     const payload: Record<string, unknown> = {
       model: this.options.model,
-      messages: serializeMessages(normalizeHistoryToolCalls(request.messages)),
-      max_tokens: request.maxTokens ?? this.options.defaultMaxTokens,
+      messages: serializeMessages(normalizeHistoryToolCalls(request.messages), this.options.enableThinking),
+      max_tokens: Math.min(request.maxTokens ?? this.options.defaultMaxTokens, this.options.maxOutputTokens),
       stream,
       enable_thinking: this.options.enableThinking
     };
-    if (request.tools && request.tools.length > 0) {
-      payload["tools"] = serializeTools(request.tools);
+    if (stream) payload["stream_options"] = { include_usage: true };
+    if (!this.options.enableThinking && this.options.temperature !== undefined) {
+      payload["temperature"] = this.options.temperature;
+    }
+    if (this.options.enableThinking && this.options.reasoningEffort &&
+        !(this.options.reasoningEffort === "low" && this.options.model === "deepseek-v4-pro")) {
+      payload["reasoning_effort"] = this.options.reasoningEffort;
+    }
+    const wrapUp = routeStopped(request.messages);
+    if (!wrapUp && this.options.webSearch === "bailian") {
+      payload["enable_search"] = true;
+    }
+    const functionTools = wrapUp ? [] : serializeTools(toolsForRequest(request, this.options.compactTools === true));
+    if (!wrapUp && this.options.webSearch === "deepseek") {
+      payload["tools"] = [{ type: "deepseek_web_search" }, { type: "deepseek_read_url" }, ...functionTools];
+    } else if (functionTools.length > 0) {
+      payload["tools"] = functionTools;
     }
 
     let response: Response;
@@ -461,24 +689,21 @@ export class BailianModelProvider implements ModelProvider {
           "Content-Type": "application/json"
         },
         body: JSON.stringify(payload),
-        signal
+        signal: deadline.signal
       });
     } catch (error) {
-      if (request.signal?.aborted) {
-        throw new Error("阿里云百炼请求已取消");
-      }
-      if (timeoutSignal.aborted) {
-        throw new Error(`阿里云百炼请求超时 (${this.options.timeoutMs}ms)`);
-      }
-      throw error;
+      deadline.dispose();
+      throw this.translateError(error, deadline);
     }
-
     if (!response.ok) {
       let detail: string | undefined;
       try {
         detail = errorMessage(await response.json());
       } catch {
+        if (deadline.failure()) throw this.translateError(new Error("读取错误响应失败"), deadline);
         detail = undefined;
+      } finally {
+        deadline.dispose();
       }
       throw new Error(
         detail
@@ -486,18 +711,101 @@ export class BailianModelProvider implements ModelProvider {
           : `阿里云百炼请求失败 (HTTP ${response.status})`
       );
     }
-    return response;
+    // 响应头已到达：正文尚未开始传输，空闲计时从此刻重新起算
+    deadline.touch();
+    return { response, deadline };
+  }
+
+  // 只接续只读查询或可修订预检之后的明显残句。不能以任务尚未交付为由重放写操作。
+  private async continueFragment(request: ModelRequest, first: ModelResponse): Promise<ModelResponse> {
+    const last = request.messages.at(-1);
+    const text = first.content.trim();
+    // 检索结果通常只有 count/items，没有 ok。只接受明确表示下一步将核验引脚的场景。
+    const pendingPins = last?.toolName === "eda_lib_search" &&
+      /(?:让我|我将|先)(?:调用\s*eda_lib_resolve|核验|核实|确认|检查)[^。！？\n]{0,24}(?:引脚|pinMap)[。！.]?$/iu.test(text);
+    if (this.options.enableThinking || !request.tools?.length || first.finishReason !== "stop" ||
+        first.toolCalls?.length || last?.role !== "tool" || request.signal?.aborted ||
+        (this.options.maxCalls > 0 && this.callsUsed >= this.options.maxCalls) ||
+        !["eda_design_plan", "eda_pcb_ratlines", "eda_geometry_query", "eda_lib_search", "eda_lib_resolve"].includes(last.toolName ?? "") ||
+        /停止|阻塞|无法继续|请确认|等待|需授权|请提供|是否|请问|不能继续/.test(text) ||
+        !pendingPins && !(/(?:修正|提交|调用|执行|应用|补充|更新|修改)[^。！？\n]{0,40}[：:]$/u.test(text) ||
+          (text.length <= 32 && /[：:][^。！？\n]*(?:已经|正在|准备|将要|需要|已将|已|未)[\p{Script=Han}]{0,1}$/u.test(text)))) return first;
+    if (routeStopped(request.messages)) return first;
+    const truncated = /\[输出已截断；完整引用: tool-output-\d+，用 read_tool_output 分块回取\]\s*$/u.test(last.content);
+    const tools = truncated ? request.tools.filter((t) => t.name === "read_tool_output") :
+      pendingPins ? request.tools.filter((t) => t.name === "eda_lib_resolve") : request.tools;
+    if (!tools.length) return first;
+    if (!truncated) {
+      let receipt: unknown;
+      try { receipt = JSON.parse(last.content); } catch { return first; }
+      if (!isRecord(receipt) || receipt["convergence"] || receipt["stalled"] || receipt["persistence"] === "pending" ||
+          (isRecord(receipt["outcome"]) && receipt["outcome"]["code"] === "convergence-stop") ||
+          (receipt["ok"] !== true && !(last.toolName === "eda_design_plan" && receipt["draftId"]) &&
+            !(pendingPins && receipt["ok"] !== false && Array.isArray(receipt["items"]) && receipt["items"].length))) return first;
+    }
+    const selectedParts = new Set<string>();
+    if (pendingPins && !truncated) {
+      const mentioned = new Set(text.match(/C\d{3,}/g));
+      for (let i = request.messages.length - 1; i >= 0; i--) {
+        const result = request.messages[i];
+        if (result?.role !== "tool") break;
+        if (result.toolName !== "eda_lib_search") continue;
+        for (const [, code] of result.content.matchAll(/"supplierId"\s*:\s*"(C\d{3,})"/g)) {
+          if (code && mentioned.has(code)) selectedParts.add(code);
+        }
+      }
+      if (!selectedParts.size) return first;
+    }
+    const next = await this.completeOnce({ ...request, tools, messages: [
+      ...request.messages, { role: "assistant", content: first.content },
+      { role: "user", content: truncated ? "工具结果截断，仅用 read_tool_output 按引用读取所需片段。" :
+        pendingPins ? `仅对已选料号 ${[...selectedParts].join("、")} 调用 eda_lib_resolve，按 lcsc 核验引脚。` :
+        "上一段输出意外结束。遵守原任务和工具回执，接续未完成的步骤，不重复已执行的操作。若已完成或受阻则直接报告。" }
+    ] });
+    if (next.toolCalls?.some((call) => !tools.some((tool) => tool.name === call.name))) {
+      next.toolCalls = undefined;
+      next.finishReason = "stop";
+      next.content = "续接返回了未提供的工具，已停止，未执行该调用。";
+    }
+    if (selectedParts.size && next.toolCalls?.length) {
+      next.toolCalls = next.toolCalls.filter((call) => {
+        try {
+          const args: unknown = JSON.parse(call.rawArguments);
+          if (!isRecord(args)) return false;
+          const parts = Array.isArray(args["items"]) ? args["items"] : [args];
+          return parts.length > 0 && parts.every((part: unknown) => isRecord(part) &&
+            typeof part["lcsc"] === "string" && selectedParts.has(part["lcsc"]));
+        } catch { return false; }
+      });
+      if (!next.toolCalls.length) {
+        next.finishReason = "stop";
+        next.content = "续接未匹配已选料号，未执行核验。";
+      }
+    }
+    const a = first.usage, b = next.usage;
+    return { ...next, content: first.content + "\n" + next.content, usage: a && b ? {
+      promptTokens: a.promptTokens + b.promptTokens, completionTokens: a.completionTokens + b.completionTokens,
+      totalTokens: a.totalTokens + b.totalTokens
+    } : b ?? a };
   }
 
   async complete(request: ModelRequest): Promise<ModelResponse> {
+    const stop = preflightStop(request.messages);
+    if (stop) return { content: stop, finishReason: "stop" };
+    return this.continueFragment(request, await this.completeOnce(request));
+  }
+
+  private async completeOnce(request: ModelRequest): Promise<ModelResponse> {
     const messages = normalizeHistoryToolCalls(request.messages);
-    const response = await this.send({ ...request, messages }, false);
+    const { response, deadline } = await this.send({ ...request, messages }, false);
     let parsed: unknown;
     try {
       parsed = await response.json();
-    } catch {
-      throw new Error("阿里云百炼响应不是合法的 JSON");
+    } catch (error) {
+      deadline.dispose();
+      throw this.translateError(error, deadline);
     }
+    deadline.dispose();
     if (!isRecord(parsed) || !Array.isArray(parsed["choices"]) || parsed["choices"].length === 0) {
       throw new Error("阿里云百炼响应缺少 choices 字段");
     }
@@ -506,6 +814,12 @@ export class BailianModelProvider implements ModelProvider {
       throw new Error("阿里云百炼响应格式异常：缺少 message");
     }
     const message = choice["message"];
+    // 部分模型在未提供 tools 时仍返回工具调用。终态不能把这些调用送进执行器。
+    const stopped = routeStopped(messages);
+    if (stopped && (choice["finish_reason"] === "tool_calls" ||
+        (Array.isArray(message["tool_calls"]) && message["tool_calls"].length))) {
+      return { content: stopped, finishReason: "stop", usage: parseUsage(parsed["usage"]) };
+    }
     const content = message["content"];
     const reasoning = message["reasoning_content"];
     const rawToolCalls = parseToolCalls(message["tool_calls"]);
@@ -538,18 +852,51 @@ export class BailianModelProvider implements ModelProvider {
 
   async *completeStream(request: ModelRequest): AsyncGenerator<ModelStreamEvent> {
     const messages = normalizeHistoryToolCalls(request.messages);
-    const response = await this.send({ ...request, messages }, true);
+    const stop = preflightStop(messages);
+    if (stop) {
+      yield { type: "text_delta", delta: stop };
+      yield { type: "done", response: { content: stop, finishReason: "stop" } };
+      return;
+    }
+    const { response, deadline } = await this.send({ ...request, messages }, true);
+    try {
+      // 流式读取阶段的超时与取消同样归类为可读错误，不再透出底层 AbortError 文本
+      for await (const event of this.readStreamEvents(response, deadline, messages)) {
+        if (event.type !== "done") {
+          yield event;
+          continue;
+        }
+        deadline.dispose();
+        const result = await this.continueFragment(request, event.response);
+        if (result !== event.response) yield { type: "text_delta", delta: result.content.slice(event.response.content.length) };
+        yield { type: "done", response: result };
+      }
+    } catch (error) {
+      throw this.translateError(error, deadline);
+    } finally {
+      deadline.dispose();
+    }
+  }
+
+  private async *readStreamEvents(
+    response: Response,
+    deadline: RequestDeadline,
+    messages: readonly ChatMessage[]
+  ): AsyncGenerator<ModelStreamEvent> {
     if (!response.body) {
       throw new Error("阿里云百炼流式响应缺少 body");
     }
     let content = "";
     let reasoningContent = "";
     let finishReason: ModelResponse["finishReason"] = "unknown";
+    let done = false;
     let usage: ModelUsage | undefined;
     const toolCalls = new Map<number, StreamToolCall>();
+    const stopped = routeStopped(messages);
 
-    for await (const data of readSseData(response.body)) {
+    for await (const data of readSseData(response.body, deadline.touch)) {
       if (data === "[DONE]") {
+        done = true;
         break;
       }
       let parsed: unknown;
@@ -587,7 +934,24 @@ export class BailianModelProvider implements ModelProvider {
       const textDelta = delta["content"];
       if (typeof textDelta === "string" && textDelta.length > 0) {
         content += textDelta;
-        yield { type: "text_delta", delta: textDelta };
+        if (!stopped) yield { type: "text_delta", delta: textDelta };
+        // 27a7：同一轮反复预告查询同一工具，却没有发出调用。仅检查正文，不截断工具参数。
+        if (!stopped && !toolCalls.size && messages.at(-1)?.role === "tool" &&
+            content.length >= 300 && /[。！？\n]/.test(textDelta) && !delta["tool_calls"]) {
+          const intents = content.slice(-1800).matchAll(/让我[^。！？\n]{0,24}?(eda_\w+)/g);
+          const counts = new Map<string, number>();
+          for (const [, name] of intents) {
+            if (!name) continue;
+            const count = (counts.get(name) ?? 0) + 1;
+            if (count >= 5) {
+              const notice = "\n已停止重复推演。本轮多次提到 " + name + "，未发出实际调用，未执行本轮写入。";
+              yield { type: "text_delta", delta: notice };
+              yield { type: "done", response: { content: content + notice, finishReason: "stop", usage } };
+              return;
+            }
+            counts.set(name, count);
+          }
+        }
       }
       const toolDeltas = delta["tool_calls"];
       if (Array.isArray(toolDeltas)) {
@@ -612,6 +976,15 @@ export class BailianModelProvider implements ModelProvider {
       }
     }
 
+    if (!done && finishReason === "unknown") {
+      throw new Error(`百炼流提前结束，未收到结束标记（文本 ${content.length} 字符，推理 ${reasoningContent.length} 字符，工具片段 ${toolCalls.size} 组）。不执行残缺调用，请从上次确认的工具结果继续。`);
+    }
+    if (stopped) {
+      if (toolCalls.size || finishReason === "tool_calls" || !content.trim()) content = stopped;
+      yield { type: "text_delta", delta: content };
+      yield { type: "done", response: { content, finishReason: "stop", usage } };
+      return;
+    }
     const responseBody: ModelResponse = { content, finishReason };
     if (reasoningContent.length > 0) {
       responseBody.reasoningContent = reasoningContent;

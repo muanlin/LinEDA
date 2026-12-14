@@ -36,7 +36,7 @@ import {
   parseCliJsonEnvelope,
   type CliProcessRunner
 } from "./locator.ts";
-import { assertNotOfflineDraft } from "../eprj3/offline-draft.ts";
+import { assertNotOfflineDraft } from "../eprj3/project-metadata.ts";
 
 export interface JlcCliServiceOptions {
   readonly workspaceRoot: string;

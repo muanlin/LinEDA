@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { compareVersion, releaseAssetName } from "../src/update/releases.ts";
+import { syncConfigs } from "./sync-configs.mjs";
 
 const [mode, version, lincodeVersion] = process.argv.slice(2);
 compareVersion(version, version);
@@ -14,12 +15,7 @@ if (mode === "prepare") {
   pkg.version = version;
   pkg.dependencies.lincode = `file:${dependency}`;
   writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
-  for (const profile of ["mock", "deepseek", "bailian-pro"]) {
-    const path = `configs/eda-${profile}-tui.yaml`;
-    const yaml = readFileSync(path, "utf8");
-    assert.match(yaml, /^\s+productVersion: \S+$/m);
-    writeFileSync(path, yaml.replace(/^(\s+productVersion: )\S+$/m, `$1${version}`));
-  }
+  syncConfigs();
 } else {
   assert.equal(mode, "manifest");
   const runtime = JSON.parse(readFileSync("node_modules/lincode/package.json", "utf8"));

@@ -25,8 +25,9 @@ import { resolveSafeWritePath } from "lincode/workspace";
 import { serializeV3LogRecord } from "../eprj3/log-codec.ts";
 import { summarizeLoadedProject } from "../eprj3/project-loader.ts";
 import { publishEprj3Build } from "../eprj3/project-write.ts";
-import { mmToMil, roundCoord } from "../eprj3/units.ts";
+import { footprintPadToPcb, pcbPoint, mmToMil, roundCoord } from "../eprj3/units.ts";
 import { newProjectOutputDir } from "../shared/project-output.ts";
+import { VIA_DIAMETER_MIL } from "./auto-route.ts";
 import { autoPlacePcb } from "./auto-place.ts";
 import { autoPlaceSchematic, autoWireSchematic } from "./auto-wire.ts";
 import { runPrewriteConnectivityGate } from "./connectivity-gate.ts";
@@ -1151,15 +1152,66 @@ export interface WrittenSkeletonInfo {
 }
 
 /** 校验并物化 DesignSpec（执行 autoWire + autoPlace，返回确定性规范） */
-export function materializeDesignSpec(rawSpec: unknown): DesignSpec {
+export function materializeDesignSpec(
+  rawSpec: unknown, trials?: NonNullable<Eprj3PlanReport["placementTrials"]>[number][]
+): DesignSpec {
   const validated = validateDesignSpec(rawSpec);
-  return autoPlacePcb(autoWireSchematic(autoPlaceSchematic(validated)));
+  return autoPlacePcb(autoWireSchematic(autoPlaceSchematic(validated)), trials);
 }
 
 /** 仅运行 DesignSpec 校验、自动连线/布局物化、双尺度几何解析与写盘前连通性预检，绝不触碰磁盘 */
 export function planDesignSpec(rawSpec: unknown): Eprj3PlanReport {
-  const spec = materializeDesignSpec(rawSpec);
-  return runPrewriteConnectivityGate(spec, true);
+  const trials: NonNullable<Eprj3PlanReport["placementTrials"]>[number][] = [];
+  const spec = materializeDesignSpec(rawSpec, trials);
+  return checkMaterializedDesign(rawSpec, spec, trials);
+}
+
+export function checkMaterializedDesign(
+  rawSpec: unknown, spec: DesignSpec, trials: NonNullable<Eprj3PlanReport["placementTrials"]>, requirePinDeclarations = true
+): Eprj3PlanReport {
+  const checked = runPrewriteConnectivityGate(spec, requirePinDeclarations);
+  const selected = trials.find((trial) => trial.selected);
+  if (!selected || (!selected.unroutedNets.length && !selected.drcErrors.length)) {
+    return trials.length ? { ...checked, placementTrials: trials } : checked;
+  }
+  const failed = selected.unroutedNets;
+  const report: Eprj3PlanReport = { ...checked, ok: false, placementTrials: trials, errors: [...checked.errors, {
+    code: "PRE020", severity: "error", fieldPath: "pcb",
+    message: `选中布局试布未通过：${failed.join("、") || selected.drcErrors[0]}。已拦截构建。`,
+    fixHint: selected.drcErrors.some((error) => error.startsWith("D004"))
+      ? "核对 D004 焊盘间距和工艺要求。同封装内部冲突无法通过平移解决，应复核封装或换型，不得擅自降低指定间距（若用户未指定更高值且封装固有净距满足 >= 6.5 mil 工艺下限，可核对 routeClearanceMil）。"
+      : "检查板边出线空间和布局，保持电气下限，用 draftId + patch 修订后重试布。"
+  }] };
+  // 对锁定板边件只做一次对照试算，不改变原计划或锁定坐标。
+  if (failed.length && spec.pcb?.edgeAccess?.length) {
+    const access = spec.pcb.edgeAccess.find((edge) => failed.some((net) =>
+      spec.nets[net]?.some((pin) => pin.startsWith(edge.ref + "."))));
+    const source = validateDesignSpec(rawSpec);
+    const part = source.pcb?.place.find((p) => p.ref === access?.ref);
+    if (access && part?.locked && source.pcb) {
+      const mouth = footprintPadToPcb(pcbPoint(part.xMil, part.yMil), pcbPoint(access.mouthXMil, access.mouthYMil),
+        part.angle ?? 0, part.layer === "bottom" ? 2 : 1);
+      const x = mouth.x - (spec.board.originXMil ?? 0), y = mouth.y - (spec.board.originYMil ?? 0);
+      const inset = { left: x, right: mmToMil(spec.board.widthMm) - x, bottom: y, top: mmToMil(spec.board.heightMm) - y }[access.edge];
+      const step = Math.min(Math.floor(access.maxInsetMil - inset), Math.ceil(VIA_DIAMETER_MIL / 5) * 5);
+      if (step <= 0) return report;
+      const xMil = part.xMil + ({ left: step, right: -step, top: 0, bottom: 0 })[access.edge];
+      const yMil = part.yMil + ({ left: 0, right: 0, top: -step, bottom: step })[access.edge];
+      const place = source.pcb.place.map((p) => p === part ? { ...p, xMil, yMil } : p);
+      const alternatives: (typeof trials)[number][] = [];
+      const alt = materializeDesignSpec({ ...source, pcb: { ...source.pcb, place } }, alternatives);
+      const best = alternatives.find((trial) => trial.selected);
+      if (best && !best.unroutedNets.length && !best.drcErrors.length &&
+          runPrewriteConnectivityGate(alt, requirePinDeclarations).ok) {
+        return { ...report, errors: [...checked.errors, {
+          code: "PRE020", severity: "error", ref: part.ref, fieldPath: "pcb.place",
+          message: `原布局未布通 ${failed.join("、")}。锁定板边件 ${part.ref} 向板内平移 ${step} mil 的对照试布无断网，未修改原落点。`,
+          fixHint: `先核对机械要求和锁定来源。用户指定位置不可擅改；若为自主布局且满足插拔要求，可将该件改为 (${xMil}, ${yMil}) mil，保留其余 place 条目并重新预检。电路变更后须重试布。`
+        }] };
+      }
+    }
+  }
+  return report;
 }
 
 /** 清洗原理图/PCB/图页标题中的路径非法字符，防止在 Windows/POSIX 下拆分出嵌套子目录破坏表页发现 */
@@ -1356,8 +1408,9 @@ export async function buildEprj3Project(
   rawSpec: unknown,
   options: Eprj3BuildOptions
 ): Promise<Eprj3BuildResult> {
-  const spec = materializeDesignSpec(rawSpec);
-  const plan = runPrewriteConnectivityGate(spec);
+  const trials: NonNullable<Eprj3PlanReport["placementTrials"]>[number][] = [];
+  const spec = materializeDesignSpec(rawSpec, trials);
+  const plan = checkMaterializedDesign(rawSpec, spec, trials, false);
   const projectDir = options.projectDir === undefined
     ? await newProjectOutputDir(workspaceRoot, spec.projectName)
     : await resolveSafeWritePath(workspaceRoot, options.projectDir);

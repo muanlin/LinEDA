@@ -13,6 +13,8 @@ import {
   ToolRegistryKey
 } from "../../src/sdk.ts";
 import { parseEngineeringValue } from "../../src/eda/design/spec-validator.ts";
+import { loadEprj3Project } from "../../src/eda/eprj3/project-loader.ts";
+import { readDesignSnapshot, saveDesignSnapshot } from "../../src/eda/eprj3/project-metadata.ts";
 import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
 import { startEdaTestRuntime } from "../helpers/eda-runtime.ts";
 import edaEprj3Plugin from "../../src/eda/plugins/eprj3.ts";
@@ -187,6 +189,11 @@ test("Phase 2: DesignSpec 校验、写盘前连通性预检、构建、几何提
       );
 
       // 几何提取核验：板框、焊盘网络与走线/过孔坐标一致
+      const loaded = await loadEprj3Project(workspaceRoot, "boards/typec-ldo");
+      await saveDesignSnapshot(workspaceRoot, loaded, spec);
+      assert.equal((await readDesignSnapshot(workspaceRoot, loaded))?.projectName, spec.projectName);
+      const changed = loaded.sheets.map((s) => ({ ...s, logFile: { ...s.logFile, rawText: s.logFile.rawText + "\n" } }));
+      assert.equal(await readDesignSnapshot(workspaceRoot, { ...loaded, sheets: changed }), undefined);
       const geom = await engine.queryGeometry("boards/typec-ldo");
       assert.equal(geom.sheets.length, 1);
       assert.equal(geom.pcbs.length, 1);
@@ -350,6 +357,28 @@ test("Phase 2: DesignSpec 校验、写盘前连通性预检、构建、几何提
         assert.ok(events.includes("loaded:TypeC_3V3_LDO"));
 
         const design = createTypeCLdoDesignSpec();
+        const badPlace = await executor.execute({ id: "place-error", name: "eda_design_plan",
+          rawArguments: JSON.stringify({ design: { ...design, pcb: { ...design.pcb, place: [{ ref: "U1" }] } } }) });
+        const failed = JSON.parse(badPlace.output) as { draftId: string; error: string };
+        assert.match(failed.error, /xMil/);
+        assert.ok(failed.draftId);
+        assert.doesNotMatch(badPlace.output, /"planId"/);
+        const readDraft = await executor.execute({ id: "place-read", name: "eda_design_plan",
+          rawArguments: JSON.stringify({ draftId: failed.draftId }) });
+        assert.match(readDraft.output, /"draftOnly":true/);
+        assert.doesNotMatch(readDraft.output, /"planId"/);
+        assert.deepEqual(JSON.parse(readDraft.output).design.pcb.place, [{ ref: "U1" }]);
+        const fixedPlace = await executor.execute({ id: "place-fix", name: "eda_design_plan",
+          rawArguments: JSON.stringify({ draftId: failed.draftId, patch: { board: { widthMm: design.board.widthMm }, pcb: { place: design.pcb?.place } } }) });
+        assert.match(fixedPlace.output, /"planId"/);
+        const schematic = { ...design, pcb: undefined };
+        const blank = await executor.execute({ id: "blank", name: "eda_design_plan", rawArguments: JSON.stringify({ design: schematic }) });
+        assert.match(blank.output, /PRE018/);
+        assert.doesNotMatch(blank.output, /"planId"/);
+        const repairedBlank = await executor.execute({ id: "blank-fix", name: "eda_design_plan",
+          rawArguments: JSON.stringify({ draftId: (JSON.parse(blank.output) as { draftId: string }).draftId,
+            patch: { ncPins: {}, pcb: design.pcb } }) });
+        assert.match(repairedBlank.output, /"planId"/);
         const plan = await executor.execute({
           id: "plan-for-build",
           name: "eda_design_plan",
@@ -458,14 +487,39 @@ test("Phase 2: DesignSpec 校验、写盘前连通性预检、构建、几何提
         assert.match(failedPlan.output, /"relatedNets":\[/);
         assert.match(failedPlan.output, /"status":"failed"/);
         assert.match(failedPlan.output, /design\.nets/);
-        for (let attempt = 0; attempt < 2; attempt += 1) {
+        const draftId = (JSON.parse(failedPlan.output) as { draftId: string }).draftId;
+        assert.ok(draftId);
+        const patch = { nets: { [secondNet[0]]: secondNet[1] } };
+        const repaired = await executor.execute({
+          id: "repair-net", name: "eda_design_plan", rawArguments: JSON.stringify({ draftId, patch })
+        });
+        assert.match(repaired.output, /"planId":/);
+        const stale = await executor.execute({
+          id: "expired-draft", name: "eda_design_plan", rawArguments: JSON.stringify({ draftId, patch })
+        });
+        assert.match(stale.output, /过期/);
+        const missingRules = await executor.execute({
+          id: "trial-no-rules", name: "eda_design_plan",
+          rawArguments: JSON.stringify({ design: { ...design, pcb: { autoPlace: { trialRoute: true, routeClearanceMil: 8 } } } })
+        });
+        assert.match(missingRules.output, /PRE017/);
+        const missingId = (JSON.parse(missingRules.output) as { draftId: string }).draftId;
+        const repairedTrial = await executor.execute({
+          id: "trial-fix", name: "eda_design_plan",
+          rawArguments: JSON.stringify({ draftId: missingId, patch: { pcb: { autoPlace: {
+            trackRules: [{ name: "classA", nets: [firstNet[0]], minMil: 8, defaultMil: 12 }]
+          } } } })
+        });
+        assert.match(repairedTrial.output, /"placementTrials"/);
+        assert.doesNotMatch(repairedTrial.output, /PRE017/);
+        for (let attempt = 0; attempt < 3; attempt += 1) {
           const repeated = await executor.execute({
             id: `plan-pre007-repeat-${attempt}`,
             name: "eda_design_plan",
             rawArguments: JSON.stringify({ design: badNetlist })
           });
           assert.equal(repeated.ok, true, repeated.output);
-          if (attempt === 1) {
+          if (attempt === 2) {
             assert.match(repeated.output, /convergence-stop/);
           }
         }

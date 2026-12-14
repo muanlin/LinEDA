@@ -33,12 +33,13 @@ export const EDA_READ_ONLY_TOOLS: readonly string[] = [
   "eda_verify_all", "eda_verify_erc", "eda_verify_netlist", "eda_verify_drc",
   "eda_client_netlist", "eda_client_drc", "eda_pcb_ratlines",
   "eda_render_screenshot", "eda_delivery_report", "eda_design_rules", "eda_research",
+  "web_search", "web_fetch",
   "eda_workflow_stage", "eda_independent_review", "eda_skill_guide", "eda_skill_check"
 ];
 
 /** EDA 写入工具名单（与 configs/eda-*.yaml 的 additionalBuildTools 保持一致） */
 export const EDA_BUILD_TOOLS: readonly string[] = [
-  "eda_project_build", "eda_project_retry_publish",
+  "eda_project_build", "eda_project_copy", "eda_project_retry_publish",
   "eda_cli_open_preview", "eda_cli_invoke", "eda_cli_mode", "eda_cli_server",
   "eda_sch_replace_component", "eda_sch_auto_layout",
   "eda_pcb_stackup", "eda_pcb_rules", "eda_pcb_auto_layout", "eda_pcb_fanout", "eda_pcb_pour",

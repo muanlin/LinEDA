@@ -351,11 +351,3 @@ export function resolveFootprintPads(
   }
   return preset.pads;
 }
-
-export function listBuiltinSymbolPresets(): readonly string[] {
-  return Object.keys(SYMBOL_PRESETS);
-}
-
-export function listBuiltinFootprintPresets(): readonly string[] {
-  return Object.keys(FOOTPRINT_PRESETS);
-}

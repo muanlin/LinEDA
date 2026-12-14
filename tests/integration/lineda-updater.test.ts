@@ -9,6 +9,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { CommandRegistryKey } from "lincode/sdk";
+import { prepareFrameworkArchive } from "../../src/update/framework-source.ts";
 import updater from "../../src/update/tui-plugin.ts";
 import { installedPrefix, installFrameworkUpdate, installUpdate, npmCli } from "../../src/update/installer.ts";
 import { checkForUpdate, latestFrameworkVersion, compareVersion, downloadRelease, type UpdateRelease } from "../../src/update/releases.ts";
@@ -18,6 +19,30 @@ const exec = promisify(execFile);
 const runtime = "1.4.7";
 const compatibility = { windows: true, linux: true } as const;
 const hash = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+
+test("框架更新只接受同版本正式包和匹配的校验文件", async (t) => {
+  const bytes = Buffer.from("framework");
+  const url = "https://github.com/muanlin/LinCode/releases/download/v1.5.0/lincode-1.5.0.tgz";
+  const signal = new AbortController().signal;
+  const requests: string[] = [];
+  const prepare = (checksum: string) => prepareFrameworkArchive("1.5.0", signal, undefined, async (input) => {
+    requests.push(String(input));
+    return new Response(String(input).endsWith(".sha256") ? checksum : bytes);
+  });
+  const result = await prepare(`${hash(bytes)}  lincode-1.5.0.tgz\n`);
+  t.after(() => rm(dirname(result.archive), { recursive: true, force: true }));
+  assert.deepEqual(requests, [url + ".sha256", url]);
+  assert.deepEqual(await readFile(result.archive), bytes);
+  assert.equal(result.sha256, hash(bytes));
+  await assert.rejects(prepare(`${hash(bytes)}  lincode-1.4.9.tgz`), /包名/);
+  assert.equal(requests.length, 3);
+  await assert.rejects(prepare(`${"0".repeat(64)}  lincode-1.5.0.tgz`), /SHA-256/);
+  await assert.rejects(prepareFrameworkArchive("1.5.0", signal, undefined, async () =>
+    new Response(null, { status: 404 })), /校验文件.*HTTP 404/);
+  await assert.rejects(prepareFrameworkArchive("1.5.0", signal, undefined, async () => {
+    throw new TypeError("fetch failed", { cause: new Error("ECONNRESET") });
+  }), /校验文件.*ECONNRESET/);
+});
 
 test("正式发布检查、缓存隔离、资产和下载完整性", async (t) => {
   const oldToken = process.env["LINEDA_UPDATE_TOKEN"];
@@ -253,14 +278,24 @@ else console.log("已就绪 LinEDA");
   await copyFile(entry(app), join(checkout, "bin", "lineda.ts"));
   await copyFile(join(app, "configs", "eda-mock-tui.yaml"), join(checkout, "configs", "eda-mock-tui.yaml"));
   const starting = await packFramework("1.4.7");
-  await copyFile(starting.archive, join(checkout, "deps", "lincode-1.4.7.tgz"));
+  const initialDependency = "file:deps/lincode-1.4.7-multiline.tgz";
+  await copyFile(starting.archive, join(checkout, "deps", "lincode-1.4.7-multiline.tgz"));
   const checkoutPackage = join(checkout, "package.json");
   const checkoutLock = join(checkout, "package-lock.json");
   await writeFile(checkoutPackage, JSON.stringify({
     name: "lineda", version: "1.2.3", type: "module", bin: { lineda: "./dist/bin/lineda.js" },
-    dependencies: { lincode: "file:deps/lincode-1.4.7.tgz" }
+    dependencies: { lincode: initialDependency }
   }));
   await runNpm(["install"], checkout);
+
+  const originalLock = await readFile(checkoutLock, "utf8");
+  const mismatchedLock = originalLock.replace('"resolved": "' + initialDependency + '"', '"resolved": "file:deps/other.tgz"');
+  assert.notEqual(mismatchedLock, originalLock);
+  await writeFile(checkoutLock, mismatchedLock);
+  await assert.rejects(installFrameworkUpdate({ ...installedUpdate, ...next, appRoot: checkout }), /依赖声明、锁文件.*不一致/);
+  assert.equal(await readFile(checkoutLock, "utf8"), mismatchedLock);
+  assert.equal(JSON.parse(await readFile(join(checkout, "node_modules/lincode/package.json"), "utf8")).version, "1.4.7");
+  await writeFile(checkoutLock, originalLock);
 
   const workerDir = join(root, "worker");
   await mkdir(workerDir);
@@ -277,7 +312,11 @@ else console.log("已就绪 LinEDA");
   const log = await readFile(logPath, "utf8");
   assert.match(log, /等待 LinEDA 退出[\s\S]*正在离线验收并安装[\s\S]*已升级 LinCode 到 v1\.4\.8，LinEDA 保持 v1\.2\.3/u);
   assert.equal(JSON.parse(await readFile(checkoutPackage, "utf8")).dependencies.lincode, "file:deps/lincode-1.4.8.tgz");
-  assert.equal(JSON.parse(await readFile(checkoutLock, "utf8")).packages["node_modules/lincode"].version, "1.4.8");
+  const nextLock = JSON.parse(await readFile(checkoutLock, "utf8"));
+  assert.equal(nextLock.packages[""].dependencies.lincode, "file:deps/lincode-1.4.8.tgz");
+  assert.equal(nextLock.packages["node_modules/lincode"].resolved, "file:deps/lincode-1.4.8.tgz");
+  assert.equal(nextLock.packages["node_modules/lincode"].version, "1.4.8");
+  assert.equal(hash(await readFile(join(checkout, "deps/lincode-1.4.7-multiline.tgz"))), starting.sha256);
   await checkOutput(checkout);
   const savedLock = await readFile(checkoutLock);
   await assert.rejects(installFrameworkUpdate({ ...installedUpdate, ...invalid, appRoot: checkout,

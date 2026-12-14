@@ -124,7 +124,10 @@ export function createEdaJlcSkillPlugin(): PluginDefinition<EdaJlcSkillPluginCon
           }
           if (action === "doc") {
             const doc = await service.readGuide(name);
-            return `# ${doc.title}\n\n${doc.content}`;
+            const note = /(?:ai-layout|build)(?:\.md)?$/i.test(doc.title)
+              ? "LinEDA 补充说明：以下文档描述底层脚本。eda_design_plan 在调用底层写入前已执行 pcb.autoPlace，布局失败应修正设计约束，不能靠直接 build 解决。\n\n"
+              : "";
+            return `${note}# ${doc.title}\n\n${doc.content}`;
           }
           if (action === "recipes") {
             return JSON.stringify(await service.listRecipes(), null, 2);
@@ -179,6 +182,19 @@ export function createEdaJlcSkillPlugin(): PluginDefinition<EdaJlcSkillPluginCon
             },
             signal
           );
+          const normalized = script.trim().replace(/\.js$/i, "").toLowerCase();
+          const hasDesignArg = cliArgs.some((arg) => arg === "--design" || arg.startsWith("--design="));
+          if (normalized === "netcheck" && !hasDesignArg) {
+            return JSON.stringify(
+              {
+                ...res,
+                linEdaNote:
+                  "注意：底层 netcheck 未传入 --design 时无法识别 LinEDA 的 ncPins 声明，会将所有有意悬空引脚误报为 PIN_FLOATING / PAD_NO_NET。请以 eda_verify_netlist（自动读取 DesignSpec 缓存中的 ncPins）为准；若确实漏标 NC，请用 eda_sch_mark_nc 原地修补，严禁仅因本脚本输出推倒重建已布线工程。"
+              },
+              null,
+              2
+            );
+          }
           return JSON.stringify(res, null, 2);
         }
       };

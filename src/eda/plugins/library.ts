@@ -19,15 +19,38 @@ import {
   EdaLibraryServiceKey,
   JlcCliServiceKey,
   type BoundingBox2D,
+  type DesignPadSpec,
   type EdaLibraryDeviceItem
 } from "../contracts/eda.ts";
-import { createEdaLibraryService } from "../cli/library.ts";
+import { createEdaLibraryService, isOfficialLcscId } from "../cli/library.ts";
+
+import { aabbGap, padBounds, pcbPoint, roundCoord } from "../eprj3/units.ts";
+
+/** 库阶段还没有网络分配，只提示固定焊盘几何，不能据此放宽工艺规则。 */
+export function padGapHint(pads: readonly DesignPadSpec[]) {
+  const boxes = pads.map((p) => padBounds(pcbPoint(p.x, p.y), p.width, p.height, p.padAngleDeg ?? 0));
+  let min = Infinity;
+  let pair: string[] = [];
+  for (const [i, a] of pads.entries()) {
+    for (let j = i + 1; j < pads.length; j++) {
+      const b = pads[j]!;
+      if (a.number === b.number || a.layerId !== b.layerId || a.holeDiameter || b.holeDiameter) continue;
+      const gap = aabbGap(boxes[i]!, boxes[j]!);
+      if (gap < min) {
+        min = gap;
+        pair = [a.number, b.number];
+      }
+    }
+  }
+  return min < Infinity ? { minPadBoxGapMil: roundCoord(min, 3), padPair: pair } : {};
+}
 
 function summarizeDevice(device: EdaLibraryDeviceItem): Record<string, unknown> {
   const desc = device.description?.trim();
   const clippedDesc = desc && desc.length > 160 ? `${desc.slice(0, 157)}...` : desc;
   return {
     name: device.name,
+    ...(device.supplierId && !isOfficialLcscId(device.supplierId) ? { warning: "未确认商城编号，请核实后再选用" } : {}),
     ...(device.supplierId ? { supplierId: device.supplierId } : {}),
     ...(device.designatorPrefix ? { designatorPrefix: device.designatorPrefix } : {}),
     ...(device.symbolName ? { symbolName: device.symbolName } : {}),
@@ -53,6 +76,7 @@ function passiveSearchHint(query: string): string | undefined {
   if (!isPassive) return undefined;
   const value = /\b\d+(?:\.\d+)?\s*(?:uf|nf|pf|ohm|k|m|ω)\b/i.exec(query)?.[0]?.replace(/\s+/g, "");
   const footprint = /\b(0201|0402|0603|0805|1206|1210)\b/i.exec(query)?.[1];
+  if (value && footprint) return `${value} ${footprint} 未匹配，不要反复改写单位重搜。核实料号，或在任务允许时改用相邻标准值并复算；不要凭记忆猜测 C 编号。`;
   return `被动器件请用简短关键词'${value ?? "<值>"} ${footprint ?? "<封装>"}'（如 '100nF 0603'），或换用已核实的料号；不要凭记忆猜测 C 编号。`;
 }
 
@@ -105,6 +129,15 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
         return;
       }
 
+      const seenSearchCounts = new Map<string, number>();
+      const trackRepeatSearch = (signature: string): string | undefined => {
+        const prev = seenSearchCounts.get(signature) ?? 0;
+        seenSearchCounts.set(signature, prev + 1);
+        return prev >= 1
+          ? `本次查询与本会话此前调用完全相同（第 ${prev + 1} 次）且结果已缓存，请勿重复相同关键词；请更换更精确的原厂型号前缀或从已有候选中选型。`
+          : undefined;
+      };
+
       const disposers = [
         tools.register({
           name: "eda_lib_search",
@@ -136,7 +169,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
                 type: "boolean",
                 description: "是否优先检索立创 SMT 基础库（basic / 基础）器件，免贴片换料费且常备现货（默认 false）"
               },
-              limit: { type: "number", description: "每项返回数量（默认 4，建议 3–6 以节省上下文）" },
+              limit: { type: "number", description: "每项候选数，批量默认 2、单查默认 4；仅缺少匹配时增加" },
               page: { type: "number", description: "页码（默认 1）" }
             },
             additionalProperties: false
@@ -145,7 +178,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
             const limit =
               typeof args["limit"] === "number" && args["limit"] > 0
                 ? Math.min(12, Math.floor(args["limit"]))
-                : 4;
+                : Array.isArray(args["queries"]) ? 2 : 4;
             const page = typeof args["page"] === "number" ? args["page"] : undefined;
             const preferredFootprint =
               typeof args["preferredFootprint"] === "string" && args["preferredFootprint"].trim() !== ""
@@ -194,9 +227,11 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
                       fromCache: false
                     }))
                   );
+              const repeatWarning = trackRepeatSearch(JSON.stringify(["batch", capped, preferredFootprint ?? "", requireFootprintMatch, requireLcsc, preferBasic, limit, page ?? 1]));
               return JSON.stringify({
                 count: batchRes.length,
                 truncated: rawQueries.length > 16,
+                ...(repeatWarning ? { repeatWarning } : {}),
                 results: batchRes.map((entry, idx) => ({
                   query: capped[idx],
                   count: entry.items.length,
@@ -220,9 +255,11 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
               limit,
               ...(page !== undefined ? { page } : {})
             });
+            const repeatWarning = trackRepeatSearch(JSON.stringify(["single", query ?? "", lcsc ?? "", preferredFootprint ?? "", requireFootprintMatch, requireLcsc, preferBasic, limit, page ?? 1]));
             return JSON.stringify({
               count: items.length,
               noMatch: items.length === 0,
+              ...(repeatWarning ? { repeatWarning } : {}),
               ...(items.length === 0 && query ? { hint: passiveSearchHint(query) } : {}),
               items: items.map(summarizeDevice)
             });
@@ -232,7 +269,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
         tools.register({
           name: "eda_lib_resolve",
           description:
-            "【推荐】一次性拉取单颗或批量（items 最多 16 颗）立创官方器件的符号引脚和封装焊盘几何（只读，带缓存）。默认返回数量摘要；批量核对引脚号/名称或焊盘坐标时设置 includeGeometry=true 展开 pins/pads；单颗只需引脚表时可用 eda_lib_pins。",
+            "【推荐】一次性拉取单颗或批量（items 最多 16 颗）立创官方器件的符号引脚和封装焊盘几何（只读，带缓存）。默认返回器件摘要和每颗器件的引脚号/名称表（pinMap），minPadBoxGapMil 是不同编号同层贴片焊盘包围盒最小间距，选择布线规则前核对，不是工艺许可。整板 BOM 用 items 一次批量核对即可；只有需要引脚/焊盘坐标时才设置 includeGeometry=true 展开 pins/pads。",
           parameters: {
             type: "object",
             properties: {
@@ -255,7 +292,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
               bypassCache: { type: "boolean", description: "是否跳过缓存强制重查（默认 false）" },
               includeGeometry: {
                 type: "boolean",
-                description: "默认 false，仅返回器件摘要、引脚/焊盘数量和 cacheRef；需要完整坐标时设 true。也可改用 eda_lib_pins / eda_lib_footprint 按需查询。"
+                description: "默认 false，返回器件摘要、引脚/焊盘数量、pinMap（引脚号与名称）和 cacheRef；需要引脚/焊盘坐标时设 true。也可改用 eda_lib_pins / eda_lib_footprint 按需查询坐标。"
               }
             },
             additionalProperties: false
@@ -311,6 +348,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
                   pinCount: entry.geometry.pins.length,
                   padCount: entry.geometry.pads.length,
                   ...(sizeMm ? { footprintSizeMm: sizeMm } : {}),
+                  ...padGapHint(entry.geometry.pads),
                   fromCache: entry.geometry.fromCache,
                   cacheRef,
                   ...(includeGeometry ? {
@@ -329,7 +367,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
                       h: p.height,
                       ...(p.holeDiameter ? { d: p.holeDiameter } : {})
                     }))
-                  } : {})
+                  } : { pinMap: entry.geometry.pins.map((p) => ({ n: p.number, name: p.name })) })
                 };
               });
               return JSON.stringify({
@@ -358,6 +396,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
               device: summarizeDevice(geom.device),
               pinCount: geom.pins.length,
               padCount: geom.pads.length,
+              ...padGapHint(geom.pads),
               ...(sizeMm ? { footprintSizeMm: sizeMm } : {}),
               fromCache: geom.fromCache,
               cacheRef,
@@ -366,7 +405,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
                 pads: geom.pads,
                 ...(geom.symbolBBox ? { symbolBBox: geom.symbolBBox } : {}),
                 ...(geom.footprintBBox ? { footprintBBox: geom.footprintBBox } : {})
-              } : {})
+              } : { pinMap: geom.pins.map((p) => ({ n: p.number, name: p.name })) })
             });
           }
         }),
@@ -436,6 +475,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
               {
                 device: summarizeDevice(geom.device),
                 pads: geom.pads,
+                ...padGapHint(geom.pads),
                 ...(sizeMm ? { footprintSizeMm: sizeMm } : {}),
                 ...(geom.footprintBBox ? { footprintBBox: geom.footprintBBox } : {}),
                 fromCache: geom.fromCache

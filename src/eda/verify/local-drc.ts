@@ -32,7 +32,8 @@ import {
   type LoadedEprj3Project,
   type LoadedPcbFile
 } from "../eprj3/project-loader.ts";
-import { roundCoord } from "../eprj3/units.ts";
+import { aabbGap, padBounds, roundCoord } from "../eprj3/units.ts";
+import { isGroundNet, classifyThermalPad, layersInteract, pointToAabbDist, pointToSegmentDist, segmentToAabbDist, segmentToSegmentDist } from "../shared/pcb-geometry.ts";
 
 const FOOTPRINT_SILK_TYPES = new Set([
   "POLY",
@@ -46,8 +47,6 @@ const FOOTPRINT_SILK_TYPES = new Set([
   "TEXT",
   "PATH"
 ]);
-const THERMAL_PAD_NUM_RE = /^(ep|pad|thermal|gnd_pad|0|9|17|25|33)$/i;
-const GND_NET_RE = /^(a|p|d)?gnd(\d*|_.*)?$|^vss(\d*|_.*)?$/i;
 
 interface ResolvedDrcRules {
   readonly minTrackWidthMil: number;
@@ -69,35 +68,6 @@ function resolveRules(rules?: EdaDrcRules): ResolvedDrcRules {
     minTrackAngleDeg: rules?.minTrackAngleDeg ?? 45,
     checkRouted: rules?.checkRouted ?? false
   };
-}
-
-function layersInteract(layerA: number, layerB: number): boolean {
-  // 嘉立创官方通孔多层焊盘为 layerId 12 (MULTI)，兼容旧预设 11，均与顶/底层发生铜层交互
-  return layerA === layerB || layerA === 11 || layerB === 11 || layerA === 12 || layerB === 12;
-}
-
-function padBBox(pad: Eprj3PadGeometry, compAngleDeg: number): BoundingBox2D {
-  // 焊盘自身局部旋转角 padAngleDeg（如官方 QFN/SOP 侧边焊盘为 90/270）必须与器件旋转角叠加后再折算 AABB
-  const totalAngleDeg = compAngleDeg + (pad.padAngleDeg ?? 0);
-  const rad = ((((totalAngleDeg % 360) + 360) % 360) * Math.PI) / 180;
-  const absCos = Math.abs(Math.cos(rad));
-  const absSin = Math.abs(Math.sin(rad));
-  const effW = pad.width * absCos + pad.height * absSin;
-  const effH = pad.width * absSin + pad.height * absCos;
-  const hw = effW / 2;
-  const hh = effH / 2;
-  return {
-    minX: pad.pcbAt.x - hw,
-    minY: pad.pcbAt.y - hh,
-    maxX: pad.pcbAt.x + hw,
-    maxY: pad.pcbAt.y + hh
-  };
-}
-
-function aabbGap(a: BoundingBox2D, b: BoundingBox2D): number {
-  const dx = Math.max(0, Math.max(a.minX - b.maxX, b.minX - a.maxX));
-  const dy = Math.max(0, Math.max(a.minY - b.maxY, b.minY - a.maxY));
-  return Math.hypot(dx, dy);
 }
 
 function trackBox(track: Eprj3PcbTrackGeometry): BoundingBox2D {
@@ -136,101 +106,6 @@ function indexBoxes<T>(items: readonly T[], getBox: (item: T) => BoundingBox2D) 
     }
     return candidates.sort((a, b) => a.order - b.order).map(({ item }) => item);
   };
-}
-
-export function pointToAabbDist(px: number, py: number, box: BoundingBox2D): number {
-  const dx = Math.max(0, Math.max(box.minX - px, px - box.maxX));
-  const dy = Math.max(0, Math.max(box.minY - py, py - box.maxY));
-  return Math.hypot(dx, dy);
-}
-
-function pointToSegmentDist(
-  px: number,
-  py: number,
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number
-): number {
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  const lenSq = dx * dx + dy * dy;
-  if (lenSq < 1e-9) {
-    return Math.hypot(px - x1, py - y1);
-  }
-  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
-  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
-}
-
-function segmentsIntersect(
-  ax1: number,
-  ay1: number,
-  ax2: number,
-  ay2: number,
-  bx1: number,
-  by1: number,
-  bx2: number,
-  by2: number
-): boolean {
-  const ccw = (p1x: number, p1y: number, p2x: number, p2y: number, p3x: number, p3y: number): number =>
-    (p2x - p1x) * (p3y - p1y) - (p2y - p1y) * (p3x - p1x);
-  const d1 = ccw(ax1, ay1, ax2, ay2, bx1, by1);
-  const d2 = ccw(ax1, ay1, ax2, ay2, bx2, by2);
-  const d3 = ccw(bx1, by1, bx2, by2, ax1, ay1);
-  const d4 = ccw(bx1, by1, bx2, by2, ax2, ay2);
-  if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) {
-    return true;
-  }
-  return false;
-}
-
-function segmentToSegmentDist(
-  ax1: number,
-  ay1: number,
-  ax2: number,
-  ay2: number,
-  bx1: number,
-  by1: number,
-  bx2: number,
-  by2: number
-): number {
-  if (segmentsIntersect(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2)) {
-    return 0;
-  }
-  return Math.min(
-    pointToSegmentDist(ax1, ay1, bx1, by1, bx2, by2),
-    pointToSegmentDist(ax2, ay2, bx1, by1, bx2, by2),
-    pointToSegmentDist(bx1, by1, ax1, ay1, ax2, ay2),
-    pointToSegmentDist(bx2, by2, ax1, ay1, ax2, ay2)
-  );
-}
-
-/** 精确计算线段到轴对齐矩形 AABB 的最短距离 */
-export function segmentToAabbDist(
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number,
-  box: BoundingBox2D
-): number {
-  if (
-    (x1 >= box.minX && x1 <= box.maxX && y1 >= box.minY && y1 <= box.maxY) ||
-    (x2 >= box.minX && x2 <= box.maxX && y2 >= box.minY && y2 <= box.maxY)
-  ) {
-    return 0;
-  }
-  const edges: readonly (readonly [number, number, number, number])[] = [
-    [box.minX, box.minY, box.maxX, box.minY],
-    [box.maxX, box.minY, box.maxX, box.maxY],
-    [box.maxX, box.maxY, box.minX, box.maxY],
-    [box.minX, box.maxY, box.minX, box.minY]
-  ];
-  let best = Number.POSITIVE_INFINITY;
-  for (const [ex1, ey1, ex2, ey2] of edges) {
-    const d = segmentToSegmentDist(x1, y1, x2, y2, ex1, ey1, ex2, ey2);
-    if (d < best) best = d;
-  }
-  return best;
 }
 
 function boardEdgeClearanceOfBox(box: BoundingBox2D, outline: BoundingBox2D): number {
@@ -275,7 +150,7 @@ function flattenPads(pcb: Eprj3PcbGeometry): FlatPad[] {
   return pcb.components.flatMap((comp) => comp.pads.map((pad) => ({
     compRef: comp.designator,
     pad,
-    box: padBBox(pad, comp.angle),
+    box: padBounds(pad.pcbAt, pad.width, pad.height, comp.angle + (pad.padAngleDeg ?? 0)),
     key: `${comp.designator}.${pad.number}`,
     copperId: JSON.stringify([comp.recordId, pad.padId])
   })));
@@ -316,7 +191,8 @@ function groupCopperPads(pcb: Eprj3PcbGeometry, flatPads: readonly FlatPad[]): M
       for (const fp of nearbyPads(trackBox(trk), 1)) {
         if (!layersInteract(trk.layerId, fp.pad.layerId)) continue;
         const d = segmentToAabbDist(trk.start.x, trk.start.y, trk.end.x, trk.end.y, fp.box);
-        if (d <= trk.width / 2 + 1) {
+        // 焊盘包围盒可能包含圆角外的空白。不能把间隙或边缘擦碰当成可靠连接。
+        if (d <= Math.max(0, trk.width / 2 - 1)) {
           uf.union(tk, `PAD:${fp.copperId}`);
         }
       }
@@ -330,7 +206,7 @@ function groupCopperPads(pcb: Eprj3PcbGeometry, flatPads: readonly FlatPad[]): M
           trk.end.x,
           trk.end.y
         );
-        if (d <= via.viaDiameter / 2 + trk.width / 2 + 1) {
+        if (d < via.viaDiameter / 2 + trk.width / 2) {
           uf.union(tk, `VIA:${via.recordId}`);
         }
       }
@@ -350,7 +226,7 @@ function groupCopperPads(pcb: Eprj3PcbGeometry, flatPads: readonly FlatPad[]): M
             b.end.x,
             b.end.y
           );
-          if (d <= (a.width + b.width) / 2 + 1) {
+          if (d <= (a.width + b.width) / 2) {
             uf.union(`TRK:${a.recordId}`, `TRK:${b.recordId}`);
           }
         }
@@ -359,7 +235,7 @@ function groupCopperPads(pcb: Eprj3PcbGeometry, flatPads: readonly FlatPad[]): M
     // 过孔直接打在焊盘上
     for (const via of netVias) {
       for (const fp of pads) {
-        if (pointToAabbDist(via.center.x, via.center.y, fp.box) <= via.viaDiameter / 2 + 1) {
+        if (pointToAabbDist(via.center.x, via.center.y, fp.box) < via.viaDiameter / 2) {
           uf.union(`VIA:${via.recordId}`, `PAD:${fp.copperId}`);
         }
       }
@@ -440,6 +316,36 @@ export function checkTrackViaClearance(
   return findings;
 }
 
+/** 只判断文件中可证实的矩形越界和填充状态，不推断孤岛或实际导通。 */
+export function checkPourEvidence(
+  records: LoadedPcbFile["mainDoc"]["activeRecords"], box?: BoundingBox2D
+): EdaVerifyFinding[] {
+  const findings: EdaVerifyFinding[] = [];
+  for (const { type, id, body } of records.values()) {
+    if (type !== "POUR") continue;
+    const label = `铺铜 ${String(body["name"] || id)} (L${String(body["layerId"])})`;
+    const path = body["path"];
+    const rect = Array.isArray(path) && path.length === 1 && Array.isArray(path[0]) ? path[0] : path;
+    if (box && Array.isArray(rect) && rect[0] === "R" && rect.length >= 5 &&
+        rect.slice(1, 5).every(Number.isFinite) && !rect[5] && !rect[6]) {
+      const [, x, top, width, height] = rect;
+      if (width <= 0 || height <= 0 || x < box.minX - 0.01 || x + width > box.maxX + 0.01 ||
+          top > box.maxY + 0.01 || top - height < box.minY - 0.01) {
+        findings.push({ gate: "drc", code: "D018", severity: "error", objects: [id],
+          fixHint: "按板框左上角与内缩量重算矩形，检查宽高和坐标方向。",
+          message: `${label} 矩形无效或越出板框，Y 范围 ${top - height}..${top} mil，R 使用左上角坐标` });
+      }
+    }
+    const fill = records.get(JSON.stringify(["POURED", id]))?.body["pourFill"];
+    if (!Array.isArray(fill) || !fill.length) {
+      findings.push({ gate: "drc", code: "D019", severity: Array.isArray(fill) ? "error" : "warning",
+        fixHint: "在客户端重建并回读填充，检查网络与孤岛。",
+        objects: [id], message: `${label} ${Array.isArray(fill) ? "填充为空" : "缺少填充证据"}，需客户端重建铺铜并保存复核` });
+    }
+  }
+  return findings;
+}
+
 function checkPcbDrc(
   pcb: Eprj3PcbGeometry,
   rules: ResolvedDrcRules,
@@ -447,6 +353,7 @@ function checkPcbDrc(
 ): readonly EdaVerifyFinding[] {
   const findings: EdaVerifyFinding[] = [];
   const outlineBox = pcb.outline?.bbox;
+  if (loadedPcb) findings.push(...checkPourEvidence(loadedPcb.mainDoc.activeRecords, outlineBox));
   findings.push(...checkTrackViaClearance(pcb, rules.minClearanceMil));
 
   const flatPads = flattenPads(pcb);
@@ -517,10 +424,11 @@ function checkPcbDrc(
     for (const b of nearbyPads(a.box, Math.max(0.1, rules.minClearanceMil), i)) {
       if (!layersInteract(a.pad.layerId, b.pad.layerId)) continue;
       if (a.pad.netName && b.pad.netName && a.pad.netName === b.pad.netName) continue;
-      // 同封装的细间距 IC/USB-C 焊盘若不重叠则不按常规 6mil 误报；只有重叠（gap <= 0）或跨器件间距不足才报 D004
+      // 客户端 Safe Spacing 同样检查同封装的独立 SMD 焊盘，包括未分配网络的脚。
       const gap = aabbGap(a.box, b.box);
       const isSameComp = a.compRef === b.compRef;
-      if ((isSameComp && gap <= 0.1) || (!isSameComp && gap < rules.minClearanceMil)) {
+      const smdPair = a.pad.layerId === b.pad.layerId && (a.pad.layerId === 1 || a.pad.layerId === 2);
+      if ((isSameComp && gap <= 0.1) || ((!isSameComp || smdPair) && gap < rules.minClearanceMil)) {
         findings.push({
           gate: "drc",
           code: "D004",
@@ -531,7 +439,8 @@ function checkPcbDrc(
           measured: roundCoord(gap, 2),
           threshold: rules.minClearanceMil,
           fixHint: isSameComp
-            ? `同器件 '${a.compRef}' 内部焊盘几何重叠，请核查官方封装焊盘尺寸/旋转角或改用规范立创标准封装`
+            ? gap > 0.1 ? `同器件 '${a.compRef}' 的焊盘间距低于规则，平移或重布无效。核对封装与工艺能力，保留指定的最小间距。`
+              : `同器件 '${a.compRef}' 内部焊盘几何重叠，请核查官方封装焊盘尺寸/旋转角或改用规范立创标准封装`
             : `请拉开器件 '${a.compRef}' 与 '${b.compRef}' 间距至少 ${roundCoord(rules.minClearanceMil - gap + 2, 1)} mil`
         });
       }
@@ -747,14 +656,12 @@ function checkPcbDrc(
       for (const pad of comp.pads) {
         if (pad.holeDiameter !== undefined && pad.holeDiameter > 0) continue;
         const area = pad.width * pad.height;
-        const isThermalPad =
-          (THERMAL_PAD_NUM_RE.test(pad.number) && area >= 2500) ||
-          (area >= 4000 && pad.netName !== undefined && GND_NET_RE.test(pad.netName));
+        const isThermalPad = classifyThermalPad(pad, area);
         if (!isThermalPad) continue;
         const searchRadius = Math.max(pad.width, pad.height) / 2 + 80;
         const hasThermalVia = pcb.vias.some((v) => {
           const sameNet =
-            (pad.netName && v.netName === pad.netName) || GND_NET_RE.test(v.netName);
+            (pad.netName && v.netName === pad.netName) || isGroundNet(v.netName);
           if (!sameNet) return false;
           return Math.hypot(v.center.x - pad.pcbAt.x, v.center.y - pad.pcbAt.y) <= searchRadius;
         });

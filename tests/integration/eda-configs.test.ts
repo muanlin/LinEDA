@@ -16,9 +16,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import test from "node:test";
 import {
   startFromAppConfig,
@@ -28,6 +28,7 @@ import {
 } from "lincode/host";
 import {
   AgentInstructionRegistryKey,
+  AgentRunnerKey,
   CompactionServiceKey,
   CommandRegistryKey,
   ModeServiceKey,
@@ -37,9 +38,10 @@ import {
   TuiLogoKey,
   ModelProviderKey,
   ModelSwitcherKey,
+  ToolExecutorKey,
   ToolRegistryKey
 } from "lincode/sdk";
-import { BAILIAN_SHARED_DEFAULTS } from "../../src/eda/shared/bailian-config.ts";
+import { Eprj3EngineServiceKey } from "../../src/eda/contracts/eda.ts";
 import { resolveLinEdaPackageRoot } from "../../src/eda/shared/package-root.ts";
 import { APP_VERSION } from "../../src/version.ts";
 
@@ -96,6 +98,107 @@ function withTestWebPort(appConfig: AppConfig): AppConfig {
   };
 }
 
+
+test("LinCode 可选能力：内置文件补丁按需装配，工作区信任、工程路径和 Plan 保护仍生效", async () => {
+  ensureDistBuilt();
+  const ws = await mkdtemp(join(tmpdir(), "lineda-framework-"));
+  const cwd = process.cwd();
+  const dump = (...args: string[]) => spawnSync(process.execPath, [
+    "--conditions=lineda-source", resolve(APP_ROOT, "bin/lineda.ts"), "--dump-config", ...args
+  ], {
+    cwd: ws, encoding: "utf8",
+    env: {
+      ...process.env, LINEDA_DEFAULT_PROFILE: "mock", LINCODE_TRUST_STORE_PATH: join(ws, "trust.json"),
+      LINCODE_CREDENTIALS_PATH: join(ws, "no-credentials.json"), BAILIAN_API_KEY: "offline", DEEPSEEK_API_KEY: "offline"
+    }
+  });
+  const start = async (...args: string[]) => {
+    const result = dump(...args);
+    assert.equal(result.status, 0, result.stderr);
+    const { appConfig, workspaceTrusted }: { appConfig: AppConfig; workspaceTrusted: boolean } = JSON.parse(result.stdout);
+    return startFromAppConfig(appConfig, {
+      rootDir: ws, applicationRootDir: APP_ROOT, workspaceStateDir: ".lineda", workspaceTrusted,
+      includeCli: false, silentLogger: true, persistPluginState: false
+    });
+  };
+  const rulesSeen = async (runtime: Awaited<ReturnType<typeof start>>) => {
+    const mock = runtime.getService(ModelProviderKey);
+    assert.equal(mock.name, "mock");
+    await runtime.getService(AgentRunnerKey).runTurn("只验证规则注入");
+    assert.ok("recordedRequests" in mock);
+    return JSON.stringify(mock.recordedRequests);
+  };
+  try {
+    process.chdir(ws);
+    await mkdir(".lineda");
+    await writeFile(".lineda/config.json", JSON.stringify({ plugins: [
+      { id: "tool-calculator", enabled: true }, { id: "agent-loop", config: { inheritLinCodeRules: true } }
+    ] }));
+    await writeFile("AGENTS.md", "ROOT_RULE_MARK");
+    await mkdir(".lincode/rules", { recursive: true });
+    await writeFile(".lincode/rules/demo.md", "LINCODE_RULE_MARK");
+    assert.notEqual(dump("--framework-files", "--patch", "other.json").status, 0);
+    const runtime = await start("--framework-files", "--no-trust-workspace");
+    try {
+      const registry = runtime.getService(ToolRegistryKey);
+      for (const name of ["eda_project_copy", "copy_file", "move_file", "create_directory"]) assert.ok(registry.get(name), name);
+      for (const name of ["calculator", "write_file", "edit_file", "run_command", "delete_path"]) assert.equal(registry.get(name), undefined, name);
+      const execute = (name: string, args: Record<string, unknown>) => runtime.getService(ToolExecutorKey).execute({
+        id: "framework-" + name, name, rawArguments: JSON.stringify(args)
+      });
+      const dirs = await execute("create_directory", { paths: ["incoming", "copies"] });
+      assert.ok(dirs.ok, dirs.output);
+      await writeFile("incoming/a.txt", "sample");
+      await writeFile("b.txt", "file");
+      const items = [{ path: "incoming", targetPath: "copies/folder" }, { path: "b.txt", targetPath: "copies/b.txt" }];
+      const copied = await execute("copy_file", { items });
+      assert.ok(copied.ok, copied.output);
+      assert.equal(await readFile("copies/folder/a.txt", "utf8"), "sample");
+      assert.equal(await readFile("copies/b.txt", "utf8"), "file");
+      assert.equal((await execute("create_directory", { paths: ["okay", "output/blocked"] })).ok, false);
+      assert.equal(existsSync("okay"), false);
+      await writeFile("incoming/board.eprj3", "{}");
+      assert.equal((await execute("copy_file", { path: "incoming", targetPath: "blocked" })).ok, false);
+      assert.equal(existsSync("blocked"), false);
+      await runtime.getService(ModeServiceKey).setMode("plan");
+      assert.equal((await execute("create_directory", { paths: ["plan-test"] })).ok, false);
+      assert.doesNotMatch(await rulesSeen(runtime), /LINCODE_RULE_MARK/);
+    } finally {
+      await runtime.shutdown();
+    }
+
+    // 普通工作区配置可选用内置插件和规则，不能自行启用受保护的写入插件。
+    const trusted = await start("--trust-workspace");
+    try {
+      assert.ok(trusted.getService(ToolRegistryKey).get("calculator"));
+      assert.equal(trusted.getService(ToolRegistryKey).get("copy_file"), undefined);
+      const prompt = await rulesSeen(trusted);
+      assert.match(prompt, /ROOT_RULE_MARK/);
+      assert.match(prompt, /LINCODE_RULE_MARK/);
+    } finally {
+      await trusted.shutdown();
+    }
+
+    await writeFile("custom.json", JSON.stringify({ plugins: [
+      { id: "tool-calculator", enabled: false }, { id: "agent-loop", config: { workspaceRules: false } }
+    ] }));
+    const custom = await start("--trust-workspace", "--patch", "custom.json");
+    try {
+      assert.equal(custom.getService(ToolRegistryKey).get("calculator"), undefined);
+      const prompt = await rulesSeen(custom);
+      assert.doesNotMatch(prompt, /ROOT_RULE_MARK|LINCODE_RULE_MARK/);
+      assert.match(prompt, /eda_workflow_stage/);
+    } finally {
+      await custom.shutdown();
+    }
+    await writeFile(".lineda/config.json", JSON.stringify({ plugins: [{ id: "tool-files-write", enabled: true }] }));
+    assert.match(dump("--trust-workspace").stderr, /受保护插件.*tool-files-write/);
+  } finally {
+    process.chdir(cwd);
+    await rm(ws, { recursive: true, force: true });
+  }
+});
+
 for (const expectation of EXPECTATIONS) {
   test(`正式配置: ${expectation.file} 独立宿主装配与默认值`, async () => {
     ensureDistBuilt();
@@ -112,8 +215,10 @@ for (const expectation of EXPECTATIONS) {
     if (apiKeyEnvName !== undefined) {
       process.env[apiKeyEnvName] = prevApiKey ?? "offline-assembly-placeholder";
     }
+    const originalCwd = process.cwd();
     let runtime: Awaited<ReturnType<typeof startFromAppConfig>> | undefined;
     try {
+      process.chdir(ws);
       const { appConfig } = await resolveBootstrapAppConfig({
         configPath: resolve(APP_ROOT, "configs", expectation.file),
         workspaceDir: ws,
@@ -125,8 +230,7 @@ for (const expectation of EXPECTATIONS) {
         assert.ok(model, "百炼配置缺少 model-bailian");
         const modelConfig = model.config as Record<string, unknown>;
         const profile = expectation.file.includes("bailian-pro") ? "pro" : "flash";
-        const expectedModel = BAILIAN_SHARED_DEFAULTS.profiles[profile];
-        assert.deepEqual(modelConfig, { profile });
+        assert.deepEqual(modelConfig, profile === "pro" ? { profile, enableThinking: false, temperature: 0.3, compactTools: true, reasoningEffort: "low" } : { profile });
         assert.equal(model.packageName, "lineda");
         assert.equal(model.subpath, "./plugins/model-bailian");
       }
@@ -160,7 +264,7 @@ for (const expectation of EXPECTATIONS) {
       if (isBailianConfig) {
         const provider = runtime.getService(ModelProviderKey);
         assert.equal(provider.name, `阿里云百炼:${expectation.file.includes("bailian-pro") ? "deepseek-v4-pro-0813" : "deepseek-v4.1-flash-1017"}`);
-        assert.equal(provider.thinkingLevel, "enabled");
+        assert.equal(provider.thinkingLevel, expectation.file.includes("bailian-pro") ? "disabled" : "enabled");
         assert.equal(provider.contextWindow, 1_000_000);
         assert.equal(provider.maxOutputTokens, 384_000);
         const switcher = runtime.getService(ModelSwitcherKey);
@@ -187,7 +291,13 @@ for (const expectation of EXPECTATIONS) {
         assert.ok(coloredLogo.includes(";48;5;238m"));
       }
 
+      const manager = appConfig.plugins.find((p) => p.id === "session-manager");
+      if (expectation.file !== "eda-benchmark.yaml") {
+        assert.equal((manager?.config as Record<string, unknown>)["exportDir"], ".lineda/exports");
+      }
       const toolRegistry = runtime.getService(ToolRegistryKey);
+      assert.ok(toolRegistry.get("web_search")?.parameters.properties["maxResults"]);
+      assert.ok(toolRegistry.get("web_fetch"));
       assert.ok(toolRegistry.get("eda_project_retry_publish"));
       for (const name of ["eda_project_patch", "eda_skill_run", "run_command", "write_file", "edit_file"]) {
         assert.equal(toolRegistry.get(name), undefined, `${expectation.file} 不应注册绕开客户端的 ${name}`);
@@ -214,6 +324,32 @@ for (const expectation of EXPECTATIONS) {
 
       // 产品默认 Build 模式：只读放行、写入工具自动放行（auto-safe/allow-all）
       const policy = runtime.getService(PolicyServiceKey);
+      for (const name of ["read_tool_output", "discover_tools"]) {
+        assert.equal((await policy.evaluate(name, {})).decision, "allow", name);
+      }
+      if (expectation.file.includes("bailian-pro")) {
+        // 结果超过上下文的单工具限额时，必须在投影前生成可回取的引用。
+        const executor = runtime.getService(ToolExecutorKey);
+        // LinCode 1.5 按行编号并限制单行长度，使用多行覆盖整段输出截断。
+        const lines = Array.from({ length: 18 }, () => "x".repeat(1000));
+        const offset = lines.slice(0, 9).map((line, i) => `${i + 1}\t${line}\n`).join("").length + "10\t".length;
+        lines[9] = "middle" + lines[9];
+        await writeFile(join(ws, "long.txt"), lines.join("\n"));
+        const result = await executor.execute({ id: "long", name: "read_file", rawArguments: '{"path":"long.txt"}' });
+        assert.ok(result.outputReference);
+        assert.ok(result.output.includes(result.outputReference));
+        assert.doesNotMatch(result.output, /middle/);
+        const chunk = await executor.execute({
+          id: "chunk", name: "read_tool_output",
+          rawArguments: JSON.stringify({ reference: result.outputReference, offset, length: 6 })
+        });
+        assert.ok(chunk.ok);
+        assert.match(chunk.output, /middle$/);
+        await writeFile(join(ws, "image.png"), Buffer.from([137, 80, 78, 71, 0, 1]));
+        const binary = await executor.execute({ id: "binary", name: "read_file", rawArguments: '{"path":"image.png"}' });
+        assert.equal(binary.ok, false);
+        assert.match(binary.output, /无法按文本读取/);
+      }
       const readDecision = await policy.evaluate("eda_project_inspect", { projectDir: "demo" });
       assert.equal(readDecision.decision, "allow");
       const writeDecision = await policy.evaluate("eda_project_build", {
@@ -222,6 +358,70 @@ for (const expectation of EXPECTATIONS) {
       });
       assert.equal(writeDecision.decision, "allow", "产品默认 build 模式应放行写入（auto-safe/allow-all）");
       assert.equal((await policy.evaluate("eda_project_retry_publish", { stageDir: ".lineda-build-Abc123" })).decision, "allow");
+
+      const copyArgs = { projectDir: "output/original", targetDir: "output/retest" };
+      assert.equal((await policy.evaluate("eda_project_copy", copyArgs)).decision, "allow");
+      assert.ok(toolRegistry.get("eda_project_copy"), "安装运行时后，应用还须注册工程复制工具");
+      if (expectation.file !== "eda-benchmark.yaml") {
+        assert.ok(toolRegistry.get("file_info"));
+        assert.ok(toolRegistry.get("compare_files"));
+      }
+      for (const tool of ["copy_file", "move_file", "create_directory"]) {
+        assert.equal(toolRegistry.get(tool), undefined, "工程复制不能顺带开放通用文件写入");
+      }
+
+      if (expectation.file === "eda-bailian-pro-tui.yaml") {
+        const executor = runtime.getService(ToolExecutorKey);
+        const execute = (name: string, args: Record<string, unknown>) => executor.execute({
+          id: "cfg-copy-" + name, name, rawArguments: JSON.stringify(args)
+        });
+        for (const query of ["eda_project_copy", "复制", "复制 文件 目录 copy", "project copy backup duplicate", "复制工程 副本 备份"]) {
+          const discovered = await execute("discover_tools", { query });
+          assert.ok(discovered.ok);
+          const hits: readonly { name: string }[] = JSON.parse(discovered.output);
+          assert.ok(hits.some((hit) => hit.name === "eda_project_copy"), query);
+        }
+
+        const engine = runtime.getService(Eprj3EngineServiceKey);
+        const spec: unknown = JSON.parse(await readFile(resolve(APP_ROOT, "examples/08-typec-ldo-benchmark/design.spec.json"), "utf8"));
+        const original = await engine.buildDesign(spec, { projectDir: copyArgs.projectDir, mode: "offline" });
+        assert.ok(original.ok && original.written, "构造可读的离线工程");
+        const snapshot = async (dir: string) => {
+          const files = (await readdir(dir, { recursive: true, withFileTypes: true })).filter((entry) => entry.isFile());
+          return new Map(await Promise.all(files.map(async ({ parentPath, name }) => {
+            const absolute = join(parentPath, name);
+            return [relative(dir, absolute), await readFile(absolute)] as const;
+          })));
+        };
+        const before = await snapshot(original.projectDir);
+        const copied = await execute("eda_project_copy", copyArgs);
+        assert.ok(copied.ok, copied.output);
+        const target = join(ws, copyArgs.targetDir);
+        const copyResult: { ok: boolean; projectDir: string } = JSON.parse(copied.output);
+        assert.equal(copyResult.ok, true);
+        assert.equal(await realpath(copyResult.projectDir), await realpath(target));
+        assert.deepEqual(await snapshot(target), before);
+        assert.ok(existsSync(join(target, ".lineda-offline-draft.json")), "副本不能丢失离线草稿护栏");
+        assert.equal((await engine.inspectProject(copyArgs.targetDir)).projectName, (await engine.inspectProject(copyArgs.projectDir)).projectName);
+
+        for (const targetDir of [copyArgs.targetDir, "outside-copy", "output/original/subfolder", "../escaped-copy"]) {
+          const rejected = await execute("eda_project_copy", { ...copyArgs, targetDir });
+          assert.ok(!rejected.ok, "不应接受副本目标 " + targetDir);
+        }
+        assert.deepEqual(await snapshot(original.projectDir), before);
+        assert.deepEqual(await snapshot(target), before);
+
+        const empty = join(ws, "output/empty-manifest");
+        await mkdir(empty);
+        await writeFile(join(empty, "empty.eprj3"), "{}");
+        const invalidProject = await execute("eda_project_copy", {
+          projectDir: "output/empty-manifest", targetDir: "output/empty-copy"
+        });
+        assert.ok(!invalidProject.ok, "只有索引没有工程图纸的目录不应当作工程复制");
+        assert.ok(!existsSync(join(ws, "output/empty-copy")));
+        assert.ok(!(await readdir(join(ws, "output"))).some((name) => name.startsWith(".lineda-copy-")));
+      }
+
       // Plan 门禁回归：切回 Plan 后写入工具必须拒绝
       const modeService = runtime.getService(ModeServiceKey);
       await modeService.setMode("plan");
@@ -230,6 +430,7 @@ for (const expectation of EXPECTATIONS) {
         design: { projectName: "x" }
       });
       assert.equal(planWrite.decision, "deny");
+      assert.equal((await policy.evaluate("eda_project_copy", copyArgs)).decision, "deny");
       assert.equal((await policy.evaluate("eda_project_retry_publish", { stageDir: ".lineda-build-Abc123" })).decision, "deny");
       await modeService.setMode(expectation.mode);
 
@@ -247,6 +448,7 @@ for (const expectation of EXPECTATIONS) {
       );
       assert.ok(edaInstructions.length < 2000, "全局 EDA 指令应保持精简，具体规范按需读取");
       assert.match(edaInstructions, /question 工具/);
+      assert.match(edaInstructions, /eda_project_copy\(projectDir=.*targetDir=/);
       assert.match(edaInstructions, /output\/<工程名>/);
       assert.match(edaInstructions, /未经用户明确授权不得覆盖/);
       assert.match(edaInstructions, /convergence-stop/);
@@ -289,18 +491,25 @@ for (const expectation of EXPECTATIONS) {
         }));
         const pressure = compaction.evaluatePressure(history, "cfg-pressure");
         assert.equal(pressure.maxContextTokens, 262_144);
-        assert.ok(pressure.needsCompaction, "Pro profile 应在约 118K tokens 的运行预算前压缩");
+        assert.ok(pressure.needsCompaction, "Pro profile 应在约 39K tokens 触发压缩");
         const compactionConfig = appConfig.plugins.find((plugin) => plugin.id === "compaction-basic")?.config as
           | Record<string, unknown>
           | undefined;
-        assert.equal(compactionConfig?.["thresholdRatio"], 0.45);
-        assert.equal(compactionConfig?.["preserveRecentGroups"], 6);
+        const loop = appConfig.plugins.find((plugin) => plugin.id === "agent-loop")?.config as Record<string, unknown>;
+        assert.equal(loop["budgetRunwaySteps"], 16);
+        assert.equal(compactionConfig?.["thresholdRatio"], 0.15);
+        assert.equal(compactionConfig?.["preserveRecentGroups"], 3);
       } else {
         assert.equal(hasDeepSeekOverlay, false, "其他模型 profile 不应注入 V4 Pro 专用提示");
       }
 
       if (runtime.hasService(CommandRegistryKey)) {
         const commands = runtime.getService(CommandRegistryKey);
+        if (expectation.file === "eda-mock-tui.yaml") {
+          await commands.executeWithResult("/export md", ws, { info() {}, warn() {}, error: assert.fail, raw() {} });
+          assert.ok(existsSync(join(ws, ".lineda", "exports", "default.md")));
+          assert.equal(existsSync(join(ws, "output", "sessions")), false);
+        }
         const newBoard = await commands.executeWithResult("/eda-new 设计一个 5V 转 3.3V 电源", ws, {
           info() {}, warn() {}, error() {}, raw() {}
         });
@@ -310,6 +519,7 @@ for (const expectation of EXPECTATIONS) {
       assert.match(edaInstructions, /不要向用户逐段输出内部推演/);
     } finally {
       await runtime?.shutdown();
+      process.chdir(originalCwd);
       await rm(ws, { recursive: true, force: true });
       if (apiKeyEnvName !== undefined) {
         if (prevApiKey === undefined) delete process.env[apiKeyEnvName];

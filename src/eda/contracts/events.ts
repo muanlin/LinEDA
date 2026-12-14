@@ -15,7 +15,7 @@ export interface EdaEventMap {
   "eda:project:changed": {
     projectDir: string;
     projectName: string;
-    action: "build" | "patch";
+    action: "build" | "copy" | "patch";
     modifiedFiles: readonly string[];
   };
   "eda:cli:session:opened": {

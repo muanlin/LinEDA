@@ -13,9 +13,15 @@ import type {
   DesignComponentSpec,
   DesignPadSpec,
   DesignPcbPlaceSpec,
+  Eprj3PcbGeometry,
+  Eprj3PlanReport,
   DesignSpec
 } from "../contracts/eda.ts";
-import { footprintPadToPcb, mmToMil, normalizeAngleDeg, pcbPoint, roundCoord } from "../eprj3/units.ts";
+import { isGroundNet } from "../shared/pcb-geometry.ts";
+import { runLocalDrcGate } from "../verify/local-drc.ts";
+import { projectCopper } from "./route-readback.ts";
+import { autoRoutePcbGeometry, VIA_DIAMETER_MIL, type AutoRoutePcbOptions } from "./auto-route.ts";
+import { asPcbMil, footprintPadToPcb, mmToMil, normalizeAngleDeg, padBounds, pcbPoint, roundCoord } from "../eprj3/units.ts";
 import { resolveFootprintPads } from "./presets.ts";
 
 interface LocalFootprintBox {
@@ -59,7 +65,6 @@ const OUTPUT_NET_RE = /^(vout|\+?5v|\+?3v3|\+?3\.3v|v_?out|vout_[a-z0-9]+)$/i;
 const SW_NET_RE = /^(sw|lx|ph|switch|sw_[a-z0-9]+)$/i;
 const BOOT_NET_RE = /^(boot|bst|btst|boot_[a-z0-9]+)$/i;
 const SENSITIVE_NET_RE = /^(fb|comp|vref|vsense|rt|freq|ss|en|pg|p_?good|fb_[a-z0-9]+)$/i;
-const GND_NET_RE = /^(a|p|d)?gnd(\d*|_.*)?$|^vss(\d*|_.*)?$/i;
 const BATTERY_NET_RE = /^(bat|vbat|vbatt|batt|battery|cell)(\d*|_.*)?$/i;
 const CONNECTOR_HINT_RE = /usb|conn|header|hdr|jack|socket|terminal|jst|wafer|pinheader|\bph\d|\bxh\d|\bsm\d/i;
 
@@ -75,37 +80,50 @@ export function isConnectorComponent(comp: DesignComponentSpec): boolean {
   return CONNECTOR_HINT_RE.test(descriptor);
 }
 
+/** 已对照工程封装与 3D 图的卧贴插座。PCB 回读没有料号，须匹配完整封装名及本地焊脚排方向。 */
+export function connectorMouth(part: {
+  readonly footprint: string;
+  readonly lcsc?: string | undefined;
+  readonly customPads?: readonly Pick<DesignPadSpec, "number" | "y">[] | undefined;
+}): 90 | 270 | undefined {
+  const pads = part.customPads ?? [];
+  const matches = (id: string, name: string) => (!part.lcsc || part.lcsc === id) && part.footprint === name;
+  if (matches("C47647", "CONN-SMD_2P-P2.00_PH2.0-SPWB") && pads.length === 4 &&
+      ["1", "2"].every((n) => pads.some((p) => p.number === n && p.y < 0)) &&
+      ["3", "4"].every((n) => pads.some((p) => p.number === n && p.y > 0))) return 90;
+  const usb = matches("C165948", "USB-C_SMD-TYPE-C-31-M-12_1");
+  const xh = matches("C2830182", "CONN-SMD_2P-P2.54-H");
+  if (!usb && !xh) return undefined;
+  const contacts = pads.filter((p) => usb ? /^[AB]\d/i.test(p.number) : /^[12]$/.test(p.number));
+  return contacts.length === (usb ? 12 : 2) && contacts.every((p) => p.y > 0) && pads.some((p) => p.y < 0) ? 270 : undefined;
+}
+
+/** 用插口方向所指板边与对边的距离判断是否反插，角落允许任一相邻板边。 */
+export function reversedMouth(mouth: number, angle: number, x: number, y: number, board: BoundingBox2D): boolean {
+  const heading = normalizeAngleDeg(mouth + angle);
+  const dx = x - (board.minX + board.maxX) / 2;
+  const dy = y - (board.minY + board.maxY) / 2;
+  if (heading === 0 || heading === 180) return heading === 0 ? dx < 0 : dx > 0;
+  if (heading === 90 || heading === 270) return heading === 90 ? dy < 0 : dy > 0;
+  return false;
+}
+
 function getNetWeight(netName: string): number {
   if (SW_NET_RE.test(netName)) return 14;
   if (BOOT_NET_RE.test(netName)) return 12;
   if (SENSITIVE_NET_RE.test(netName)) return 9;
-  if (GND_NET_RE.test(netName)) return 0.35;
+  if (isGroundNet(netName)) return 0.35;
   if (INPUT_NET_RE.test(netName) || OUTPUT_NET_RE.test(netName)) return 5.5;
   return 6.5;
 }
 
-function rotateLocalPoint(
-  lx: number,
-  ly: number,
-  angleDeg: number
-): { readonly x: number; readonly y: number } {
-  const rad = (normalizeAngleDeg(angleDeg) * Math.PI) / 180;
-  const cos = Math.cos(rad);
-  const sin = Math.sin(rad);
-  return {
-    x: lx * cos - ly * sin,
-    y: lx * sin + ly * cos
-  };
-}
-
-function computeLocalFootprintBox(
+export function computeLocalFootprintBox(
   comp: DesignComponentSpec,
   pads: readonly DesignPadSpec[],
   angle = 0,
-  layerId = 1
+  layerId = 1,
+  reserveSpace = true
 ): LocalFootprintBox {
-  const normAngle = normalizeAngleDeg(angle);
-  const swapWH = normAngle === 90 || normAngle === 270;
   let minX = Number.POSITIVE_INFINITY;
   let minY = Number.POSITIVE_INFINITY;
   let maxX = Number.NEGATIVE_INFINITY;
@@ -114,27 +132,20 @@ function computeLocalFootprintBox(
 
   for (const pad of pads) {
     const abs = footprintPadToPcb(zero, pcbPoint(pad.x, pad.y), angle, layerId);
-    const hw = (swapWH ? pad.height : pad.width) / 2;
-    const hh = (swapWH ? pad.width : pad.height) / 2;
-    if (abs.x - hw < minX) minX = abs.x - hw;
-    if (abs.x + hw > maxX) maxX = abs.x + hw;
-    if (abs.y - hh < minY) minY = abs.y - hh;
-    if (abs.y + hh > maxY) maxY = abs.y + hh;
+    const box = padBounds(abs, pad.width, pad.height, angle + (pad.padAngleDeg ?? 0));
+    minX = Math.min(minX, box.minX);
+    minY = Math.min(minY, box.minY);
+    maxX = Math.max(maxX, box.maxX);
+    maxY = Math.max(maxY, box.maxY);
   }
 
   // 合并来自官方库封装几何的真实外框 footprintBBox（彻底避免大螺钉端子/功率电感压丝印）
   const fb: BoundingBox2D | undefined = comp.footprintBBox;
   if (fb) {
-    const corners = [
-      rotateLocalPoint(fb.minX, fb.minY, angle),
-      rotateLocalPoint(fb.maxX, fb.minY, angle),
-      rotateLocalPoint(fb.maxX, fb.maxY, angle),
-      rotateLocalPoint(fb.minX, fb.maxY, angle)
-    ];
-    for (const c of corners) {
-      const cx = layerId === 2 ? -c.x : c.x;
-      if (cx < minX) minX = cx;
-      if (cx > maxX) maxX = cx;
+    for (const x of [fb.minX, fb.maxX]) for (const y of [fb.minY, fb.maxY]) {
+      const c = footprintPadToPcb(zero, pcbPoint(x, y), angle, layerId);
+      minX = Math.min(minX, c.x);
+      maxX = Math.max(maxX, c.x);
       if (c.y < minY) minY = c.y;
       if (c.y > maxY) maxY = c.y;
     }
@@ -145,7 +156,7 @@ function computeLocalFootprintBox(
   }
 
   // 焊盘/封装外框外追加丝印与装配安全余量
-  const bodyPad = fb ? 12 : 18;
+  const bodyPad = reserveSpace ? (fb ? 12 : 18) : 0;
   return {
     minX: roundCoord(minX - bodyPad, 2),
     minY: roundCoord(minY - bodyPad, 2),
@@ -225,6 +236,84 @@ type FunctionalRole =
   | "indicator"
   | "other";
 
+/** 仅在实际回读的空板上为拥堵焊盘让出通道。保持机械件不动，每个候选独立试布。 */
+export function findPlacementRepair(
+  pcb: Eprj3PcbGeometry, spec: DesignSpec, movable: readonly string[], failed: readonly string[],
+  rules: AutoRoutePcbOptions, signal?: AbortSignal
+) {
+  const cfg = spec.pcb?.autoPlace;
+  const outline = pcb.outline;
+  if (typeof cfg !== "object" || !cfg.trialRoute || !movable.length || !outline || pcb.hasBottomLayerComponents ||
+      pcb.hasPours || pcb.tracks.length || pcb.vias.length || (spec.board.layers ?? 2) !== 2 ||
+      outline.polygon.length !== 4 || outline.polygon.some(({ x, y }) =>
+        ![outline.bbox.minX, outline.bbox.maxX].includes(x) || ![outline.bbox.minY, outline.bbox.maxY].includes(y))) return;
+  if (pcb.components.length !== spec.components.length) return;
+  const specs = new Map(spec.components.map((c) => [c.ref, c]));
+  const placements = new Map(spec.pcb?.place.map((p) => [p.ref, p]));
+  const restricted = new Set([
+    ...(spec.pcb?.edgeAccess ?? []).map((p) => p.ref),
+    ...(cfg.proximity ?? []).flatMap((p) => [p.ref, p.nearRef])
+  ]);
+  const boxes = new Map<string, BoundingBox2D>();
+  for (const c of pcb.components) {
+    const part = specs.get(c.designator), p = placements.get(c.designator);
+    if (!part || !p || Math.hypot(p.xMil - c.origin.x, p.yMil - c.origin.y) > 0.05 ||
+        normalizeAngleDeg(p.angle ?? 0) !== normalizeAngleDeg(c.angle)) return;
+    const box = rectFor(c.origin.x, c.origin.y, computeLocalFootprintBox(part, part.customPads ?? [], c.angle, c.layerId, false));
+    boxes.set(c.designator, {
+      minX: Math.min(box.minX, c.bbox.minX), maxX: Math.max(box.maxX, c.bbox.maxX),
+      minY: Math.min(box.minY, c.bbox.minY), maxY: Math.max(box.maxY, c.bbox.maxY)
+    });
+  }
+  const involved = pcb.components.filter((c) => c.pads.some((p) => p.netName && failed.includes(p.netName)));
+  const anchored = involved.filter((c) => c.locked || !movable.includes(c.designator) ||
+    placements.get(c.designator)?.locked || isConnectorComponent(specs.get(c.designator)!) ||
+    pcb.slots?.some((s) => s.id.startsWith(c.recordId + ":")));
+  const pairs = anchored.flatMap((anchor) => involved.filter((c) =>
+    !anchored.includes(c) && !restricted.has(c.designator) &&
+    c.pads.some((p) => p.netName && failed.includes(p.netName) && anchor.pads.some((q) => q.netName === p.netName))
+  ).map((part) => {
+    const a = boxes.get(anchor.designator)!, b = boxes.get(part.designator)!;
+    const dx = Math.max(a.minX - b.maxX, b.minX - a.maxX, 0);
+    const dy = Math.max(a.minY - b.maxY, b.minY - a.maxY, 0);
+    return { part, box: b, distance: Math.hypot(dx, dy), horizontal: dx >= dy,
+      direction: dx >= dy ? Math.sign(part.origin.x - anchor.origin.x) : Math.sign(part.origin.y - anchor.origin.y) };
+  })).sort((a, b) => a.distance - b.distance);
+  const margin = Math.max(14, cfg.marginMil ?? 14), gap = Math.max(10, cfg.clearanceMil ?? 10);
+  const edge = outline.bbox;
+  const tried = new Set<string>();
+  // 以一至两个过孔外径为让位目标，向上对齐到 5 mil 网格。
+  const pitch = Math.ceil((rules.viaDiameterMil ?? VIA_DIAMETER_MIL) / 5) * 5;
+  for (const step of [pitch, 2 * pitch]) for (const { part, box, horizontal, direction } of pairs) {
+    if (!direction) continue;
+    const dx = horizontal ? step * direction : 0, dy = horizontal ? 0 : step * direction;
+    const shifted = { minX: box.minX + dx, minY: box.minY + dy, maxX: box.maxX + dx, maxY: box.maxY + dy };
+    if (!rectInsideUsable(shifted, edge.minX + margin, edge.minY + margin, edge.maxX - margin, edge.maxY - margin) ||
+        pcb.components.some((c) => c !== part && rectsOverlapWithGap(shifted, boxes.get(c.designator)!, gap)) ||
+        pcb.slots?.some((s) => rectsOverlapWithGap(shifted, s.bbox, gap))) continue;
+    const key = JSON.stringify([part.designator, dx, dy]);
+    if (tried.has(key)) continue;
+    if (tried.size === 3) return;
+    tried.add(key);
+    signal?.throwIfAborted();
+    const origin = pcbPoint(part.origin.x + dx, part.origin.y + dy);
+    const candidate = { ...pcb, components: pcb.components.map((c) => c !== part ? c : {
+      ...part, origin, bbox: shifted, pads: part.pads.map((p) => ({ ...p, pcbAt: pcbPoint(p.pcbAt.x + dx, p.pcbAt.y + dy) }))
+    }) };
+    const route = autoRoutePcbGeometry(candidate, rules);
+    if (!route.ok) continue;
+    const projected = projectCopper(candidate, [
+      ...route.tracks.map((t) => ({ op: "add_track" as const, ...t })),
+      ...route.vias.map((v) => ({ op: "add_via" as const, ...v }))
+    ]);
+    const findings = runLocalDrcGate({ projectName: spec.projectName, projectDir: "", sheets: [], pcbs: [projected] },
+      { checkRouted: true, minClearanceMil: rules.clearanceMil });
+    if (!findings.some((f) => f.severity === "error")) {
+      return { op: "move_component" as const, ref: part.designator, xMil: origin.x, yMil: origin.y };
+    }
+  }
+}
+
 function classifyComponentRole(
   comp: DesignComponentSpec,
   netsByRef: ReadonlyMap<string, ReadonlySet<string>>
@@ -292,11 +381,17 @@ function anchorRoleOrder(role: FunctionalRole): number {
 /**
  * 若 `spec.pcb?.autoPlace` 为真或配置对象，基于真实网络连接图与功能分区生成短走线、零重叠、不越框的 PCB 坐标。
  */
-export function autoPlacePcb(spec: DesignSpec): DesignSpec {
+export function autoPlacePcb(
+  spec: DesignSpec,
+  trials?: NonNullable<Eprj3PlanReport["placementTrials"]>[number][]
+): DesignSpec {
   const autoPlaceCfg = spec.pcb?.autoPlace;
   if (!spec.pcb || !autoPlaceCfg) {
     return spec;
   }
+  const trialRoute = typeof autoPlaceCfg === "object" && autoPlaceCfg.trialRoute === true &&
+    !!autoPlaceCfg.trackRules?.length && !!autoPlaceCfg.routeClearanceMil &&
+    (spec.board.layers ?? 2) === 2 && !spec.pcb.tracks?.length && !spec.pcb.vias?.length;
   const proximity = typeof autoPlaceCfg === "object" ? autoPlaceCfg.proximity ?? [] : [];
 
   const requestedMargin =
@@ -348,6 +443,42 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
     roleByRef.set(c.ref, classifyComponentRole(c, netsByRef));
   }
 
+  // 功能组只提供软约束。优先把同组电源旁路电容的非地端对准 IC 的真实供电脚。
+  const groupOf = new Map(spec.sch.autoPlaceGroups?.flatMap((refs, i) => refs.map((ref) => [ref, i] as const)));
+  // 独立发光区只识别 LED 经限流电阻接开关管的支路，不移动充电 IC 的状态灯。
+  const emitters = new Set<string>();
+  const lightStage = new Set<string>();
+  const pairs = Object.values(spec.nets).filter((pins) => pins.length === 2)
+    .map((pins) => pins.map((pin) => pin.split(".")[0]!));
+  for (const c of spec.components) {
+    if (!/LED/i.test(c.footprint + " " + c.symbol) || !/^(D|LED)\d/i.test(c.ref)) continue;
+    for (const pair of pairs) {
+      if (!pair.includes(c.ref)) continue;
+      const resistor = pair.find((ref) => /^R\d/i.test(ref));
+      if (!resistor) continue;
+      const driver = pairs.find((p) => p.includes(resistor) && p.some((ref) => /^Q\d/i.test(ref)))?.find((ref) => /^Q\d/i.test(ref));
+      if (!driver) continue;
+      emitters.add(c.ref);
+      for (const ref of [c.ref, resistor, driver]) {
+        lightStage.add(ref);
+        groupOf.set(ref, -1);
+      }
+    }
+  }
+  const bypass = new Map<string, { ref: string; pin: string; net: string }>();
+  for (const refs of spec.sch.autoPlaceGroups ?? []) {
+    for (const ref of refs) {
+      const nets = netsByRef.get(ref);
+      if (!/^C\d/i.test(ref) || nets?.size !== 2 || ![...nets].some(isGroundNet)) continue;
+      const net = [...nets].find((n) => !isGroundNet(n));
+      if (!net) continue;
+      const supplies = refs.flatMap((peer) => roleByRef.get(peer) !== "main_ic" ? [] :
+        (compByRef.get(peer)?.customPins ?? []).filter((p) =>
+          /^(?:VCC|VDD|VIN|AVDD|DVDD|PVIN)$/i.test(p.name?.trim() ?? "") &&
+          padNetMap.get(`${peer}.${p.number}`) === net).map((p) => ({ ref: peer, pin: p.number, net })));
+      if (supplies.length === 1) bypass.set(ref, supplies[0]!);
+    }
+  }
   const fixedPlaces: DesignPcbPlaceSpec[] = [];
   const fixedRefs = new Set<string>();
   for (const p of existingPlaces) {
@@ -358,7 +489,7 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
   }
 
   const unplacedAll = spec.components.filter((c) => !fixedRefs.has(c.ref));
-  if (unplacedAll.length === 0) {
+  if (unplacedAll.length === 0 && !trialRoute) {
     return spec;
   }
 
@@ -384,20 +515,82 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
     return total;
   };
 
-  // 梯度尝试（由宽裕走线通道逐步收紧至紧凑极限，确保总能零重叠、不越板框放下）
-  const attempts: readonly (readonly [number, number])[] = [
-    [requestedMargin, requestedClearance],
-    [Math.min(requestedMargin, 48), Math.min(requestedClearance, 36)],
-    [Math.min(requestedMargin, 34), Math.min(requestedClearance, 26)],
-    [Math.min(requestedMargin, 22), Math.min(requestedClearance, 18)],
-    [Math.min(requestedMargin, 16), Math.min(requestedClearance, 14)],
-    [14, 10]
-  ];
-
+  // 只收紧默认布局留白，用户显式指定的最小边距和间距不能放宽。
+  const minMargin = typeof autoPlaceCfg === "object" ? Math.max(14, autoPlaceCfg.marginMil ?? 14) : 14;
+  const minGap = typeof autoPlaceCfg === "object" ? autoPlaceCfg.clearanceMil ?? 10 : 10;
+  const rotateIc = trialRoute && unplacedAll.some((part) =>
+    roleByRef.get(part.ref) === "main_ic" && existingByRef.get(part.ref)?.angle === undefined);
+  const attempts = [
+    [requestedMargin, requestedClearance, 0],
+    [requestedMargin, requestedClearance, 90],
+    [48, 36, 0], [34, 26, 0], [22, 18, 0], [16, 14, 0], [14, 10, 0],
+    [requestedMargin, requestedClearance, 180]
+  ] as const;
   let bestPlacements: DesignPcbPlaceSpec[] | undefined;
   let bestProximityDeficit = Number.POSITIVE_INFINITY;
+  let bestRoute: { errors: number; missing: number; vias: number; length: number } | undefined;
+  let trialCount = 0;
+  const tried = new Set<string>();
 
-  for (const [margin, gap] of attempts) {
+  // 试布与实际布线共用 A*。试算几何只存在于内存，绝不把候选铜线写入设计。
+  const evaluate = (placements: ReadonlyMap<string, PlacedState>) => {
+    const board: Eprj3PcbGeometry = {
+      pcbName: spec.projectName, relPath: "", warnings: [], tracks: [], vias: [],
+      hasBottomLayerComponents: fixedPlaces.some((item) => item.layer === "bottom"),
+      outline: { recordId: "outline", widthMil: boardW, heightMil: boardH, polygon: [],
+        bbox: { minX: boardMinX, minY: boardMinY, maxX: boardMaxX, maxY: boardMaxY } },
+      components: spec.components.map((comp) => {
+        const p = placements.get(comp.ref)!;
+        const layerId = p.layer === "top" ? 1 : 2;
+        return {
+          recordId: comp.ref, designator: comp.ref, value: comp.value, footprintName: comp.footprint,
+          footprintUuid: "", origin: pcbPoint(p.xMil, p.yMil), angle: p.angle,
+          layerId, isBottomLayer: layerId === 2, locked: p.locked,
+          bbox: rectFor(p.xMil, p.yMil, computeLocalFootprintBox(comp, padsByRef.get(comp.ref)!, p.angle, layerId, false)),
+          pads: padsByRef.get(comp.ref)!.map((pad, i) => {
+            const at = p.pads[i]!;
+            return {
+              padId: `${comp.ref}.${i}`, number: pad.number, netName: at.net,
+              layerId: pad.holeDiameter || pad.layerId === 12 ? 12 : layerId, local: pcbPoint(pad.x, pad.y), pcbAt: pcbPoint(at.x, at.y),
+              width: asPcbMil(pad.width), height: asPcbMil(pad.height), padAngleDeg: pad.padAngleDeg,
+              holeDiameter: pad.holeDiameter ? asPcbMil(pad.holeDiameter) : undefined
+            };
+          })
+        };
+      })
+    };
+    const rules = typeof autoPlaceCfg === "object" ? autoPlaceCfg : undefined;
+    const route = autoRoutePcbGeometry(board, {
+      clearanceMil: rules?.routeClearanceMil,
+      netTrackWidthsMil: Object.fromEntries((rules?.trackRules ?? []).flatMap((rule) =>
+        rule.nets.map((net) => [net, { minMil: rule.minMil, defaultMil: rule.defaultMil }])))
+    });
+    const projected = projectCopper(board, [
+      ...route.vias.map((via) => ({ op: "add_via" as const, ...via })),
+      ...route.tracks.map((track) => ({ op: "add_track" as const, ...track }))
+    ]);
+    const findings = runLocalDrcGate({
+      projectName: spec.projectName, projectDir: "", sheets: [], pcbs: [projected]
+    }, { checkRouted: true, minClearanceMil: rules?.routeClearanceMil });
+    const unrouted = new Set(route.unroutedNets);
+    const drcErrors: string[] = [];
+    for (const finding of findings) {
+      if (finding.severity !== "error") continue;
+      if (finding.code === "D011" && finding.objects?.[0]) unrouted.add(finding.objects[0]);
+      else drcErrors.push(`${finding.code} ${finding.message}`);
+    }
+    return { ...route, unroutedNets: [...unrouted], drcErrors };
+  };
+
+  for (const [marginHint, gapHint, angleOffset] of attempts) {
+    // 首选在相同留白下改变未锁定主芯片的出线方向，再尝试更紧凑的布局。
+    if (!unplacedAll.length && trialCount) break;
+    if (angleOffset && (!rotateIc || (!bestRoute?.missing && !bestRoute?.errors))) continue;
+    const margin = Math.max(minMargin, Math.min(requestedMargin, marginHint));
+    const gap = Math.max(minGap, Math.min(requestedClearance, gapHint));
+    const key = `${margin}/${gap}/${angleOffset}`;
+    if (tried.has(key)) continue;
+    tried.add(key);
     const usableMinX = boardMinX + margin;
     const usableMaxX = boardMaxX - margin;
     const usableMinY = boardMinY + margin;
@@ -484,16 +677,25 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
       let sumY = zoneY * zonePull;
       let sumW = zonePull;
       const swPads: PlacedPadInfo[] = [];
+      const group = groupOf.get(comp.ref);
+      const supply = bypass.get(comp.ref);
 
       for (const [otherRef, st] of placedMap.entries()) {
         if (otherRef === excludeRef || otherRef === comp.ref) continue;
         const otherRole = roleByRef.get(otherRef) ?? "other";
+        if (group !== undefined && groupOf.get(otherRef) === group) {
+          const pull = otherRole === "main_ic" ? 6 : fixedRefs.has(otherRef) ? 4 : 1;
+          sumX += st.xMil * pull;
+          sumY += st.yMil * pull;
+          sumW += pull;
+        }
         for (const pad of st.pads) {
           if (SW_NET_RE.test(pad.net)) {
             swPads.push(pad);
           }
           if (!pad.net || !myNets.has(pad.net)) continue;
           let w = getNetWeight(pad.net);
+          if (supply?.ref === otherRef && supply.pin === pad.padNumber) w *= 10;
           // 强约束：去耦输入电容优先吸向主控 IC 的 VIN 焊盘；输出电容优先吸向电感的 VOUT 焊盘
           if (role === "input_cap" && otherRole === "main_ic" && INPUT_NET_RE.test(pad.net)) {
             w *= 3.0;
@@ -510,6 +712,11 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
         }
       }
 
+      if (lightStage.has(comp.ref)) {
+        // 预留输出侧观察区。限流与驱动器件靠内，灯靠外，已锁定位置优先。
+        const led = emitters.has(comp.ref);
+        return { tx: usableMinX + usableW * (led ? 0.82 : 0.69), ty: usableMinY + usableH * 0.25, swPads };
+      }
       return {
         tx: roundCoord(Math.max(usableMinX, Math.min(usableMaxX, sumX / sumW)), 2),
         ty: roundCoord(Math.max(usableMinY, Math.min(usableMaxY, sumY / sumW)), 2),
@@ -530,6 +737,27 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
       const cx = (candRect.minX + candRect.maxX) / 2;
       const cy = (candRect.minY + candRect.maxY) / 2;
       let score = 0;
+      if (lightStage.has(comp.ref)) score += (emitters.has(comp.ref) ? 42 : 14) * Math.hypot(cx - target.tx, cy - target.ty);
+      if (emitters.size) for (const [ref, other] of placedMap) {
+        if (ref === comp.ref || lightStage.has(ref) === lightStage.has(comp.ref) ||
+            !(emitters.has(comp.ref) || emitters.has(ref))) continue;
+        const dx = Math.max(0, candRect.minX - other.rect.maxX, other.rect.minX - candRect.maxX);
+        const dy = Math.max(0, candRect.minY - other.rect.maxY, other.rect.minY - candRect.maxY);
+        score += 60 * Math.max(0, 160 - Math.hypot(dx, dy));
+      }
+
+      const group = groupOf.get(comp.ref);
+      if (group !== undefined) {
+        const supply = bypass.get(comp.ref);
+        const capPad = supply && candPads.find((p) => p.net === supply.net);
+        const icPad = supply && placedMap.get(supply.ref)?.pads.find((p) => p.padNumber === supply.pin);
+        if (capPad && icPad) score += 35 * Math.hypot(capPad.x - icPad.x, capPad.y - icPad.y);
+        for (const [ref, peer] of placedMap) {
+          if (ref === comp.ref || groupOf.get(ref) !== group) continue;
+          const pull = roleByRef.get(ref) === "main_ic" || fixedRefs.has(ref) ? 4 : 0.6;
+          score += pull * Math.hypot(cx - peer.xMil, cy - peer.yMil);
+        }
+      }
 
       for (const constraint of proximity) {
         const peer = constraint.ref === comp.ref ? constraint.nearRef :
@@ -637,11 +865,12 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
       const prevAngle = existingByRef.get(comp.ref)?.angle ?? 0;
       const target = computeIdealTarget(comp, excludeRef);
 
+      const mouth = connectorMouth(comp);
       const candidateAngles: readonly number[] =
         role === "main_ic"
-          ? [normalizeAngleDeg(prevAngle)]
+          ? [normalizeAngleDeg(existingByRef.get(comp.ref)?.angle ?? angleOffset)]
           : role === "input_conn" || role === "output_conn"
-            ? [normalizeAngleDeg(prevAngle), 0, 90, 180, 270].filter(
+            ? mouth !== undefined ? [normalizeAngleDeg((role === "input_conn" ? 180 : 0) - mouth)] : [normalizeAngleDeg(prevAngle), 0, 90, 180, 270].filter(
                 (v, i, a) => a.indexOf(v) === i
               )
             : [0, 90, 180, 270];
@@ -656,7 +885,7 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
       const isEdgeConn = role === "input_conn" || role === "output_conn";
       const anchorPoints: [number, number][] = [];
       if (isEdgeConn) {
-        const edgeX = role === "input_conn" ? usableMinX : usableMaxX;
+        const edgeX = role === "input_conn" ? boardMinX : boardMaxX;
         const midY = (usableMinY + usableMaxY) / 2;
         anchorPoints.push([edgeX, roundCoord(midY, 2)]);
         for (let dy = 35; dy <= usableH / 2; dy += 35) {
@@ -670,7 +899,7 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
           if (oRef === excludeRef || oRef === comp.ref) continue;
           const oNets = netsByRef.get(oRef);
           const sharesNonGnd =
-            oNets !== undefined && [...myNets].some((n) => !GND_NET_RE.test(n) && oNets.has(n));
+            oNets !== undefined && [...myNets].some((n) => !isGroundNet(n) && oNets.has(n));
           const explicitPeer = proximity.some(({ ref, nearRef }) =>
             (ref === comp.ref && nearRef === oRef) || (nearRef === comp.ref && ref === oRef)
           );
@@ -718,15 +947,18 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
         const boxCenterOffsetX = (box.minX + box.maxX) / 2;
         const boxCenterOffsetY = (box.minY + box.maxY) / 2;
 
+        // 已识别的侧插口沿插拔轴靠近板边，仍保留显式边距及封装安全余量。
+        const left = mouth && role === "input_conn" ? boardMinX + minMargin : usableMinX;
+        const right = mouth && role === "output_conn" ? boardMaxX - minMargin : usableMaxX;
         const edgeBand = Math.min(40, usableW * 0.08);
         const minCx =
           role === "output_conn"
             ? Math.max(usableMinX + halfW, usableMaxX - halfW - edgeBand)
-            : usableMinX + halfW;
+            : left + halfW;
         const maxCx =
           role === "input_conn"
             ? Math.min(usableMaxX - halfW, usableMinX + halfW + edgeBand)
-            : usableMaxX - halfW;
+            : right - halfW;
         const minCy = usableMinY + halfH;
         const maxCy = usableMaxY - halfH;
         if (minCx > maxCx + 0.05 || minCy > maxCy + 0.05) continue;
@@ -742,7 +974,7 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
           const xMil = roundCoord(cx - boxCenterOffsetX, 2);
           const yMil = roundCoord(cy - boxCenterOffsetY, 2);
           const rect = rectFor(xMil, yMil, box);
-          if (!rectInsideUsable(rect, usableMinX, usableMinY, usableMaxX, usableMaxY)) continue;
+          if (!rectInsideUsable(rect, left, usableMinY, right, usableMaxY)) continue;
 
           let collides = false;
           for (const or of otherRects) {
@@ -830,6 +1062,7 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
           const ob = anchorRoleOrder(rb);
           if (oa !== ob) return oa - ob;
         }
+        if (bypass.has(a.ref) !== bypass.has(b.ref)) return bypass.has(a.ref) ? -1 : 1;
         const affA = affinityToPlaced(a.ref, placedMap);
         const affB = affinityToPlaced(b.ref, placedMap);
         if (Math.abs(affB - affA) > 0.1) return affB - affA;
@@ -879,7 +1112,29 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
       return pointA && pointB ? sum + Math.max(0, Math.hypot(pointA.x - pointB.x, pointA.y - pointB.y) - maxDistanceMil)
         : Number.POSITIVE_INFINITY;
     }, 0);
-    if (bestPlacements && deficit >= bestProximityDeficit) continue;
+    if (bestPlacements && deficit > bestProximityDeficit) continue;
+    if (trialRoute && deficit === 0) {
+      const route = evaluate(placedMap);
+      trialCount++;
+      const missing = route.unroutedNets.length;
+      const vias = route.vias.length;
+      const length = roundCoord(route.tracks.reduce((sum, t) =>
+        sum + Math.hypot(t.endX - t.startX, t.endY - t.startY), 0), 2);
+      const errors = route.drcErrors.length;
+      const selected = !bestRoute || errors < bestRoute.errors || (errors === bestRoute.errors &&
+        (missing < bestRoute.missing || (missing === bestRoute.missing &&
+          (vias < bestRoute.vias || (vias === bestRoute.vias && length < bestRoute.length)))));
+      if (selected && trials) {
+        const old = trials.findIndex((item) => item.selected);
+        if (old >= 0) trials[old] = { ...trials[old]!, selected: false };
+      }
+      trials?.push({ marginMil: margin, gapMil: gap, angleOffset, drcErrors: route.drcErrors, unroutedNets: route.unroutedNets, vias, lengthMil: length, selected });
+      if (!selected) {
+        if (trialCount >= 3) break;
+        continue;
+      }
+      bestRoute = { errors, missing, vias, length };
+    } else if (bestPlacements && deficit === bestProximityDeficit) continue;
     bestProximityDeficit = deficit;
     bestPlacements = [
       ...fixedPlaces,
@@ -894,7 +1149,7 @@ export function autoPlacePcb(spec: DesignSpec): DesignSpec {
         };
       })
     ];
-    if (deficit === 0) break;
+    if (deficit === 0 && (!trialRoute || trialCount >= 3 || (bestRoute?.missing === 0 && bestRoute.errors === 0))) break;
   }
 
   if (!bestPlacements) {

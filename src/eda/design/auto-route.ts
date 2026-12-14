@@ -1,12 +1,9 @@
 /**
  * LinEDA - 确定性双层 PCB 自动布线与散热过孔生成器 (auto-route)
  *
- * 当嘉立创无头客户端内置自动布线不可用或返回 0 走线时，基于真实 `.epcb2` 几何快照执行
- * 双层网格 A* 严格正交布线（全 90° 拐角，数学上杜绝 D012 锐角违例）：
- * - 功率/开关网络（VIN/VOUT/SW/GND 等）优先尝试宽线（20 -> 14 -> 10 -> 8 mil），信号网络 10 -> 8 mil；
- * - 严格执行异网焊盘/走线/过孔安全净距（>= 7.5 mil，高于 D002/D010 的 6 mil 红线）与板边安全距（>= 15 mil，高于 D003 的 12 mil）；
- * - 细间距封装（如 SOT-23-6 / HSOP-8）自动沿垂直引脚排布方向做多候选外引逃逸，再经 Top(偏好水平)/Bottom(偏好竖直) + 12/24mil 标准过孔连通；
- * - 为带散热露铜焊盘（EP）的功率 IC 自动生成 GND 散热过孔阵列，自动清零 D016。
+ * 基于真实 `.epcb2` 几何或库试布快照执行双层正交网格 A*。
+ * 圆孔旁允许局部 45° 扇出，长直角在净距允许时改为 45° 倒角。按网络类尝试线宽，保留异网铜边、板边和孔槽净距。
+ * 过孔换层和 EP 散热过孔另行检查钻孔间距。
  */
 
 import type {
@@ -14,9 +11,10 @@ import type {
   Eprj3PadGeometry,
   Eprj3PcbGeometry
 } from "../contracts/eda.ts";
-import { roundCoord } from "../eprj3/units.ts";
+import { padBounds, roundCoord } from "../eprj3/units.ts";
+import { isGroundNet, classifyThermalPad, layersInteract, pointToAabbDist, pointToSegmentDist, routeSegmentToAabbDist, segmentToSegmentDist, segmentToSlotDist } from "../shared/pcb-geometry.ts";
 import { getPcbCopperPadGroups } from "../verify/local-drc.ts";
-import { isRouteViaPresent, SLOT_CLEARANCE_MIL, uncoveredRouteSegments } from "./route-readback.ts";
+import { isRouteViaPresent, projectCopper, SLOT_CLEARANCE_MIL, uncoveredRouteSegments } from "./route-readback.ts";
 
 export interface RoutedTrackSegment {
   readonly net: string;
@@ -54,6 +52,8 @@ export interface AutoRoutePcbOptions {
    * 这些网络不参与布线，也不计入未布通网络，避免为已被铜皮吸收的短走线触发提交前回读失败。
    */
   readonly skipNets?: readonly string[] | undefined;
+  /** 局部补线只处理指定网络，保持其他网络铜线及散热过孔不变。 */
+  readonly onlyNet?: string | undefined;
 }
 
 export interface AutoRoutePcbResult {
@@ -67,14 +67,12 @@ export interface AutoRoutePcbResult {
 
 const POWER_OR_SW_NET_RE =
   /^(a|p|d)?(gnd|vss|vin|vout|vbus|vcc|vdd|sw|lx|ph|vbat|vsys)([a-z0-9_]*)$|^\+?\d+(v\d*|v)$/i;
-const GND_NET_RE = /^(a|p|d)?gnd(\d*|_.*)?$|^vss(\d*|_.*)?$/i;
 const SW_NOISY_NET_RE = /^(sw|lx|ph|switch)(_[a-z0-9]+|\d*)$/i;
 const SENSITIVE_ANALOG_NET_RE = /^(fb|comp|vref|vsense)(_[a-z0-9]+|\d*)$/i;
 const BOOT_NET_RE = /^(boot|bst|btst)(_[a-z0-9]+|\d*)$/i;
-const THERMAL_PAD_NUM_RE = /^(ep|pad|thermal|gnd_pad|0|9|17|25|33)$/i;
 
 const VIA_HOLE_MIL = 12;
-const VIA_DIAMETER_MIL = 24; // 焊环 6 mil > D009 最小 5 mil，且原生满足嘉立创 JLCPCB Capability 最小 24 mil 过孔外径
+export const VIA_DIAMETER_MIL = 24; // 焊环 6 mil > D009 最小 5 mil，且原生满足嘉立创 JLCPCB Capability 最小 24 mil 过孔外径
 const CLEARANCE_MIL = 6.5; // 严格高于 D002 / D010 默认 6 mil
 const HOLE_CLEARANCE_MIL = 13.5; // 严格高于嘉立创EDA原生 otherClearance 钻孔间距（0.3 mm = 11.811 mil）
 const EDGE_MARGIN_MIL = 13; // 严格高于 D003 默认 12 mil
@@ -85,122 +83,6 @@ interface FlatPad {
   readonly pad: Eprj3PadGeometry;
   readonly box: BoundingBox2D;
   readonly net: string;
-}
-
-function padAabb(pad: Eprj3PadGeometry, compAngleDeg = 0): BoundingBox2D {
-  const totalAngleDeg = compAngleDeg + (pad.padAngleDeg ?? 0);
-  const rad = ((((totalAngleDeg % 360) + 360) % 360) * Math.PI) / 180;
-  const absCos = Math.abs(Math.cos(rad));
-  const absSin = Math.abs(Math.sin(rad));
-  const hw = (pad.width * absCos + pad.height * absSin) / 2;
-  const hh = (pad.width * absSin + pad.height * absCos) / 2;
-  return {
-    minX: pad.pcbAt.x - hw,
-    minY: pad.pcbAt.y - hh,
-    maxX: pad.pcbAt.x + hw,
-    maxY: pad.pcbAt.y + hh
-  };
-}
-
-function layersInteract(layerA: number, layerB: number): boolean {
-  if (layerA === layerB) return true;
-  if (layerA === 11 || layerA === 12 || layerB === 11 || layerB === 12) return true;
-  return false;
-}
-
-function pointToAabbDist(px: number, py: number, box: BoundingBox2D): number {
-  const dx = px < box.minX ? box.minX - px : px > box.maxX ? px - box.maxX : 0;
-  const dy = py < box.minY ? box.minY - py : py > box.maxY ? py - box.maxY : 0;
-  return Math.hypot(dx, dy);
-}
-
-function segmentToAabbDist(
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number,
-  box: BoundingBox2D
-): number {
-  // 对轴对齐线段与 AABB 做精确距离计算
-  const isHoriz = Math.abs(y1 - y2) <= 1e-4;
-  const isVert = Math.abs(x1 - x2) <= 1e-4;
-  if (isHoriz) {
-    const sMinX = Math.min(x1, x2);
-    const sMaxX = Math.max(x1, x2);
-    const dx = sMaxX < box.minX ? box.minX - sMaxX : sMinX > box.maxX ? sMinX - box.maxX : 0;
-    const dy = y1 < box.minY ? box.minY - y1 : y1 > box.maxY ? y1 - box.maxY : 0;
-    return Math.hypot(dx, dy);
-  }
-  if (isVert) {
-    const sMinY = Math.min(y1, y2);
-    const sMaxY = Math.max(y1, y2);
-    const dx = x1 < box.minX ? box.minX - x1 : x1 > box.maxX ? x1 - box.maxX : 0;
-    const dy = sMaxY < box.minY ? box.minY - sMaxY : sMinY > box.maxY ? sMinY - box.maxY : 0;
-    return Math.hypot(dx, dy);
-  }
-  // 兜底采样
-  let minD = Math.min(pointToAabbDist(x1, y1, box), pointToAabbDist(x2, y2, box));
-  for (let t = 0.2; t <= 0.8; t += 0.2) {
-    const d = pointToAabbDist(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, box);
-    if (d < minD) minD = d;
-  }
-  return minD;
-}
-
-function pointToSegmentDist(
-  px: number,
-  py: number,
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number
-): number {
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  const lenSq = dx * dx + dy * dy;
-  if (lenSq < 1e-9) return Math.hypot(px - x1, py - y1);
-  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
-  return Math.hypot(px - (x1 + dx * t), py - (y1 + dy * t));
-}
-
-function orthoSegmentToSegmentDist(
-  ax1: number,
-  ay1: number,
-  ax2: number,
-  ay2: number,
-  bx1: number,
-  by1: number,
-  bx2: number,
-  by2: number
-): number {
-  // 检查严格正交相交
-  const aH = Math.abs(ay1 - ay2) <= 1e-4;
-  const bH = Math.abs(by1 - by2) <= 1e-4;
-  if (aH && !bH) {
-    if (
-      bx1 >= Math.min(ax1, ax2) - 1e-4 &&
-      bx1 <= Math.max(ax1, ax2) + 1e-4 &&
-      ay1 >= Math.min(by1, by2) - 1e-4 &&
-      ay1 <= Math.max(by1, by2) + 1e-4
-    ) {
-      return 0;
-    }
-  } else if (!aH && bH) {
-    if (
-      ax1 >= Math.min(bx1, bx2) - 1e-4 &&
-      ax1 <= Math.max(bx1, bx2) + 1e-4 &&
-      by1 >= Math.min(ay1, ay2) - 1e-4 &&
-      by1 <= Math.max(ay1, ay2) + 1e-4
-    ) {
-      return 0;
-    }
-  }
-  return Math.min(
-    pointToSegmentDist(ax1, ay1, bx1, by1, bx2, by2),
-    pointToSegmentDist(ax2, ay2, bx1, by1, bx2, by2),
-    pointToSegmentDist(bx1, by1, ax1, ay1, ax2, ay2),
-    pointToSegmentDist(bx2, by2, ax1, ay1, ax2, ay2)
-  );
 }
 
 class MinHeap {
@@ -296,9 +178,6 @@ function buildPadMstEdges(
 }
 
 /**
- * 基于真实 PCB 几何执行确定性双层正交自动布线与 EP 散热过孔布置。
- */
-/**
  * 近共线合并：同网同层、轴向平行、垂向中心线偏差 <= NEAR_COLLINEAR_TOL 且沿轴区间重叠/相接的段，
  * 合并为一条（取最长段的垂向坐标）。消除 A* 网格吸附在相邻段间引入的亚 2mil 错位冗余段——
  * 此类冗余段经客户端同网重叠铜合并/规范化后，精确共线回读会误判缺失并触发整批回滚（零走线）。
@@ -369,6 +248,18 @@ export function autoRoutePcbGeometry(
   pcb: Eprj3PcbGeometry,
   options?: AutoRoutePcbOptions
 ): AutoRoutePcbResult {
+  const initial = routeOnGrid(pcb, options, false);
+  if (initial.ok || options?.onlyNet || !pcb.slots?.length) return initial;
+  // 孔槽附近粗网格可能封死窄通道。仅在整板失败时重新规划，避免先布的铜线占用逃逸路径。
+  const refined = routeOnGrid(pcb, options, true);
+  return refined.ok ? refined : initial;
+}
+
+function routeOnGrid(
+  pcb: Eprj3PcbGeometry,
+  options: AutoRoutePcbOptions | undefined,
+  refineSlots: boolean
+): AutoRoutePcbResult {
   const effectiveClearanceMil = Math.max(CLEARANCE_MIL, options?.clearanceMil ?? CLEARANCE_MIL);
   const effectiveEdgeMarginMil = Math.max(EDGE_MARGIN_MIL, options?.boardEdgeMarginMil ?? EDGE_MARGIN_MIL);
   const slotClearance = Math.max(SLOT_CLEARANCE_MIL, effectiveEdgeMarginMil);
@@ -406,7 +297,7 @@ export function autoRoutePcbGeometry(
         key: `${comp.designator}.${pad.number}`,
         compRef: comp.designator,
         pad,
-        box: padAabb(pad, comp.angle),
+        box: padBounds(pad.pcbAt, pad.width, pad.height, comp.angle + (pad.padAngleDeg ?? 0)),
         net
       };
       allPads.push(fp);
@@ -446,7 +337,7 @@ export function autoRoutePcbGeometry(
   const allCurrentVias = (): readonly RoutedVia[] => [...existingVias, ...newVias];
 
   const isViaClear = (net: string, vx: number, vy: number, allowThermalSmdPad = false): boolean => {
-    if (slots.some(({ bbox }) => pointToAabbDist(vx, vy, bbox) < slotClearance + effectiveViaRadiusMil)) return false;
+    if (slots.some((slot) => segmentToSlotDist(vx, vy, vx, vy, slot) < slotClearance + effectiveViaRadiusMil)) return false;
     if (
       vx - effectiveViaRadiusMil < outline.minX + effectiveEdgeMarginMil ||
       vx + effectiveViaRadiusMil > outline.maxX - effectiveEdgeMarginMil ||
@@ -510,15 +401,13 @@ export function autoRoutePcbGeometry(
 
   // 1. 先为多引脚 IC 的散热露铜焊盘 (EP) 自动配置 GND 散热过孔（清零 D016）
   for (const comp of pcb.components) {
-    if (comp.pads.length < 5) continue;
+    if (options?.onlyNet || comp.pads.length < 5) continue;
     for (const pad of comp.pads) {
       if (pad.holeDiameter !== undefined && pad.holeDiameter > 0) continue;
       const area = pad.width * pad.height;
-      const isThermal =
-        (THERMAL_PAD_NUM_RE.test(pad.number) && area >= 2500) ||
-        (area >= 4000 && pad.netName !== undefined && GND_NET_RE.test(pad.netName));
-      if (!isThermal) continue;
-      const gndNet = pad.netName && GND_NET_RE.test(pad.netName) ? pad.netName : "GND";
+      const isThermal = classifyThermalPad(pad, area);
+      if (!isThermal || !pad.netName || !isGroundNet(pad.netName)) continue;
+      const gndNet = pad.netName;
       const searchR = Math.max(pad.width, pad.height) / 2 + 80;
       const alreadyHas = allCurrentVias().some(
         (v) => v.net === gndNet && Math.hypot(v.xMil - pad.pcbAt.x, v.yMil - pad.pcbAt.y) <= searchR
@@ -553,10 +442,13 @@ export function autoRoutePcbGeometry(
     }
   }
 
-  // 2. 构建双层路由网格（固定 10 mil 或自适配 <= 200 格，确保运行 < 80ms）
+  // 2. 构建双层路由网格，单网局部补线采用更细网格。
   const boardW = outline.maxX - outline.minX;
   const boardH = outline.maxY - outline.minY;
-  const step = Math.max(10, Math.ceil(Math.max(boardW, boardH) / 200));
+  const span = Math.max(boardW, boardH);
+  const fine = options?.onlyNet || refineSlots;
+  const pitch = refineSlots ? Math.min(10, Math.ceil(effectiveClearanceMil)) : 5;
+  const step = fine ? Math.max(pitch, Math.ceil(span / 400)) : Math.max(10, Math.ceil(span / 200));
   const minGx = Math.ceil((outline.minX + effectiveEdgeMarginMil) / step) * step;
   const minGy = Math.ceil((outline.minY + effectiveEdgeMarginMil) / step) * step;
   const maxGx = Math.floor((outline.maxX - effectiveEdgeMarginMil) / step) * step;
@@ -570,7 +462,7 @@ export function autoRoutePcbGeometry(
   const coordY = (iy: number): number => minGy + iy * step;
   const nodeIdx = (layer: 0 | 1, ix: number, iy: number): number => layer * layerSize + iy * nx + ix;
 
-  const isOrthoSegClear = (
+  const isSegmentClear = (
     net: string,
     layerId: 1 | 2,
     widthMil: number,
@@ -580,7 +472,7 @@ export function autoRoutePcbGeometry(
     y2: number
   ): boolean => {
     const hw = widthMil / 2;
-    if (slots.some(({ bbox }) => segmentToAabbDist(x1, y1, x2, y2, bbox) < slotClearance + hw)) return false;
+    if (slots.some((slot) => segmentToSlotDist(x1, y1, x2, y2, slot) < slotClearance + hw)) return false;
     if (
       Math.min(x1, x2) - hw < outline.minX + effectiveEdgeMarginMil - 0.5 ||
       Math.max(x1, x2) + hw > outline.maxX - effectiveEdgeMarginMil + 0.5 ||
@@ -592,13 +484,13 @@ export function autoRoutePcbGeometry(
     for (const fp of allPads) {
       if (fp.net === net) continue;
       if (!layersInteract(layerId, fp.pad.layerId)) continue;
-      if (segmentToAabbDist(x1, y1, x2, y2, fp.box) - hw < effectiveClearanceMil) {
+      if (routeSegmentToAabbDist(x1, y1, x2, y2, fp.box) - hw < effectiveClearanceMil) {
         return false;
       }
     }
     for (const trk of allCurrentTracks()) {
       if (trk.net === net || trk.layerId !== layerId) continue;
-      const d = orthoSegmentToSegmentDist(
+      const d = segmentToSegmentDist(
         x1,
         y1,
         x2,
@@ -622,7 +514,62 @@ export function autoRoutePcbGeometry(
     return true;
   };
 
-  /** 为单个焊盘找干净且未被栅格阻塞的正交逃逸接入点（覆盖完整焊盘外框 + 外扩 5 格，并利用焊盘内同网过孔接入底层） */
+  /** 从焊盘中心引出，在圆孔净距边界外沿 45° 切线接回正交网格。 */
+  const circleEscape = (fp: FlatPad, layer: 0 | 1, widthMil: number, blocked: Uint8Array) => {
+    const layerId = layer === 0 ? 1 : 2;
+    // 仅为贴片焊盘在自身铜层引出，通孔焊盘仍用双层网格接入。
+    if (fp.pad.layerId !== layerId) return [];
+    const px = roundCoord(fp.pad.pcbAt.x, 2), py = roundCoord(fp.pad.pcbAt.y, 2);
+    return slots.flatMap(({ circle }) => {
+      if (!circle) return [];
+      const { x, y } = circle.center;
+      // 孔边多留 0.5 mil，邻线多留 0.25 mil，避免坐标取整后跌破净距。
+      const r = circle.radiusMil + slotClearance + widthMil / 2 + 0.5;
+      // 以孔心为原点，v 指向焊盘长距离方向，u 指向出线侧。切线方程 u + v = √2 r。
+      const vertical = Math.abs(px - x) < Math.abs(py - y);
+      const [cu, cv, pu, pv] = vertical ? [x, y, px, py] : [y, x, py, px];
+      const su = Math.sign(pu - cu), sv = Math.sign(pv - cv);
+      const u = Math.abs(pu - cu), v = Math.abs(pv - cv);
+      if (!su || v > r + step * 6) return [];
+      let tangent = Math.SQRT2 * r;
+      let reach = r;
+      // 邻脚可能被先布的切线挡住，沿同向斜线的外侧平行引出。
+      if (u >= tangent / 2) {
+        for (const t of allCurrentTracks()) {
+          if (t.layerId !== layerId || t.net === fp.net || t.startX === t.endX || t.startY === t.endY) continue;
+          const [x1, y1, x2, y2] = vertical ? [t.startX, t.startY, t.endX, t.endY] : [t.startY, t.startX, t.endY, t.endX];
+          const a = su * (x1 - cu), b = su * (x2 - cu);
+          const offset = a + sv * (y1 - cv);
+          if (Math.abs(offset - b - sv * (y2 - cv)) > 0.01 || Math.min(a, b) < 0 ||
+              offset < circle.radiusMil || offset > u + v || Math.max(a, b) > u) continue;
+          const gap = (t.widthMil + widthMil) / 2 + effectiveClearanceMil + 0.25;
+          tangent = Math.max(tangent, offset + Math.SQRT2 * gap);
+          reach = Math.max(reach, Math.max(a, b) + gap);
+        }
+      }
+      if (reach <= u || v < tangent - u) return [];
+      const exitU = Math.ceil((su * cu + reach) / step) * step - su * cu;
+      const exitV = Math.floor((sv * cv + tangent - exitU) / step) * step - sv * cv;
+      const point = (du: number, dv: number) => {
+        const a = roundCoord(cu + su * du, 2), b = roundCoord(cv + sv * dv, 2);
+        return vertical ? { x: a, y: b } : { x: b, y: a };
+      };
+      const end = point(exitU, exitV);
+      const ix = (end.x - minGx) / step, iy = (end.y - minGy) / step;
+      if (ix < 0 || iy < 0 || ix >= nx || iy >= ny || blocked[nodeIdx(layer, ix, iy)] !== 0) return [];
+      const path = [{ x: px, y: py }, point(u, tangent - u), point(exitU, tangent - exitU), end];
+      const stub: RoutedTrackSegment[] = [];
+      for (let i = 1; i < path.length; i++) {
+        const a = path[i - 1]!, b = path[i]!;
+        if (a.x === b.x && a.y === b.y) continue;
+        if (!isSegmentClear(fp.net, layerId, widthMil, a.x, a.y, b.x, b.y)) return [];
+        stub.push({ net: fp.net, layerId, widthMil, startX: a.x, startY: a.y, endX: b.x, endY: b.y });
+      }
+      return [{ layer, ix, iy, stub }];
+    });
+  };
+
+  /** 为单个焊盘找未被栅格阻塞的接入点，允许利用焊盘内同网过孔接入底层。 */
   const findPadAnchors = (
     fp: FlatPad,
     widthMil: number,
@@ -691,7 +638,7 @@ export function autoRoutePcbGeometry(
               const built: RoutedTrackSegment[] = [];
               for (const [x1, y1, x2, y2] of segList) {
                 if (Math.hypot(x2 - x1, y2 - y1) <= 0.05) continue;
-                if (!isOrthoSegClear(fp.net, layerId, widthMil, x1, y1, x2, y2)) {
+                if (!isSegmentClear(fp.net, layerId, widthMil, x1, y1, x2, y2)) {
                   valid = false;
                   break;
                 }
@@ -723,7 +670,10 @@ export function autoRoutePcbGeometry(
       }
     }
     out.sort((a, b) => a.dist - b.dist);
-    return out.slice(0, 24);
+    const nearest = out.slice(0, 24);
+    if (!fine || !slots.length) return nearest;
+    // 孔另一侧的接入点通常比焊盘内部格点远，不能被最近 24 个候选挤掉。
+    return [...nearest, ...[...accessibleLayers].flatMap((layer) => circleEscape(fp, layer, widthMil, blocked))];
   };
 
   /** 合并相邻同层共线走线并消除 0° 折返重叠（数学上杜绝 D012 0° 锐角违例） */
@@ -785,10 +735,13 @@ export function autoRoutePcbGeometry(
       isSingleLayer: boolean,
       val = 1
     ): void => {
-      const ix0 = Math.max(0, Math.floor((x1 - padInflate - minGx) / step));
-      const ix1 = Math.min(nx - 1, Math.ceil((x2 + padInflate - minGx) / step));
-      const iy0 = Math.max(0, Math.floor((y1 - padInflate - minGy) / step));
-      const iy1 = Math.min(ny - 1, Math.ceil((y2 + padInflate - minGy) / step));
+      // 单网精修只标记实际落在膨胀障碍中的格点，避免双向外取整吞掉窄通道。线段和过孔仍逐个精确校验。
+      const low = fine ? Math.ceil : Math.floor;
+      const high = fine ? Math.floor : Math.ceil;
+      const ix0 = Math.max(0, low((x1 - padInflate - minGx) / step));
+      const ix1 = Math.min(nx - 1, high((x2 + padInflate - minGx) / step));
+      const iy0 = Math.max(0, low((y1 - padInflate - minGy) / step));
+      const iy1 = Math.min(ny - 1, high((y2 + padInflate - minGy) / step));
       for (let iy = iy0; iy <= iy1; iy += 1) {
         const rowOff = isSingleLayer ? iy * nx : layer * layerSize + iy * nx;
         for (let ix = ix0; ix <= ix1; ix += 1) {
@@ -1025,7 +978,7 @@ export function autoRoutePcbGeometry(
           moveCost += haloCost[nIdx] === 2 ? 7.5 : 3.5;
         }
         if (prevDir !== 0 && prevDir !== 3 && prevDir !== dir) {
-          moveCost += 0.6;
+          moveCost += fine ? 0.6 : 1.8;
         }
         const candG = curG + moveCost;
         if (candG < gScore[nIdx]!) {
@@ -1042,7 +995,8 @@ export function autoRoutePcbGeometry(
         const otherLayer: 0 | 1 = layer === 0 ? 1 : 0;
         const vIdx = nodeIdx(otherLayer, ix, iy);
         if (blocked[vIdx] === 0) {
-          const candG = curG + 12;
+          // 首轮优先留在同层，细网格补线沿用原换层代价，保留拥挤区域逃逸能力。
+          const candG = curG + (fine ? 12 : 32);
           if (candG < gScore[vIdx]!) {
             gScore[vIdx] = candG;
             cameFrom[vIdx] = cur;
@@ -1141,10 +1095,63 @@ export function autoRoutePcbGeometry(
       });
     }
     const cleanedSegs = cleanCollinearSegments(segs);
+    // 在分支接入前只修饰连续路径内部的长直角，保留焊盘扇出和换层点；且不切掉已有同网分支拐点，也不横穿同层同网走线/过孔。
+    if (!fine) {
+      const sameNetTracks = allCurrentTracks().filter((t) => t.net === net);
+      const sameNetVias = [...allCurrentVias(), ...vias].filter((v) => v.net === net);
+      const minCut = Math.max(widthMil, 12);
+      for (let i = 1; i < cleanedSegs.length; i++) {
+        const a = cleanedSegs[i - 1]!, b = cleanedSegs[i]!;
+        const x = a.endX, y = a.endY;
+        if (a.layerId !== b.layerId || x !== b.startX || y !== b.startY) continue;
+        const ax = a.startX - x, ay = a.startY - y, bx = b.endX - x, by = b.endY - y;
+        if (ax * ay || bx * by || ax * bx + ay * by !== 0) continue;
+        const maxCut = Math.min(30, Math.floor(Math.min(Math.hypot(ax, ay), Math.hypot(bx, by)) / 2));
+        if (maxCut < minCut) continue;
+        const layerTracks = sameNetTracks.filter((t) => t.layerId === a.layerId);
+        const cornerPinned =
+          sameNetVias.some((v) => Math.hypot(v.xMil - x, v.yMil - y) <= 0.5) ||
+          layerTracks.some((t) => pointToSegmentDist(x, y, t.startX, t.startY, t.endX, t.endY) <= 0.5);
+        if (cornerPinned) continue;
+        const canChamfer = (x1: number, y1: number, x2: number, y2: number): boolean => {
+          if (!isSegmentClear(net, a.layerId, widthMil, x1, y1, x2, y2)) return false;
+          for (const t of layerTracks) {
+            if (segmentToSegmentDist(x1, y1, x2, y2, t.startX, t.startY, t.endX, t.endY) <= 0.5) return false;
+          }
+          for (let k = 0; k < cleanedSegs.length; k += 1) {
+            if (k === i - 1 || k === i) continue;
+            const other = cleanedSegs[k]!;
+            if (other.layerId !== a.layerId) continue;
+            if (segmentToSegmentDist(x1, y1, x2, y2, other.startX, other.startY, other.endX, other.endY) <= 0.5) {
+              return false;
+            }
+          }
+          for (const v of sameNetVias) {
+            if (Math.hypot(v.xMil - x1, v.yMil - y1) <= 0.5 || Math.hypot(v.xMil - x2, v.yMil - y2) <= 0.5) continue;
+            if (pointToSegmentDist(v.xMil, v.yMil, x1, y1, x2, y2) <= 0.5) return false;
+          }
+          return true;
+        };
+        let chosen: readonly [number, number, number, number] | undefined;
+        for (const cut of [...new Set([maxCut, Math.floor(maxCut / 2), minCut])].filter((c) => c >= minCut)) {
+          const x1 = roundCoord(x + Math.sign(ax) * cut, 2), y1 = roundCoord(y + Math.sign(ay) * cut, 2);
+          const x2 = roundCoord(x + Math.sign(bx) * cut, 2), y2 = roundCoord(y + Math.sign(by) * cut, 2);
+          if (canChamfer(x1, y1, x2, y2)) {
+            chosen = [x1, y1, x2, y2];
+            break;
+          }
+        }
+        if (!chosen) continue;
+        const [x1, y1, x2, y2] = chosen;
+        cleanedSegs.splice(i - 1, 2, { ...a, endX: x1, endY: y1 },
+          { ...a, startX: x1, startY: y1, endX: x2, endY: y2 }, { ...b, startX: x2, startY: y2 });
+        i++;
+      }
+    }
 
     // 最终做一次精确几何安全校验，确保绝不引入任何 D002/D010
     for (const s of cleanedSegs) {
-      if (!isOrthoSegClear(net, s.layerId, s.widthMil, s.startX, s.startY, s.endX, s.endY)) {
+      if (!isSegmentClear(net, s.layerId, s.widthMil, s.startX, s.startY, s.endX, s.endY)) {
         return null;
       }
     }
@@ -1168,12 +1175,12 @@ export function autoRoutePcbGeometry(
   // 3. 按工程优先级逐网布线（SW 开关热回路 -> BOOT 自举 -> VIN/VOUT 功率轨 -> FB/EN 敏感控制 -> 普通信号 -> GND）
   const skipNetSet = new Set((options?.skipNets ?? []).map((n) => n.trim().toUpperCase()));
   const baseNetEntries = [...padsByNet.entries()]
-    .filter(([netName, pads]) => pads.length >= 2 && !skipNetSet.has(netName.trim().toUpperCase()))
+    .filter(([netName, pads]) => (!options?.onlyNet || netName === options.onlyNet) && pads.length >= 2 && !skipNetSet.has(netName.trim().toUpperCase()))
     .sort(([nA, pA], [nB, pB]) => {
       const rank = (name: string): number => {
         if (SW_NOISY_NET_RE.test(name)) return 0;
         if (BOOT_NET_RE.test(name)) return 1;
-        if (GND_NET_RE.test(name)) return 5;
+        if (isGroundNet(name)) return 5;
         if (POWER_OR_SW_NET_RE.test(name)) return 2;
         if (SENSITIVE_ANALOG_NET_RE.test(name)) return 3;
         return 4;
@@ -1198,8 +1205,8 @@ export function autoRoutePcbGeometry(
     const unroutedNets: string[] = [];
 
     for (const [netName, pads] of ordered) {
-      const isPower = POWER_OR_SW_NET_RE.test(netName) && !GND_NET_RE.test(netName);
-      const isGnd = GND_NET_RE.test(netName);
+      const isPower = POWER_OR_SW_NET_RE.test(netName) && !isGroundNet(netName);
+      const isGnd = isGroundNet(netName);
       const customRule = netRuleMap.get(netName.toUpperCase());
       let widthCandidates: readonly number[];
       if (customRule) {
@@ -1251,13 +1258,19 @@ export function autoRoutePcbGeometry(
       ...bestOrder.filter(([n]) => failedSet.has(n)),
       ...bestOrder.filter(([n]) => !failedSet.has(n))
     ];
+    // 每轮都从相同的铜线基线开始，网络顺序不变时无需重复搜索。
+    if (reordered.every((entry, index) => entry === bestOrder[index])) break;
+    const previousTracks = newTracks.slice();
+    const previousVias = newVias.slice();
     const nextRes = runPass(reordered);
     if (nextRes.unroutedNets.length <= passResult.unroutedNets.length) {
       bestOrder = reordered;
       passResult = nextRes;
     } else {
-      // 恢复更优解
-      passResult = runPass(bestOrder);
+      // 恢复原候选，避免重新搜索同一顺序。
+      newTracks.length = newVias.length = 0;
+      for (const segment of previousTracks) newTracks.push(segment);
+      for (const via of previousVias) newVias.push(via);
       break;
     }
   }
@@ -1266,7 +1279,7 @@ export function autoRoutePcbGeometry(
   const dedupOverlappingSameNet = (segs: readonly RoutedTrackSegment[]): RoutedTrackSegment[] => {
     const hGroups = new Map<string, RoutedTrackSegment[]>();
     const vGroups = new Map<string, RoutedTrackSegment[]>();
-    const others: RoutedTrackSegment[] = [];
+    const diagonals = new Map<string, RoutedTrackSegment>();
 
     for (const s of segs) {
       if (Math.hypot(s.endX - s.startX, s.endY - s.startY) <= 0.05) continue;
@@ -1281,11 +1294,14 @@ export function autoRoutePcbGeometry(
         list.push(s);
         vGroups.set(xKey, list);
       } else {
-        others.push(s);
+        // 同一焊盘可能参与多条 MST 边，正反向共用同一段扇出。
+        const ends = s.startX < s.endX ? [s.startX, s.startY, s.endX, s.endY] : [s.endX, s.endY, s.startX, s.startY];
+        const key = JSON.stringify([s.net, s.layerId, ...ends]);
+        if ((diagonals.get(key)?.widthMil ?? 0) < s.widthMil) diagonals.set(key, s);
       }
     }
 
-    const merged: RoutedTrackSegment[] = [...others];
+    const merged: RoutedTrackSegment[] = [...diagonals.values()];
     for (const group of hGroups.values()) {
       const intervals = group
         .map((s) => ({
@@ -1374,7 +1390,10 @@ export function autoRoutePcbGeometry(
       });
     }
 
-    return mergeNearCollinearSameNet(merged);
+    // 近共线合并会平移中心线或扩宽局部铜线，不能沿用合并前的间距结论。
+    const compact = mergeNearCollinearSameNet(merged);
+    return compact.every((s) => isSegmentClear(s.net, s.layerId, s.widthMil,
+      s.startX, s.startY, s.endX, s.endY)) ? compact : merged;
   };
 
   // 同网完全重合过孔去重（保留精确复用，避免重复创建同点过孔）
@@ -1387,9 +1406,37 @@ export function autoRoutePcbGeometry(
     if (!dup) dedupVias.push(v);
   }
 
+  const tracks = dedupOverlappingSameNet(newTracks).flatMap((track) => uncoveredRouteSegments(track, pcb.tracks));
+  // 只对少数残余断网做一次细网格寻路。既有候选铜线是障碍，不修改线宽和间距下限。
+  if (!options?.onlyNet && passResult.unroutedNets.length > 0 && passResult.unroutedNets.length <= 3) {
+    for (const onlyNet of [...passResult.unroutedNets]) {
+      const projected = projectCopper(pcb, [
+        ...tracks.map((t) => ({ op: "add_track" as const, ...t })),
+        ...dedupVias.map((v) => ({ op: "add_via" as const, ...v }))
+      ]);
+      const repair = autoRoutePcbGeometry(projected, { ...options, onlyNet });
+      if (!repair.ok) continue;
+      // 精修可能以更宽的同层线覆盖整段初始候选。仅去掉完全被覆盖的共线段，保留已有工程铜线。
+      for (let i = tracks.length - 1; i >= 0; i--) {
+        const t = tracks[i]!;
+        if (t.net !== onlyNet) continue;
+        if (repair.tracks.some((s) => s.net === t.net && s.layerId === t.layerId && s.widthMil >= t.widthMil &&
+          ((s.startX === s.endX && t.startX === s.startX && t.endX === s.startX) ||
+           (s.startY === s.endY && t.startY === s.startY && t.endY === s.startY)) &&
+          Math.min(s.startX, s.endX) <= Math.min(t.startX, t.endX) && Math.max(s.startX, s.endX) >= Math.max(t.startX, t.endX) &&
+          Math.min(s.startY, s.endY) <= Math.min(t.startY, t.endY) && Math.max(s.startY, s.endY) >= Math.max(t.startY, t.endY))) {
+          tracks.splice(i, 1);
+        }
+      }
+      tracks.push(...repair.tracks);
+      dedupVias.push(...repair.vias);
+      passResult.routedNets.push(onlyNet);
+      passResult.unroutedNets.splice(passResult.unroutedNets.indexOf(onlyNet), 1);
+    }
+  }
   return {
     ok: passResult.unroutedNets.length === 0,
-    tracks: dedupOverlappingSameNet(newTracks).flatMap((track) => uncoveredRouteSegments(track, pcb.tracks)),
+    tracks,
     vias: dedupVias,
     routedNets: passResult.routedNets,
     unroutedNets: passResult.unroutedNets,

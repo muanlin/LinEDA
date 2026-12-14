@@ -123,6 +123,24 @@ export function footprintPadToPcb(
   return pcbPoint(origin.x + rotated.x, origin.y + rotated.y);
 }
 
+/** 旋转焊盘轴对齐外框，单位 mil。叠加封装角与焊盘局部角。 */
+export function padBounds(
+  center: PcbPoint, width: number, height: number, angleDeg: number
+): BoundingBox2D {
+  const rad = normalizeAngleDeg(angleDeg) * Math.PI / 180;
+  const cos = Math.abs(Math.cos(rad));
+  const sin = Math.abs(Math.sin(rad));
+  const dx = (width * cos + height * sin) / 2;
+  const dy = (height * cos + width * sin) / 2;
+  return { minX: center.x - dx, minY: center.y - dy, maxX: center.x + dx, maxY: center.y + dy };
+}
+
+export function aabbGap(a: BoundingBox2D, b: BoundingBox2D): number {
+  const dx = Math.max(0, Math.max(a.minX - b.maxX, b.minX - a.maxX));
+  const dy = Math.max(0, Math.max(a.minY - b.maxY, b.minY - a.maxY));
+  return Math.hypot(dx, dy);
+}
+
 /** 计算二维点集的轴对齐包围盒（AABB） */
 export function computeBBox(
   points: readonly { readonly x: number; readonly y: number }[],

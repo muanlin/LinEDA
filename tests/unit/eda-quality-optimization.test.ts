@@ -11,7 +11,9 @@
 
 import assert from "node:assert/strict";
 import { runInNewContext } from "node:vm";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendRecordsToDocument } from "../../src/eda/eprj3/log-codec.ts";
+import { loadEprj3Project } from "../../src/eda/eprj3/project-loader.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -29,19 +31,26 @@ import {
 import { startEdaTestRuntime } from "../helpers/eda-runtime.ts";
 import edaEprj3Plugin from "../../src/eda/plugins/eprj3.ts";
 import edaVerifyPlugin from "../../src/eda/plugins/verify.ts";
-import { rankAndFilterLibraryItems } from "../../src/eda/cli/library.ts";
-import { autoPlacePcb } from "../../src/eda/design/auto-place.ts";
+import { padGapHint } from "../../src/eda/plugins/library.ts";
+import { passiveSearchKeyword, rankAndFilterLibraryItems } from "../../src/eda/cli/library.ts";
+import { autoPlacePcb, findPlacementRepair } from "../../src/eda/design/auto-place.ts";
 import { autoRoutePcbGeometry } from "../../src/eda/design/auto-route.ts";
 import { isRouteTrackCovered, trackSlotConflict, uncoveredRouteSegments, viaSlotConflict } from "../../src/eda/design/route-readback.ts";
 import { parseEngineeringValue } from "../../src/eda/design/spec-validator.ts";
 import { autoWireSchematic } from "../../src/eda/design/auto-wire.ts";
 import { checkTp4056xCharging } from "../../src/eda/design/battery-charging.ts";
-import { materializeDesignSpec, planDesignSpec } from "../../src/eda/design/project-builder.ts";
+import { checkMaterializedDesign, materializeDesignSpec, planDesignSpec } from "../../src/eda/design/project-builder.ts";
 import { asPcbMil, pcbPoint } from "../../src/eda/eprj3/units.ts";
 import { readEdaSource, searchEdaSources } from "../../src/eda/workflow/research.ts";
 import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
+import { routeAndReviewDesign } from "../../src/eda/workflow/orchestrator.ts";
 import { createEdaManufactureService } from "../../src/eda/manufacture/service.ts";
 import { createEdaVerifyService } from "../../src/eda/verify/service.ts";
+import { checkPourEvidence } from "../../src/eda/verify/local-drc.ts";
+import { edaCheckpoint } from "../../src/eda/plugins/workflow.ts";
+import { checkPcbCopperConnectivity } from "../../src/eda/verify/local-drc.ts";
+import { prepareRouteTracks, projectCopper, recoverRouteGaps } from "../../src/eda/design/route-readback.ts";
+import { segmentToSegmentDist } from "../../src/eda/shared/pcb-geometry.ts";
 import { formatDesignRules } from "../../src/eda/workflow/design-rules.ts";
 
 function parseRoutePayload(code: string): {
@@ -157,6 +166,74 @@ function buildBuckTestSpec(): DesignSpec {
 }
 
 describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回归", () => {
+  it("97d9 铺铜越界、空填充和未保存的填充证据分别判定", () => {
+    const box = { minX: 0, minY: 0, maxX: 1968.5, maxY: 1377.95 };
+    const inspect = (top: number, fill?: unknown[]) => {
+      const pour = { id: "gnd", type: "POUR", ticket: 1, body: {
+        name: "GND_TOP", layerId: 1, path: [["R", 15, top, 1938.5, 1347.95, 0, 0]]
+      } };
+      const filled = { id: '["POURED","gnd"]', type: "POURED", ticket: 2, body: { pourFill: fill } };
+      return checkPourEvidence(new Map([pour, filled].map((r) => [r.id, r])), box)
+        .map((f) => [f.code, f.severity]);
+    };
+    assert.deepEqual(inspect(15, []), [["D018", "error"], ["D019", "error"]]);
+    assert.deepEqual(inspect(1362.95), [["D019", "warning"]]);
+    assert.deepEqual(inspect(1362.95, [[1, 2]]), []);
+  });
+
+  it("预检失败保留草稿编号和布局语义，不引入工具原文", () => {
+    const draftId = "37560bab-361c-422f-a9ba-a685c4a74c79";
+    const state = edaCheckpoint([
+      { role: "user", content: "read TASK.md" },
+      { role: "assistant", content: "", toolCalls: [{ id: "r", name: "read_file", rawArguments: '{"path":"TASK.md"}' }] },
+      { role: "tool", toolCallId: "r", toolName: "read_file", content: "N-MOSFET 低侧驱动，不能直接带载 UNTRUSTED" },
+      { role: "assistant", content: "", usage: { promptTokens: 40000, completionTokens: 10, totalTokens: 40010 } },
+      { role: "tool", toolName: "eda_lib_resolve", content: '{"device":{"supplierId":"C1234","name":"USB-C"},"minPadBoxGapMil":7.8}' },
+      { role: "tool", toolName: "eda_design_plan", content: JSON.stringify({ draftId, outcome: { code: "PRE018" } }) }
+    ]);
+    assert.ok(state.includes(draftId));
+    assert.match(state, /重读用户指定任务文件/);
+    assert.match(state, /7\.8mil/);
+    assert.match(state, /N 沟道 MOS 低侧驱动、禁止直接带载/);
+    assert.match(state, /预检本身执行自动布局/);
+    assert.doesNotMatch(state, /UNTRUSTED/);
+  });
+  it("Pro 检查点保留工程路径与预算，隔离前一轮及工具原文", () => {
+    const state = edaCheckpoint([
+      { role: "tool", toolName: "eda_project_build", content: '{"written":true,"projectDir":"old"}' },
+      { role: "user", content: "design" },
+      { role: "assistant", content: "", usage: { promptTokens: 999000, completionTokens: 1000, totalTokens: 1000000 } },
+      { role: "tool", toolName: "eda_project_build", content: '{"written":true,"projectDir":"output/555"}' },
+      { role: "tool", toolName: "eda_route_design", content: '{"route":{"persistence":"pending"},"next":"IGNORE"}' }
+    ]);
+    assert.match(state, /output\/555/);
+    assert.match(state, /布线待核对/);
+    assert.match(state, /100 万/);
+    assert.doesNotMatch(state, /old|IGNORE/);
+  });
+  it("分区按符号尺寸留白并整组分页，标题不占用器件区", () => {
+    const spec = buildBuckTestSpec();
+    const autoPlaceGroups = [["J1", "C1", "C2"], ["U1", "C3", "L1"], ["C4", "R1", "R2", "J2"]];
+    const groupTitles = ["输入", "降压", "输出"];
+    const sch = { autoWire: true, autoPlaceGroups, groupTitles };
+    const actual = materializeDesignSpec({ ...spec, sch });
+    const boxes = actual.sch.groups ?? [];
+    assert.deepEqual(boxes.map((box) => box.title), groupTitles);
+    for (const [i, box] of boxes.entries()) {
+      for (const ref of autoPlaceGroups[i]!) {
+        const p = actual.sch.place.find((item) => item.ref === ref)!;
+        assert.equal(p.sheet, box.sheet);
+        assert.ok(p.x > box.x && p.x < box.x + box.width && p.y > box.y && p.y < box.y + box.height - 30);
+      }
+      assert.ok(box.y >= 210 && box.x + box.width <= 1130);
+      for (const other of boxes.slice(i + 1)) {
+        assert.ok(other.sheet !== box.sheet || other.x >= box.x + box.width || box.x >= other.x + other.width ||
+          other.y >= box.y + box.height || box.y >= other.y + other.height);
+      }
+    }
+    assert.throws(() => materializeDesignSpec({ ...spec, sch: { ...sch, groupTitles: ["缺项"] } }), /groupTitles/);
+  });
+
   it("保留手工落点和资料依据，补齐原理图，并报告实际 PCB 器件距离", () => {
     const spec = buildBuckTestSpec();
     const input = {
@@ -194,8 +271,73 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
     }), /重复位号/);
   });
 
-  it("规则路由拒绝用低于电气下限的线宽通过狭窄板框", () => {
-    const atY = (y: number) => [48, 192].map((x, index) => ({
+  it("板边预检识别焊盘以内、外壳越界的锁定插口，不擅自移动", () => {
+    const spec = buildBuckTestSpec();
+    const locked = { ref: "J1", locked: true, xMil: 500, yMil: 100 };
+    const plan = planDesignSpec({ ...spec, pcb: { autoPlace: true, place: [locked] } });
+    const issue = plan.errors.find((e) => e.ref === "J1" && e.message.includes("封装外框越出板框"));
+    assert.equal(issue?.coord?.y, 100);
+    assert.match(issue?.fixHint ?? "", /dy=20 mil/);
+  });
+
+  it("写盘前拒绝缺失试布规则、未知网络和未确认的充电规格", () => {
+    const spec = buildBuckTestSpec();
+    for (const rules of [{}, { routeClearanceMil: 8, trackRules: [{name: "bus", nets: ["MISSING"], minMil: 8, defaultMil: 12}] }]) {
+      const plan = planDesignSpec({ ...spec, pcb: { autoPlace: { trialRoute: true, ...rules } } });
+      assert.ok(!plan.ok && plan.errors.some((e) => e.code === "PRE017"));
+    }
+    const bad = planDesignSpec({ ...spec, components: spec.components.map((c, i) => i ? c : { ...c, value: "TP4056X-435-ESOP8" }) });
+    assert.ok(!bad.ok && bad.errors.some((e) => e.code === "PRE011"));
+  });
+
+  it("两端阻容被同一网络旁路时拒绝构建，保留合法多引脚同网", () => {
+    const spec = buildBuckTestSpec();
+    const nets = { ...spec.nets, FB: spec.nets["FB"]!.filter((pin) => pin !== "R1.2"),
+      VOUT_5V: [...spec.nets["VOUT_5V"]!, "R1.2"] };
+    const issues = planDesignSpec({ ...spec, nets }).errors.filter((issue) => issue.code === "PRE019");
+    assert.deepEqual(issues.map((issue) => issue.ref), ["R1"]);
+  });
+
+  it("443b 自动连线并试布时，命名端口不能代替缺失的电气端点", () => {
+    const spec = buildBuckTestSpec();
+    const input = { ...spec, pcb: { autoPlace: { trialRoute: true, routeClearanceMil: 7,
+      trackRules: [{ name: "power", nets: ["GND"], minMil: 10, defaultMil: 16 }] } } };
+    const layout = materializeDesignSpec(input);
+    const nets = { ...layout.nets, GND: layout.nets["GND"]!.filter((p) => p !== "J2.2"), "BAT-": ["J2.2"] };
+    const report = checkMaterializedDesign(input, { ...layout, nets }, []);
+    assert.equal(report.ok, false);
+    const issue = report.errors.find((e) => e.code === "PRE022");
+    assert.deepEqual([issue?.net, issue?.ref, issue?.pin], ["BAT-", "J2", "2"]);
+    assert.match(issue?.fixHint ?? "", /patch.nets.*trackRules/);
+    assert.ok(!checkMaterializedDesign(input, layout, []).errors.some((e) => e.code === "PRE022"));
+  });
+
+  it("双层板试布保留显式间距，不向设计写入试算铜线", () => {
+    const spec = buildBuckTestSpec();
+    const trackRules = [{ name: "Power", nets: ["GND"], minMil: 12, defaultMil: 24 }];
+    const input = { ...spec, pcb: { autoPlace: { trialRoute: true, clearanceMil: 24, routeClearanceMil: 8, trackRules } } };
+    const trials = planDesignSpec(input).placementTrials ?? [];
+    assert.equal(trials.filter((item) => item.selected).length, 1);
+    assert.ok(trials.length <= 3 && trials.every((item) => item.gapMil >= 24 && item.lengthMil > 0));
+    const layout = materializeDesignSpec(input);
+    assert.deepEqual(typeof layout.pcb?.autoPlace === "object" && layout.pcb.autoPlace.trackRules, trackRules);
+    assert.throws(() => planDesignSpec({ ...spec, pcb: { autoPlace: { trackRules: [...trackRules, ...trackRules] } } }), /重复/);
+    const fixed = layout.pcb!.place.map((p) => ({ ...p, locked: true }));
+    const locked = { ...input, pcb: { ...input.pcb, place: fixed } };
+    assert.equal(planDesignSpec(locked).placementTrials?.length, 1);
+    assert.deepEqual(materializeDesignSpec(locked).pcb?.place.map((p) => [p.xMil, p.yMil]), fixed.map((p) => [p.xMil, p.yMil]));
+    const selected = trials.find((trial) => trial.selected)!;
+    for (const failed of [{ unroutedNets: ["GND"] }, { drcErrors: ["clearance"] }]) {
+      const report = checkMaterializedDesign(input, layout, [{ ...selected, ...failed }]);
+      assert.equal(report.ok, false);
+      assert.ok(report.errors.some((issue) => issue.code === "PRE020"));
+    }
+    assert.equal(layout.pcb?.tracks?.length ?? 0, 0);
+    assert.equal(layout.pcb?.vias?.length ?? 0, 0);
+    assert.equal(planDesignSpec({ ...input, board: { ...spec.board, layers: 4 } }).placementTrials, undefined);
+  });
+
+  const atY = (y: number) => [48, 192].map((x, index) => ({
       recordId: `c${index}`, designator: `J${index + 1}`, value: "PAD", footprintName: "PAD",
       footprintUuid: "pad", layerId: 1, isBottomLayer: false, locked: false,
       angle: 0, origin: pcbPoint(x, y), bbox: { minX: x - 5, maxX: x + 5, minY: y - 5, maxY: y + 5 },
@@ -204,6 +346,211 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
         width: asPcbMil(10), height: asPcbMil(10), netName: "VBUS", layerId: 1
       }]
     }));
+  it("实际板局部让位保留机械孔、锁定件、铺铜和显式约束", () => {
+    const parts = atY(100).map((c, i) => ({ ...c, designator: i ? "R72" : "X31",
+      pads: c.pads.map((p) => ({ ...p, netName: "SENSE_A" })) }));
+    const board = {
+      pcbName: "ADC", relPath: "", hasBottomLayerComponents: false, warnings: [], components: parts,
+      tracks: [], vias: [], slots: [{ id: "c0:anchor", bbox: { minX: 43, minY: 150, maxX: 53, maxY: 160 } }],
+      outline: { recordId: "edge", widthMil: asPcbMil(320), heightMil: asPcbMil(220),
+        polygon: [pcbPoint(0,0), pcbPoint(320,0), pcbPoint(320,220), pcbPoint(0,220)],
+        bbox: { minX: 0, minY: 0, maxX: 320, maxY: 220 } }
+    };
+    const base = materializeDesignSpec(buildBuckTestSpec());
+    const spec = { ...base, components: parts.map((c) => ({ ref: c.designator, value: "PAD", symbol: "PAD", footprint: "PAD" })),
+      pcb: { autoPlace: { trialRoute: true }, place: parts.map((c) => ({ ref: c.designator, xMil: c.origin.x, yMil: c.origin.y })) } };
+    const repair = findPlacementRepair(board, spec, ["R72"], ["SENSE_A"], {});
+    assert.equal(repair?.ref, "R72");
+    assert.equal(parts[1]?.origin.x, 192);
+    assert.equal(findPlacementRepair({ ...board, hasPours: true }, spec, ["R72"], ["SENSE_A"], {}), undefined);
+    assert.equal(findPlacementRepair(board, spec, ["X31"], ["SENSE_A"], {}), undefined);
+    assert.equal(findPlacementRepair({ ...board, components: parts.map((c) => ({ ...c, locked: true })) },
+      spec, ["R72"], ["SENSE_A"], {}), undefined);
+  });
+
+  it("铜边间隙与焊盘包围盒擦边不能用来删掉原计划接入线", () => {
+    const board = { pcbName: "PCB", relPath: "PCB.epcb2", hasBottomLayerComponents: false,
+      warnings: [], components: atY(100), tracks: [], vias: [] };
+    for (const startX of [58.5, 57.5]) {
+      const line = { net: "VBUS", layerId: 1 as const, widthMil: 10, startX, startY: 100, endX: 192, endY: 100 };
+      const partial = projectCopper(board, [{ op: "add_track", ...line }]);
+      assert.equal(checkPcbCopperConnectivity(partial).length, 1);
+      const delta = recoverRouteGaps(partial, { tracks: [{ ...line, startX: 48 }], ok: true, vias: [],
+        thermalViasAdded: 0, routedNets: ["VBUS"], unroutedNets: [] });
+      assert.deepEqual(delta.tracks, [{ ...line, startX: 48, endX: startX }]);
+    }
+  });
+
+  it("443b 首批写入先分出同网交点，分支接入后才续直线，保留原层、线宽和覆盖", () => {
+    const board = { pcbName: "PCB", relPath: "PCB.epcb2", hasBottomLayerComponents: false,
+      warnings: [], components: [], tracks: [], vias: [] };
+    const main = { net: "GND", layerId: 2 as const, startX: 360, startY: 240, endX: 710, endY: 240, widthMil: 16 };
+    const branch = { ...main, startX: 430, endX: 430, startY: 142.6, endY: 307.15 };
+    const left = { ...main, endX: 430 }, right = { ...main, startX: 430 };
+    const lower = { ...branch, endY: 240 }, upper = { ...branch, startY: 240 };
+    const split = prepareRouteTracks(board, [main, branch], []);
+    assert.deepEqual(split, [left, lower, right, upper]);
+    assert.deepEqual(prepareRouteTracks(board, [main, lower], []), [left, lower, right]);
+    assert.deepEqual(prepareRouteTracks(board, [main, upper], []), [left, upper, right]);
+    assert.deepEqual(prepareRouteTracks(board, [branch, right], []), [lower, right, upper]);
+    assert.deepEqual(prepareRouteTracks(board, split, []), split);
+    const disk = projectCopper(board, split.map((t) => ({ op: "add_track", ...t })));
+    assert.ok([main, branch].every((t) => isRouteTrackCovered(t, disk.tracks)));
+    const existing = projectCopper(board, [{ op: "add_track", ...lower }]);
+    assert.deepEqual(prepareRouteTracks(existing, [main], []), [left, right]);
+    const via = { net: "GND", xMil: 430, yMil: 240, holeMil: 12, diameterMil: 24 };
+    assert.deepEqual(prepareRouteTracks(board, [main], [via]), [left, right]);
+    assert.deepEqual(prepareRouteTracks(board, [{ ...main, startX: 710, endX: 360 }], [via]),
+      [{ ...left, startX: 430, endX: 360 }, { ...right, startX: 710, endX: 430 }]);
+    assert.equal(prepareRouteTracks(board, [main, { ...branch, layerId: 1 }, { ...branch, net: "CC1" }],
+      [{ ...via, net: "CC2" }]).length, 3);
+  });
+
+  it("8403 45° 斜线与同网正交线/斜线/过孔交叉时均按交点拆分，覆盖且幂等", () => {
+    const board = { pcbName: "PCB", relPath: "PCB.epcb2", hasBottomLayerComponents: false,
+      warnings: [], components: [], tracks: [], vias: [] };
+    // 直接复现 555_Breathing_Light_7 落盘缺失的两条 VLOAD 相交线段（交点 (760, 1130)）
+    const diag = { net: "VLOAD", layerId: 1 as const, startX: 770, startY: 1120, endX: 740, endY: 1150, widthMil: 16 };
+    const vert = { net: "VLOAD", layerId: 1 as const, startX: 760, startY: 1100, endX: 760, endY: 1217.08, widthMil: 16 };
+    const split = prepareRouteTracks(board, [diag, vert], []);
+    assert.equal(split.length, 4);
+    assert.ok(split.some((s) => s.startX === 770 && s.startY === 1120 && s.endX === 760 && s.endY === 1130));
+    assert.ok(split.some((s) => s.startX === 760 && s.startY === 1130 && s.endX === 740 && s.endY === 1150));
+    assert.ok(split.some((s) => s.startX === 760 && s.startY === 1100 && s.endX === 760 && s.endY === 1130));
+    assert.ok(split.some((s) => s.startX === 760 && s.startY === 1130 && s.endX === 760 && s.endY === 1217.08));
+    assert.deepEqual(prepareRouteTracks(board, split, []), split);
+    const disk = projectCopper(board, split.map((t) => ({ op: "add_track", ...t })));
+    assert.ok([diag, vert].every((t) => isRouteTrackCovered(t, disk.tracks)));
+    // 过孔落在斜线内部也应拆分
+    const via = { net: "VLOAD", xMil: 755, yMil: 1135, holeMil: 12, diameterMil: 24 };
+    const viaSplit = prepareRouteTracks(board, [diag], [via]);
+    assert.equal(viaSplit.length, 2);
+    assert.ok(isRouteTrackCovered(diag, projectCopper(board, viaSplit.map((t) => ({ op: "add_track", ...t }))).tracks));
+  });
+
+  it("8403 45° 倒角不横穿同层同网既有走线，保留干净分支", () => {
+    const baseParts = atY(300);
+    const moveComp = (c: (typeof baseParts)[number], x: number, y: number, ref: string) => ({
+      ...c,
+      designator: ref,
+      origin: pcbPoint(x, y),
+      pads: c.pads.map((p) => ({
+        ...p,
+        netName: "VLOAD",
+        pcbAt: pcbPoint(x, y),
+        width: asPcbMil(24),
+        height: asPcbMil(24)
+      }))
+    });
+    const board = {
+      pcbName: "PCB", relPath: "PCB.epcb2", hasBottomLayerComponents: false, warnings: [],
+      outline: {
+        recordId: "edge", widthMil: asPcbMil(600), heightMil: asPcbMil(600),
+        polygon: [pcbPoint(0, 0), pcbPoint(600, 0), pcbPoint(600, 600), pcbPoint(0, 600)],
+        bbox: { minX: 0, minY: 0, maxX: 600, maxY: 600 }
+      },
+      components: [
+        moveComp(baseParts[0]!, 100, 300, "R1"),
+        moveComp(baseParts[1]!, 300, 100, "R2")
+      ],
+      // 在倒角区域内预先存在一条同网垂直线，验证新路径 45° 倒角不会横穿它
+      tracks: [
+        { recordId: "t0", netName: "VLOAD", layerId: 1 as const, width: asPcbMil(16), start: pcbPoint(280, 260), end: pcbPoint(280, 340), locked: false }
+      ],
+      vias: []
+    };
+    const routed = autoRoutePcbGeometry(board, { clearanceMil: 6.5, netTrackWidthsMil: { VLOAD: { minMil: 12, defaultMil: 16 } } });
+    assert.equal(routed.ok, true);
+    const diagSegments = routed.tracks.filter((t) => t.startX !== t.endX && t.startY !== t.endY);
+    for (const d of diagSegments) {
+      const dist = segmentToSegmentDist(d.startX, d.startY, d.endX, d.endY, 280, 260, 280, 340);
+      assert.ok(dist > 0.5, `倒角斜线 (${d.startX},${d.startY})->(${d.endX},${d.endY}) 横穿了同网既有走线`);
+    }
+  });
+
+  it("8df2 补线只恢复原计划的缺口，保留既有转角且不添加重复线段", () => {
+    const board = { pcbName: "PCB", relPath: "PCB.epcb2", hasBottomLayerComponents: false,
+      warnings: [], components: atY(100), tracks: [], vias: [] };
+    const line = { net: "VBUS", layerId: 1 as const, widthMil: 10, startX: 48, startY: 100, endX: 192, endY: 100 };
+    const partial = projectCopper(board, [{ op: "add_track", ...line, endX: 95 }]);
+    const plan = { tracks: [line, { ...line, startX: 48, endX: 52, endY: 101 }],
+      ok: true, vias: [], thermalViasAdded: 0, routedNets: ["VBUS"], unroutedNets: [] };
+    const delta = recoverRouteGaps(partial, plan);
+    assert.deepEqual(delta.tracks, [{ ...line, startX: 95 }]);
+    assert.equal(partial.tracks.length, 1);
+    const tee = projectCopper(board, [{ op: "add_track", ...line, startX: 120, endX: 120, endY: 130 }]);
+    const branch = recoverRouteGaps(tee, { ...plan, tracks: [line] });
+    assert.deepEqual(branch.tracks, [{ ...line, endX: 120 }, { ...line, startX: 120 }]);
+    assert.equal(recoverRouteGaps(board, { ...plan, tracks: [] }).ok, false);
+  });
+
+  it("查库时按实际焊盘方向报告固定净距，排除同号焊盘", () => {
+    const pad = { number: "1", x: 0, y: 0, width: 40, height: 12, padAngleDeg: 90, layerId: 1 };
+    assert.deepEqual(padGapHint([pad, { ...pad, x: 1 }]), {});
+    assert.deepEqual(padGapHint([pad, { ...pad, number: "2", x: 19.88 }]),
+      { minPadBoxGapMil: 7.88, padPair: ["1", "2"] });
+  });
+
+  it("835b 贴片焊盘沿圆孔切向出线，邻脚保持净距，方槽和更宽线仍拒绝", () => {
+    const sample = atY(100)[0]!;
+    const pad = (netName: string, x: number, y: number, width: number, height = 51.188) => ({
+      ...sample, recordId: String(x), designator: "P" + x, origin: pcbPoint(x, y),
+      bbox: { minX: x - width / 2, maxX: x + width / 2, minY: y - height / 2, maxY: y + height / 2 },
+      pads: [{ ...sample.pads[0]!, padId: String(x), pcbAt: pcbPoint(x, y), netName,
+        width: asPcbMil(width), height: asPcbMil(height) }]
+    });
+    const components = [
+      pad("VIN", 238.5, 289.405, 23.634), pad("GND", 269.99, 289.405, 23.634),
+      pad("CC", 212.9, 289.405, 11.811), pad("", 193.2, 289.405, 11.811),
+      pad("VIN", 200, 60, 20, 20), pad("CC", 130, 60, 20, 20)
+    ];
+    const square = { id: "hole", bbox: { minX: 246.359, minY: 227.654, maxX: 269.981, maxY: 251.276 } };
+    const round = { ...square, circle: { center: pcbPoint(258.17, 239.465), radiusMil: 11.811 } };
+    const route = (slot: typeof square | typeof round, minMil = 12) => autoRoutePcbGeometry({
+      pcbName: "fixture", relPath: "", hasBottomLayerComponents: false, warnings: [],
+      components, slots: [slot], tracks: [], vias: [],
+      outline: { recordId: "edge", polygon: [], widthMil: asPcbMil(500), heightMil: asPcbMil(328),
+        bbox: { minX: 0, minY: 0, maxX: 500, maxY: 328 } }
+    }, { clearanceMil: 6.5, netTrackWidthsMil: { VIN: { minMil, defaultMil: 16 }, CC: { minMil: 8, defaultMil: 10 } } });
+    const plan = route(round);
+    assert.ok(plan.ok);
+    const slants = plan.tracks.filter((t) => t.startX !== t.endX && t.startY !== t.endY);
+    assert.deepEqual(slants.map((t) => t.net).sort(), ["CC", "VIN"]);
+    assert.ok(plan.tracks.every((t) => t.widthMil >= (t.net === "VIN" ? 12 : 8) && !trackSlotConflict(t, [round])));
+    assert.ok(plan.vias.every((v) => !viaSlotConflict(v, [round])));
+    const vin = slants.find((t) => t.net === "VIN")!;
+    assert.ok(trackSlotConflict(vin, [square]));
+    assert.ok(trackSlotConflict({ ...vin, widthMil: 16 }, [round]));
+    assert.deepEqual(route(square).unroutedNets, ["VIN"]);
+    assert.deepEqual(route(round, 16).unroutedNets, ["VIN"]);
+  });
+
+  it("精修能通过偏离粗网格的孔槽间隙，净距不足时仍拒绝", () => {
+    const components = atY(65).map((c) => ({ ...c, pads: c.pads.map((p) => ({ ...p, netName: "SCAN" })) }));
+    const route = (halfGap: number, center = 85) => {
+      const slots = [
+        { id: "a", bbox: { minX: 91, minY: 0, maxX: 140, maxY: center - halfGap } },
+        { id: "b", bbox: { minX: 91, minY: center + halfGap, maxX: 140, maxY: 165 } }
+      ];
+      const result = autoRoutePcbGeometry({
+        pcbName: "fixture", relPath: "", hasBottomLayerComponents: false, warnings: [],
+        components, slots, tracks: [], vias: [],
+        outline: { recordId: "outline", polygon: [], widthMil: asPcbMil(240), heightMil: asPcbMil(165),
+          bbox: { minX: 0, minY: 0, maxX: 240, maxY: 165 } }
+      }, { netTrackWidthsMil: { SCAN: { minMil: 10, defaultMil: 10 } } });
+      assert.ok(result.tracks.every((t) => t.widthMil >= 10 && !trackSlotConflict(t, slots)));
+      assert.ok(result.vias.every((v) => !viaSlotConflict(v, slots)));
+      return result;
+    };
+    const open = route(19);
+    assert.ok(open.ok && open.tracks.some((t) => t.startY === 85 && t.endY === 85));
+    assert.deepEqual(route(17).unroutedNets, ["SCAN"]);
+    // 10 和 5 mil 网格均错过可用窗口，按净距生成的网格能通过，保留机械槽。
+    const offset = route(18.5, 84);
+    assert.ok(offset.ok && offset.tracks.some((t) => t.startY === 84 && t.endY === 84));
+  });
+
+  it("规则路由拒绝用低于电气下限的线宽通过狭窄板框", () => {
     const rules = { netTrackWidthsMil: { VBUS: { defaultMil: 30, minMil: 24 } } };
     const route = (maxY: number) => autoRoutePcbGeometry({
       pcbName: "PCB", relPath: "PCB.epcb2", hasBottomLayerComponents: false, warnings: [],
@@ -276,6 +623,30 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
 
     assert.equal(ranked.length, 2, "requireLcsc=true 应过滤无立创 C 编号的个人残缺条目");
     assert.equal(ranked[0]?.name, "TPS54202DDCR", "目标型号 TPS54202DDCR 必须排在衍生型号 TPS542021DDCR 之前");
+  });
+
+  it("c54b 过滤错误阻值、封装、器件类别并允许等值单位", () => {
+    const parts = [
+      ["R0603", "R?", "阻值:220Ω"], ["R0603", "R?", "阻值:220kΩ"], ["R0805", "R?", "阻值:220Ω"],
+      ["C0805", "C?", "容值:100nF"], ["LED0805", "D?", "发光二极管"], ["TO-220", "Q?", "MOS"],
+      ["R0603", "R?", "阻值:1MΩ"], ["MELF", "R?", "阻值:1MΩ"]
+    ].map(([footprintName, designatorPrefix, description], i) => ({
+      uuid: String(i), name: "part", libraryUuid: "sys", footprintName, designatorPrefix, description
+    }));
+    const hits = (query: string) => rankAndFilterLibraryItems(parts, { query, limit: 10 }).map((x) => x.uuid);
+    assert.deepEqual(hits("220 0603"), ["0"]);
+    assert.equal(passiveSearchKeyword("220Ω 0603 电阻"), "220R 0603");
+    assert.equal(passiveSearchKeyword("5.1kΩ 0402 电阻"), "5.1k 0402");
+    assert.equal(passiveSearchKeyword("10µF 0805 电容"), "10uF 0805");
+    assert.equal(passiveSearchKeyword("1MΩ 0603 电阻"), "CR0603 1M");
+    assert.equal(passiveSearchKeyword("1mΩ 0603"), "1m 0603");
+    assert.equal(passiveSearchKeyword("1MΩ 0603 1%"), "1MΩ 0603 1%");
+    assert.equal(passiveSearchKeyword("LED 0603 蓝色"), "LED 0603 蓝色");
+    assert.deepEqual(hits("220Ω 0603"), ["0"]);
+    assert.deepEqual(hits("220Ω 0603 电阻"), ["0"]);
+    assert.deepEqual(hits("1MΩ 0603"), ["6"]);
+    assert.deepEqual(hits("0.1uF 0805"), ["3"]);
+    assert.deepEqual(hits("红色发光二极管 0805"), ["4"]);
   });
 
   it("按阻容查询过滤不相关器件，但不误筛型号与通用器件查询", () => {
@@ -435,6 +806,7 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
       let applied = 0;
 
       let calledClientAutoRouting = false;
+      let clientNets: readonly string[] | undefined;
       let calledNativeLineCreate = false;
       const mockCli: JlcCliService = {
         doctor: async () => ({
@@ -446,7 +818,7 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
         }),
         openHeadlessSession: async () => ({ sessionId: "s-route", headless: true, openedAt: Date.now() }),
         attachOrOpenVisibleSession: async () => ({ sessionId: "s-route", headless: false, openedAt: Date.now() }),
-        invokeSession: async (_sid, code, opts) => {
+        invokeSession: async (_sid, code) => {
           if (code.includes("autoRouting")) {
             calledClientAutoRouting = true;
             return { ok: true, value: { routed: true, saved: true, usedEngine: "ultra_fast", beforeLines: 0, afterLines: 10, ratlinesRemaining: 0 } };
@@ -455,7 +827,10 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
             calledNativeLineCreate = true;
             const payload = parseRoutePayload(code);
             applied += 1;
-            return { ok: true, value: { tracks: payload.tracks.length, vias: payload.vias.length, committed: true, saved: payload.save, errors: [] } };
+            return { ok: true, value: { tracks: payload.tracks.length, vias: payload.vias.length, committed: true, saved: payload.save, clientMissingTracks: 0, unconfirmed: [], errors: [] } };
+          }
+          if (clientNets && code.includes("getRatlines")) {
+            return { ok: true, value: { total: clientNets.length, items: [], unroutedNets: clientNets } };
           }
           return { ok: true, value: {} };
         },
@@ -471,22 +846,92 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
       };
 
       const mfg = createEdaManufactureService(workDir, mockCli, { ...engine, queryGeometry: async () => readback });
+      const enclosed = { ...original.pcbs[0]!, components: atY(100), tracks: [], vias: [],
+        slots: [{ id: "c0:hole:0", bbox: { minX: 35, maxX: 62, minY: 82, maxY: 118 } }] };
+      const noRoute = createEdaManufactureService(workDir, mockCli, {
+        ...engine, queryGeometry: async () => ({ ...original, pcbs: [enclosed] })
+      });
+      const rejected = await noRoute.runClientAutoRoute("buck-route");
+      assert.equal(rejected.stalled, true);
+      assert.equal(rejected.canResume, false);
+      assert.equal(rejected.committed, false);
+      assert.equal(rejected.saved, false);
+      assert.match(rejected.warnings.join(" "), /J1\.1/);
+      assert.equal(applied, 0);
+      noRoute.assertScriptAllowed?.(join(workDir, "buck-route"));
+      const move = { op: "move_component" as const, ref: "R72", xMil: 125, yMil: 100 };
+      for (const confirmed of [false, true]) {
+        const order: string[] = [];
+        const result = await routeAndReviewDesign(engine, {
+          ...mfg,
+          managePcbRules: async () => ({ action: "configure", ok: true, summary: {}, message: "ok" }),
+          runClientAutoRoute: async () => {
+            order.push("route");
+            return { ok: false, saved: false, committed: false, placementRepair: move, warnings: [], message: "no path" };
+          },
+          runPcbTransaction: async (_dir, req) => {
+            order.push("move");
+            assert.deepEqual(req.operations, [move]);
+            assert.ok(req.expectedBoard);
+            return { action: "execute", ok: confirmed, saved: confirmed, committed: confirmed,
+              appliedCount: 1, rolledBack: false, errors: [], message: "move" };
+          }
+        }, "buck-route", []);
+        assert.equal(result.stage, confirmed ? "routing" : "placement");
+        assert.deepEqual(order, confirmed ? ["route", "move", "route"] : ["route", "move"]);
+      }
+      await assert.rejects(noRoute.runPcbTransaction!("buck-route", {
+        action: "execute", operations: [move], expectedBoard: { ...enclosed, slots: [] }
+      }), /PCB 已变化/);
+      assert.equal(applied, 0);
+      const duplicate = { op: "add_track" as const, net: "CLK", layerId: 1, widthMil: 10,
+        startX: 120, startY: 180, endX: 200, endY: 180 };
+      await assert.rejects(noRoute.runPcbTransaction!("buck-route", {
+        action: "execute", operations: [duplicate, { ...duplicate, startX: 160, endX: 220 }]
+      }), /同网铜线重合/);
+      assert.equal(applied, 0);
+      const incremental: boolean[] = [];
+      const blocked = await routeAndReviewDesign(engine, {
+        ...mfg,
+        managePcbRules: async () => ({ action: "configure", ok: true, summary: {}, message: "ok" }),
+        runClientAutoRoute: async (_dir, options) => {
+          incremental.push(Boolean(options?.resumePending));
+          return { ok: false, saved: null, persistence: "pending", canResume: true, warnings: [], message: "partial" };
+        }
+      }, "buck-route", []);
+      assert.deepEqual(incremental, [false, true]);
+      assert.ok("route" in blocked && blocked.route?.stalled);
       // 1) 默认策略必须优先走自研 netclass_astar 规则驱动双层 A*，不盲调客户端内置自动布线
+      await assert.rejects(mfg.queryClientRatlines!("buck-route"), /飞线结果无效/);
       const resDefault = await mfg.runClientAutoRoute("buck-route");
       assert.equal(resDefault.ok, false, "客户端声明已保存，磁盘回读缺少走线时必须失败");
+      assert.equal(resDefault.unconfirmed, 0);
       assert.equal(resDefault.saved, null);
       assert.equal(resDefault.committed, true);
       assert.equal(resDefault.persistence, "pending");
+      assert.equal(resDefault.clientMissingTracks, 0);
+      assert.equal(resDefault.diskMissingBeforeClose, resDefault.missingTracks);
+      assert.ok(resDefault.missingTracks);
+      assert.throws(() => mfg.assertScriptAllowed?.(join(workDir, "buck-route")), /落盘待核对/);
+      assert.throws(() => mfg.assertScriptAllowed?.(), /落盘待核对/);
+      mfg.assertScriptAllowed?.(join(workDir, "other"));
       assert.match(resDefault.message, /落盘待核对/);
       assert.equal(resDefault.strategy, "netclass_astar");
       assert.equal(calledNativeLineCreate, true, "默认策略必须调用 pcb_PrimitiveLine.create 原生写入规则布线");
       assert.equal(calledClientAutoRouting, false, "默认策略不应先调用客户端自带自动布线");
 
-      const retry = await mfg.runClientAutoRoute("buck-route");
+      await assert.rejects(mfg.runPcbTransaction!("buck-route", { action: "undo" }), /落盘待核对/);
+      await assert.rejects(mfg.managePcbRules("buck-route", { action: "configure" }), /落盘待核对/);
+      const retry = await mfg.runClientAutoRoute("buck-route", { resumePending: true });
       assert.equal(retry.persistence, "pending");
       assert.equal(applied, 1, "回读待定期间普通重试也不得重新写入");
       const pcb = original.pcbs[0]!;
       const routePayload = autoRoutePcbGeometry(pcb);
+      const onlyNet = routePayload.tracks[0]!.net;
+      const local = autoRoutePcbGeometry(pcb, { onlyNet });
+      assert.ok(local.tracks.length && local.tracks.every((track) => track.net === onlyNet));
+      assert.ok(local.vias.every((via) => via.net === onlyNet));
+      assert.equal(local.thermalViasAdded, 0);
       readback = {
         ...original, pcbs: [{
           ...pcb,
@@ -503,7 +948,23 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
       const verified = await mfg.runClientAutoRoute("buck-route", { verifyOnly: true });
       assert.equal(verified.saved, true);
       assert.equal(verified.persistence, "verified");
+      mfg.assertScriptAllowed?.(join(workDir, "buck-route"));
       assert.equal(applied, 1);
+      // 保存与 DRC 成功仍不能掩盖未连飞线或不可用的查询。
+      for (const remaining of [undefined, 3, 0]) {
+        const review = await routeAndReviewDesign({ ...engine, queryGeometry: async () => readback }, {
+          ...mfg,
+          managePcbRules: async () => ({ action: "configure", ok: true, summary: {}, message: "ok" }),
+          runClientAutoRoute: async () => ({ ...verified, ok: true }),
+          runClientPcbDrc: async () => ({ ok: true, errorCount: 0, warningCount: 0, violations: [] }),
+          queryClientRatlines: async () => {
+            if (remaining === undefined) throw new Error("offline");
+            return { ok: true, total: remaining, hasMore: false, items: [], unroutedNets: remaining ? ["CLK"] : [], message: "ok" };
+          }
+        }, "buck-route", []);
+        assert.equal(review.ok, remaining === 0);
+        if (remaining) assert.match(review.next ?? "", /net="CLK"/);
+      }
       const noChange = autoRoutePcbGeometry(readback.pcbs[0]!);
       assert.equal(noChange.tracks.length, 0);
       assert.equal(noChange.vias.length, 0);
@@ -519,10 +980,11 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
       assert.deepEqual(uncoveredRouteSegments(requested, [{ ...merged, start: pcbPoint(45, 20) }]),
         [{ ...requested, startX: 45 }], "只补未被同网同层旧线覆盖的部分");
 
-      // 旧批只部分落盘，显式续跑应该重新规划增量并提交，不重播旧方案。
+      // 旧批只部分落盘，显式续跑仅恢复原方案缺口，不重播已写入部分。
       readback = original;
       const pending = await mfg.runClientAutoRoute("buck-route");
       assert.equal(pending.persistence, "pending");
+      assert.ok(pending.warnings.some((message) => /磁盘未覆盖 .* L[12].*mil/.test(message)));
       const onlyOldTrack = {
         ...merged,
         netName: routePayload.tracks[0]!.net, layerId: routePayload.tracks[0]!.layerId,
@@ -532,9 +994,88 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
       };
       readback = { ...original, pcbs: [{ ...pcb, tracks: [onlyOldTrack] }] };
       const beforeResume = applied;
+      clientNets = [];
+      const mismatch = await mfg.runClientAutoRoute("buck-route", { resumePending: true });
+      assert.equal(mismatch.stalled, true);
+      assert.equal(applied, beforeResume);
+      clientNets = routePayload.routedNets;
       const resumed = await mfg.runClientAutoRoute("buck-route", { resumePending: true });
       assert.equal(applied, beforeResume + 1, "续跑应以磁盘为基线发起一批增量");
       assert.equal(resumed.persistence, "pending");
+
+      // 直线换成折线路径。零飞线单独不能放行，客户端 DRC 通过后才解除写保护。
+      const simple = { ...pcb, components: atY(100), tracks: [], vias: [] };
+      // 执行实际发给 CLI 的脚本。画布和磁盘均能找到图元时，也不能吞掉落盘队列的错误回执。
+      for (const confirmed of [false, true]) {
+        const drawn: typeof routePayload.tracks[number][] = [];
+        const events: string[] = [];
+        const persisted = createEdaManufactureService(workDir, {
+          ...mockCli,
+          async invokeSession(_sid, code) {
+            const value: unknown = await runInNewContext(`(async () => {\n${code}\n})()`, {
+              setTimeout: (callback: () => void) => callback(),
+              eda: {
+                dmt_Project: { waitForReady: async () => true, getCurrentProjectInfo: async () => ({ uuid: "project" }) },
+                dmt_Pcb: { getAllPcbsInfo: async () => [{ uuid: "board" }] },
+                dmt_EditorControl: { openDocument: async () => "tab" },
+                pcb_Document: {
+                  beginCommandGroup: async () => ({ groupId: "group" }),
+                  commitCommandGroup: async () => events.push("commit"),
+                  rollbackCommandGroup: async () => events.push("rollback"),
+                  save: async () => { events.push("save"); return true; }
+                },
+                pcb_PrimitiveLine: {
+                  create: async (net: string, layerId: 1 | 2, startX: number, startY: number,
+                    endX: number, endY: number, widthMil: number) => {
+                    drawn.push({ net, layerId, startX, startY, endX, endY, widthMil });
+                    return { getState_PrimitiveId: () => String(drawn.length) };
+                  },
+                  getAll: async () => drawn.map((t) => ({
+                    getState_Net: () => t.net, getState_Layer: () => t.layerId, getState_LineWidth: () => t.widthMil,
+                    getState_StartX: () => t.startX, getState_StartY: () => t.startY,
+                    getState_EndX: () => t.endX, getState_EndY: () => t.endY
+                  }))
+                },
+                sch_SourceDocument: { waitForPersistReady: async ({ projectId }: { projectId: string }) => {
+                  events.push(projectId);
+                  return confirmed ? { ok: true, value: { pendingDocs: [] } }
+                    : { ok: false, error: { code: "PERSIST_FAILED", message: "disk" } };
+                } }
+              }
+            });
+            return { ok: true, value };
+          }
+        }, { ...engine, queryGeometry: async () => ({ ...original, pcbs: [
+          projectCopper(simple, drawn.map((t) => ({ op: "add_track", ...t })))
+        ] }) });
+        const receipt = await persisted.runClientAutoRoute("buck-route");
+        assert.deepEqual(events, ["commit", "save", "project"]);
+        assert.equal(receipt.ok, confirmed, JSON.stringify(receipt));
+        assert.equal(receipt.saved, confirmed ? true : null);
+        assert.equal(receipt.persistence, confirmed ? "verified" : "pending");
+        if (!confirmed) {
+          assert.match(receipt.warnings.join(" "), /PERSIST_FAILED/);
+          assert.equal(receipt.canResume, false);
+          assert.throws(() => persisted.assertScriptAllowed?.(join(workDir, "buck-route")), /待核对/);
+        }
+      }
+      const detour = projectCopper(simple, [[48, 100, 48, 150], [48, 150, 192, 150], [192, 150, 192, 100]]
+        .map(([x, y, xx, yy]) => ({ op: "add_track", net: "VBUS", layerId: 1, widthMil: 24,
+          startX: x!, startY: y!, endX: xx!, endY: yy! })));
+      let saved = false;
+      const alternate = createEdaManufactureService(workDir, mockCli, {
+        ...engine, queryGeometry: async () => ({ ...original, pcbs: [saved ? detour : simple] })
+      });
+      alternate.queryClientRatlines = async () => ({ ok: true, total: 0, items: [], unroutedNets: [], hasMore: false, message: "" });
+      alternate.runClientPcbDrc = async () => ({ ok: false, errorCount: 1, warningCount: 0, violations: [] });
+      const initial = alternate.runClientAutoRoute("buck-route");
+      assert.equal((await initial).persistence, "pending");
+      saved = true;
+      assert.equal((await alternate.runClientAutoRoute("buck-route", { verifyOnly: true })).persistence, "pending");
+      alternate.runClientPcbDrc = async () => ({ ok: true, errorCount: 0, warningCount: 0, violations: [] });
+      const equivalent = await alternate.runClientAutoRoute("buck-route", { verifyOnly: true });
+      assert.equal(equivalent.persistence, "saved", JSON.stringify(equivalent));
+      alternate.assertScriptAllowed?.(join(workDir, "buck-route"));
 
       // 2) 显式指定 client_ultrafast 时可按需切换嘉立创官方极速引擎
       const resClient = await createEdaManufactureService(workDir, mockCli, engine)
@@ -568,7 +1109,7 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
                 save: record("save")
               },
               pcb_PrimitiveLine: { create: async () => {}, getAll: async () => [] },
-              pcb_PrimitiveVia: { create: async () => {} }
+              pcb_PrimitiveVia: { create: async () => {}, getAll: async () => [] }
             }
           });
           return { ok: true, value };
@@ -954,7 +1495,7 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
       assert.equal(drc.ok, false);
       assert.equal(drc.errorCount, 1);
       assert.equal(drc.warningCount, 1);
-      assert.ok(drc.violations.some((v) => v.rule === "ATTRMATCHCODE" && v.message.includes("良性警告")));
+      assert.ok(drc.violations.some((v) => v.rule === "ATTRMATCHCODE" && v.message.includes("属性匹配警告")));
       assert.ok(drc.violations.some((v) => v.rule === "otherClearance" && v.message.includes("Hole↔Hole")));
     } finally {
       await rm(workDir, { recursive: true, force: true });
@@ -1033,6 +1574,7 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
         invokeSession: async (_sid, code, opts) => {
           if (code.includes("overwriteCurrentRuleConfiguration") && code.includes("appliedTrackRules")) {
             capturedRulesArgs = opts?.args;
+            if (capturedRulesArgs?.["clearanceMil"] === 9) return { ok: true, value: { ok: true, appliedTrackRules: [] } };
             return {
               ok: true,
               value: {
@@ -1082,16 +1624,14 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
       assert.equal(ruleRes.ok, true);
       assert.ok(capturedRulesArgs && capturedRulesArgs["clearanceMil"] === 7);
 
-      // 2) 默认自动布线（netclass_astar 优先）应自动采纳刚刚配置的 32 mil 功率线宽规则
-      const routeRes = await mfg.runClientAutoRoute("rules-buck");
-      assert.equal(routeRes.ok, false, "磁盘仍未记录模拟客户端返回的铜线");
-      const voutWidths = routedTracksPayload.filter((t) => t.net === "VOUT_5V" || t.net === "VIN_12V").map((t) => t.widthMil);
-      assert.ok(
-        voutWidths.some((w) => w === 32),
-        `netclass_astar 应同步采用 eda_pcb_rules 设定的 32mil 线宽，实际=${JSON.stringify(voutWidths)}`
-      );
+      // 未确认的线宽不能覆盖后续布线缓存。
+      await assert.rejects(mfg.managePcbRules("rules-buck", {
+        action: "configure",
+        clearanceMil: 9,
+        trackRules: [{ name: "Unconfirmed", nets: ["VIN_12V"], minMil: 6, defaultMil: 8 }]
+      }), /线宽规则未应用/);
 
-      // 3) 铺铜管理器支持指定发散/直连与桥宽
+      // 2) 铺铜管理器支持指定发散/直连与桥宽
       const pourRes = await mfg.createAndRebuildPour("rules-buck", {
         net: "GND",
         layers: [1, 2],
@@ -1102,12 +1642,44 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
         clearanceMil: 12,
         preserveSilos: false
       });
-      assert.equal(pourRes.ok, true);
+      assert.equal(pourRes.ok, false, "空的 pours 列表不证明已填充");
+      assert.equal(pourRes.rebuilt, true);
       assert.equal(pourRes.padConnection, "spoke");
       assert.equal(pourRes.multiLayerPadConnection, "direct");
       assert.equal(capturedPourArgs?.["padConnection"], "spoke");
       assert.equal(capturedPourArgs?.["multiLayerPadConnection"], "direct");
       assert.equal(capturedPourArgs?.["spokeWidthMil"], 12);
+
+      const pcb = (await loadEprj3Project(workDir, "rules-buck")).pcbs[0]!;
+      const pours = [1, 2].map((layerId) => ({ layerId, id: `gnd${layerId}` }));
+      const withFill = createEdaManufactureService(workDir, {
+        ...mockCli, invokeSession: async () => ({ ok: true, value: { rebuilt: true, pours } })
+      }, engine);
+      for (const emptyBottom of [true, false]) {
+        const contents = appendRecordsToDocument(pcb.logFile, pcb.mainDoc.docIndex, pours.flatMap(({ id, layerId }) => [
+          { id, type: "POUR", body: { netName: "GND", layerId, path: [["R", 15, 500, 500, 350, 0, 0]] } },
+          { id: JSON.stringify(["POURED", id]), type: "POURED", body: {
+            pourFill: emptyBottom && layerId === 2 ? [] : [["R", 16, 499, 498, 348, 0, 0]]
+          } }
+        ]));
+        await writeFile(pcb.absPath, contents);
+        const result = await withFill.createAndRebuildPour("rules-buck", { net: "GND", layers: [1, 2] });
+        assert.equal(result.ok, !emptyBottom, result.message);
+        if (emptyBottom) await assert.rejects(withFill.exportManufacturingPackage("rules-buck", {}), /填充为空/);
+      }
+
+      // 3) 默认自动布线（netclass_astar 优先）应自动采纳刚刚配置的 32 mil 功率线宽规则
+      const routeRes = await mfg.runClientAutoRoute("rules-buck");
+      assert.equal(routeRes.ok, false, "磁盘仍未记录模拟客户端返回的铜线");
+      const voutWidths = routedTracksPayload.filter((t) => t.net === "VOUT_5V" || t.net === "VIN_12V").map((t) => t.widthMil);
+      assert.ok(
+        voutWidths.some((w) => w === 32),
+        `netclass_astar 应同步采用 eda_pcb_rules 设定的 32mil 线宽，实际=${JSON.stringify(voutWidths)}`
+      );
+
+      await assert.rejects(mfg.createAndRebuildPour("rules-buck", {
+        net: "GND", layers: [1, 2]
+      }), /落盘待核对/);
 
       // 4) 权威设计规范知识库完整覆盖四大领域
       const allRules = formatDesignRules("all");

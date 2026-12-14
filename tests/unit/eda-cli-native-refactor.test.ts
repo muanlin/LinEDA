@@ -18,6 +18,7 @@ import type {
   DesignSpec,
   EdaLibraryDeviceGeometry,
   EdaLibraryService,
+  Eprj3PcbGeometry,
   JlcCliService
 } from "../../src/eda/contracts/eda.ts";
 import { createJlcCliService } from "../../src/eda/cli/session-pool.ts";
@@ -28,6 +29,9 @@ import { validateDesignSpec } from "../../src/eda/design/spec-validator.ts";
 import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
 import { createEdaManufactureService } from "../../src/eda/manufacture/service.ts";
 import { pcbPoint } from "../../src/eda/eprj3/units.ts";
+import { withDocSearchHint } from "../../src/eda/plugins/cli.ts";
+import { formatDesignRules } from "../../src/eda/workflow/design-rules.ts";
+import { annotateRatlines } from "../../src/eda/design/ratline-annotation.ts";
 import { startEdaTestRuntime } from "../helpers/eda-runtime.ts";
 import edaEprj3Plugin from "../../src/eda/plugins/eprj3.ts";
 import edaManufacturePlugin from "../../src/eda/plugins/manufacture.ts";
@@ -1055,5 +1059,70 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("eda_cli_doc_api 空搜索提示", () => {
+  it("search 无结果时给出可直接查询的类名，有结果或失败时保持原样", () => {
+    const emptySearch = {
+      ok: true,
+      className: "api:search=track line 走线",
+      content: '{"query":"track line 走线","total":0,"matches":[]}'
+    };
+    const hinted = withDocSearchHint(emptySearch, "track line 走线");
+    assert.match(hinted.hint ?? "", /走线\/直线 → PCB_PrimitiveLine/);
+
+    const matched = withDocSearchHint({ ...emptySearch, content: '{"query":"track","total":2}' }, "track");
+    assert.equal(matched.hint, undefined);
+
+    const failed = withDocSearchHint({ ok: false, className: "pcb", content: "[help] 不存在" }, "track");
+    assert.equal(failed.hint, undefined);
+
+    const unrelated = withDocSearchHint(emptySearch, "铺铜重建");
+    assert.match(unrelated.hint ?? "", /缩短为单个类名词/);
+  });
+
+  it("design-rules 的 app_notes 返回 555 呼吸灯参考取值", () => {
+    const notes = formatDesignRules("app_notes");
+    assert.match(notes, /555 呼吸灯/);
+    assert.match(notes, /R_A=10k、R_B=470k、C=10uF/);
+    assert.equal(formatDesignRules("defaults").includes("555 呼吸灯"), false);
+    assert.match(notes, /1200 \/ R_PROG/);
+    assert.match(notes, /周期约 6\.6 秒/);
+  });
+
+  it("飞线端点只标注焊盘/过孔/走线，未知端点不建议过孔", () => {
+    const pad = (number: string, x: number, y: number, layerId: number) => ({
+      padId: `pad-${number}`, number, layerId, local: { x: 0, y: 0 }, pcbAt: { x, y }, width: 20, height: 20
+    });
+    const board = {
+      pcbName: "PCB1", relPath: "PCB1.epcb2", hasBottomLayerComponents: false, warnings: [],
+      components: [
+        { recordId: "c1", designator: "Q2", value: "AO3401A", footprintName: "SOT-23", footprintUuid: "u",
+          layerId: 1, isBottomLayer: false, locked: false, origin: { x: 484, y: 664 }, angle: 180,
+          pads: [pad("3", 529.99, 664.32, 1), pad("2", 439.43, 626.92, 1)], bbox: { minX: 0, minY: 0, maxX: 1, maxY: 1 } },
+        { recordId: "c2", designator: "R4", value: "10k", footprintName: "R0603", footprintUuid: "u",
+          layerId: 1, isBottomLayer: false, locked: false, origin: { x: 750, y: 445 }, angle: 0,
+          pads: [pad("1", 722.2, 445.91, 1)], bbox: { minX: 0, minY: 0, maxX: 1, maxY: 1 } }
+      ],
+      tracks: [{ recordId: "t1", netName: "VBUS", layerId: 2, width: 16, locked: false,
+        start: { x: 680, y: 890 }, end: { x: 890, y: 890 } }],
+      vias: [{ recordId: "v1", netName: "VBUS", center: { x: 680, y: 860 }, holeDiameter: 12, viaDiameter: 24, locked: false }]
+    };
+    const annotated = annotateRatlines([
+      { net: "VDD555", start: { x: 529.99, y: 664.32 }, end: { x: 722.2, y: 445.91 } },
+      { net: "VBUS", start: { x: 680, y: 860 }, end: { x: 680, y: 890 } },
+      { net: "TC2", start: { x: 1290, y: 780 }, end: { x: 1290.5, y: 780 } }
+    ], board as unknown as Eprj3PcbGeometry);
+
+    assert.equal(annotated.length, 3);
+    assert.equal(annotated[0]?.from.label, "Q2.3");
+    assert.equal(annotated[0]?.to.label, "R4.1");
+    assert.equal(annotated[0]?.action, "route");
+    assert.ok(!("track" in annotated[0]!));
+    assert.deepEqual(annotated[1]?.to.layerIds, [2]);
+    assert.equal(annotated[2]?.action, "inspect");
+    assert.match(annotated[2]?.note ?? "", /未能匹配/);
+    assert.deepEqual(annotateRatlines([], board as unknown as Eprj3PcbGeometry), []);
   });
 });

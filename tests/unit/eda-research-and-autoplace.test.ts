@@ -16,6 +16,7 @@ import { autoPlaceSchematic } from "../../src/eda/design/auto-wire.ts";
 import { runPrewriteConnectivityGate } from "../../src/eda/design/connectivity-gate.ts";
 import { materializeDesignSpec } from "../../src/eda/design/project-builder.ts";
 import { EdaResearchError, isSourceUrl, readEdaSource, searchEdaSources } from "../../src/eda/workflow/research.ts";
+import { WebSearchError, fetchWebPage, isPublicWebUrl, searchWeb } from "../../src/eda/workflow/web-search.ts";
 
 function htmlResponse(body: string, url: string, contentType = "text/html; charset=utf-8"): Response {
   const res = new Response(body, { status: 200, headers: { "content-type": contentType } });
@@ -175,7 +176,7 @@ test("searchEdaSources: 有 DEEPSEEK_API_KEY 时优先官方 Search API 并按�
       called.push({ host: url.hostname, method: init?.method ?? "GET", body: typeof init?.body === "string" ? init.body : "" });
       if (url.hostname === "api.deepseek.com" && url.pathname === "/v1/tools/search") {
         return jsonResponse({ results: [
-          { title: "SC8701", url: "https://www.southchip.com/en/product/SC8701" },
+          { title: "SC8701", url: "https://www.southchip.com/en/product/SC8701", summary: "SC8701 buck-boost controller datasheet.", authority: 4 },
           { title: "off list", url: "https://example.com/x" }
         ] });
       }
@@ -189,6 +190,8 @@ test("searchEdaSources: 有 DEEPSEEK_API_KEY 时优先官方 Search API 并按�
     assert.ok(typeof sent.query === "string" && sent.query.length <= 128);
     assert.equal(results.results.length, 1);
     assert.equal(results.results[0]?.url, "https://www.southchip.com/en/product/SC8701");
+    assert.equal(results.results[0]?.summary, "SC8701 buck-boost controller datasheet.");
+    assert.equal(results.results[0]?.authority, 4);
     assert.equal(results.attempts[0]?.engine, "deepseek");
   } finally {
     process.env["DEEPSEEK_API_KEY"] = "";
@@ -326,6 +329,110 @@ test("readEdaSource: DeepSeek Fetch 404 时回退直连原厂页", async () => {
   }
 });
 
+test("searchWeb: 有 DEEPSEEK_API_KEY 时返回摘要与权威性，不做域名过滤并按网址去重", async () => {
+  process.env["DEEPSEEK_API_KEY"] = "unit-test-key";
+  try {
+    const bodies: Record<string, unknown>[] = [];
+    const request: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      if (url.hostname === "api.deepseek.com" && url.pathname === "/v1/tools/search") {
+        bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return jsonResponse({ results: [
+          {
+            title: "555 breathing LED", url: "https://example.com/a#top", summary: "Drive CONT with the slow timer's timing cap.",
+            snippet: "short", authority: 3, site_name: "Example", date: "2026-01-01T00:00:00+00:00"
+          },
+          { title: "duplicate", url: "https://example.com/a", summary: "dup" },
+          { title: "bad", url: "not a url" }
+        ] });
+      }
+      throw fetchFailed();
+    };
+    const outcome = await searchWeb("555 PWM breathing LED two timers", { count: 5 }, AbortSignal.timeout(5000), request);
+    assert.equal(outcome.engine, "deepseek");
+    assert.equal(bodies[0]?.["need_content"], false);
+    assert.equal(bodies[0]?.["count"], 5);
+    assert.equal(outcome.results.length, 1);
+    assert.equal(outcome.results[0]?.url, "https://example.com/a");
+    assert.equal(outcome.results[0]?.summary, "Drive CONT with the slow timer's timing cap.");
+    assert.equal(outcome.results[0]?.authority, 3);
+    assert.equal(outcome.results[0]?.siteName, "Example");
+    assert.equal(outcome.results[0]?.content, undefined);
+  } finally {
+    process.env["DEEPSEEK_API_KEY"] = "";
+  }
+});
+
+test("searchWeb: DeepSeek 鉴权失败时回退 Bing，入口全部不通时报告网络不可用", async () => {
+  process.env["DEEPSEEK_API_KEY"] = "unit-test-key";
+  try {
+    const called: string[] = [];
+    const request: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      called.push(url.hostname);
+      if (url.hostname === "api.deepseek.com") return jsonResponse({ error: { message: "invalid key" } }, 401);
+      if (url.hostname === "cn.bing.com") {
+        return htmlResponse('<li class="b_algo"><h2><a href="https://example.com/555-pwm">555 PWM</a></h2></li>', url.href);
+      }
+      throw fetchFailed();
+    };
+    const outcome = await searchWeb("555 PWM", undefined, AbortSignal.timeout(5000), request);
+    assert.deepEqual(called, ["api.deepseek.com", "cn.bing.com"]);
+    assert.equal(outcome.engine, "bing");
+    assert.deepEqual(outcome.results.map((item) => [item.title, item.url]), [["555 PWM", "https://example.com/555-pwm"]]);
+  } finally {
+    process.env["DEEPSEEK_API_KEY"] = "";
+  }
+  await assert.rejects(
+    () => searchWeb("555 PWM", undefined, AbortSignal.timeout(5000), async () => { throw fetchFailed(); }),
+    (error: unknown) => error instanceof WebSearchError && error.code === "network-unavailable"
+  );
+});
+
+test("fetchWebPage: 有 key 时用 DeepSeek Fetch 并按 maxChars 截断", async () => {
+  process.env["DEEPSEEK_API_KEY"] = "unit-test-key";
+  try {
+    const called: string[] = [];
+    const request: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      called.push(url.hostname);
+      if (url.pathname === "/v1/tools/fetch") {
+        return jsonResponse({ title: "555 PWM", content: `# 555 PWM\n\n**Drive** CONT.\n\n${"detail ".repeat(200)}` });
+      }
+      throw fetchFailed();
+    };
+    // maxChars 最小取 500，正文超过后截断
+    const page = await fetchWebPage("https://example.com/555", { maxChars: 500 }, AbortSignal.timeout(5000), request);
+    assert.deepEqual(called, ["api.deepseek.com"]);
+    assert.equal(page.title, "555 PWM");
+    assert.equal(page.content.length, 500);
+    assert.ok(page.content.startsWith("# 555 PWM"));
+    assert.equal(page.truncated, true);
+  } finally {
+    process.env["DEEPSEEK_API_KEY"] = "";
+  }
+});
+
+test("fetchWebPage: 无 key 时直连取正文，并拒绝本机、内网与非 HTTP(S) 地址", async () => {
+  const page = await fetchWebPage("http://example.com/circuit", undefined, AbortSignal.timeout(5000), async (input) => {
+    return htmlResponse("<html><body><p>Connect the slow timing cap to pin 5.</p><script>var x=1;</script></body></html>", String(input));
+  });
+  assert.match(page.content, /Connect the slow timing cap to pin 5\./);
+  assert.ok(!page.content.includes("var x"));
+  for (const unsafe of [
+    "http://127.0.0.1:8080/admin", "http://localhost/x", "http://192.168.1.1/x", "http://10.0.0.1/x",
+    "http://169.254.169.254/latest", "http://[::1]/x", "file:///etc/passwd", "https://user:pass@example.com/x"
+  ]) {
+    await assert.rejects(
+      () => fetchWebPage(unsafe, undefined, AbortSignal.timeout(5000), async () => { throw new Error("不应发起请求"); }),
+      (error: unknown) => error instanceof WebSearchError && (error.code === "url-rejected" || error.code === "invalid-url"),
+      `应拒绝 ${unsafe}`
+    );
+  }
+  assert.equal(isPublicWebUrl(new URL("https://www.ti.com/product/TLC555")), true);
+  assert.equal(isPublicWebUrl(new URL("http://example.com/a")), true);
+});
+
 /** 37 器件（5 功能件 + 32 电阻两两配对）单页 28 槽位必然溢出，验证自动翻页与跨页 port 连通 */
 function create37ComponentSpec(): DesignSpec {
   const components: DesignSpec["components"] = [
@@ -357,6 +464,22 @@ function create37ComponentSpec(): DesignSpec {
     pcb: { place: [], autoPlace: true }
   };
 }
+
+test("自动分区收纳遗漏的终端电阻，保留显式位置，用标签跨区", () => {
+  const base = create37ComponentSpec();
+  const input = {
+    ...base, components: base.components.filter((c) => ["R1", "R2", "R3"].includes(c.ref)),
+    nets: { CC1: ["R1.1", "R2.1"], OUT: ["R1.2", "R3.1"], GND: ["R2.2", "R3.2"] },
+    sch: { ...base.sch, autoPlaceGroups: [["R1"], ["R3"]], groupTitles: ["输入", "输出"],
+      place: [{ ref: "R3", x: 950, y: 450, sheet: "P1" }] }
+  };
+  const spec = materializeDesignSpec(input);
+  assert.deepEqual(spec.sch.autoPlaceGroups, [["R1", "R2"], ["R3"]]);
+  assert.deepEqual(input.sch.autoPlaceGroups, [["R1"], ["R3"]]);
+  assert.equal(spec.sch.place.find((p) => p.ref === "R3")?.x, 950);
+  assert.equal(spec.sch.flags?.filter((f) => f.net === "OUT").length, 2);
+  assert.ok(runPrewriteConnectivityGate(spec).ok);
+});
 
 test("autoPlaceSchematic: 37 器件自动翻页且写盘前连通性门禁通过", () => {
   const spec = create37ComponentSpec();

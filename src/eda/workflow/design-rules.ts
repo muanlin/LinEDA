@@ -6,9 +6,45 @@
  * 提炼为可直接注入提示词或按需查询的精炼约束。
  */
 
-import { formatDesignDefaults } from "./design-defaults.ts";
+/** 未被用户指定时使用的单一默认值；区间型规范仅用于核算，不作为选择空间。 */
+const EDA_DESIGN_DEFAULTS: readonly { readonly key: string; readonly value: string }[] = [
+  { key: "passive.package", value: "电阻/电容/LED 默认 0603；≥10 µF MLCC 用 0805" },
+  { key: "parts.source", value: "优先嘉立创基础库 + 现货 + 成熟国产方案；用 eda_lib_search 的结果中选库存最多的一项" },
+  { key: "ic.package", value: "优先 SOP/SOT/QFP 等带引脚封装；QFN/BGA 仅在无等效引脚封装时使用，并记为 assumption" },
+  { key: "mlcc.voltage", value: "额定电压 ≥ 2× 工作电压" },
+  { key: "decoupling", value: "每个 VDD 脚 100 nF + 每条电源轨 10 µF" },
+  { key: "pcb.stackup", value: "2 层、1.6 mm、1 oz 外层铜" },
+  { key: "pcb.process", value: "嘉立创标准工艺：最小线宽/间距 6/6 mil，过孔 0.3 mm钻孔 / 0.6 mm焊盘" },
+  { key: "track.signal", value: "10 mil" },
+  { key: "track.power", value: "≤1 A 20 mil；≤2 A 30 mil；≤3 A 50 mil" },
+  { key: "clearance", value: "8 mil" },
+  { key: "pour", value: "padConnection=spoke（spokeWidthMil=12）+ multiLayerPadConnection=direct，clearanceMil=10，preserveSilos=false" },
+  { key: "usb_c.sink", value: "CC1/CC2 各 5.1 kΩ 下拉，VBUS 入口加 ESD/TVS" },
+  { key: "connector.placement", value: "连接器贴板边，插口朝外" }
+];
 
-export type EdaDesignRuleDomain = "schematic" | "power" | "signal" | "pour_and_rules" | "defaults" | "all";
+function formatDesignDefaults(): string {
+  return "### 默认决策（未指定时直接采用）\n" +
+    EDA_DESIGN_DEFAULTS.map((item) => `- ${item.key}: ${item.value}`).join("\n");
+}
+
+export type EdaDesignRuleDomain =
+  | "schematic" | "power" | "signal" | "pour_and_rules" | "app_notes" | "defaults" | "all";
+
+/**
+ * 典型应用的参考电路与取值起点。数值按标准公式算得，未在客户端实测；
+ * 用于让模型直接采用已核算的参数，而不是在推理中反复手算与比较候选。
+ */
+export const APPLICATION_NOTE_RULES: readonly string[] = [
+  "【555 呼吸灯（两片 555 或一片双 555，如 TLC556/NE556）】慢速定时器输出经 R_env–C_env 低通得到呼吸包络，接到快速定时器的 CONT，快慢频率按任务要求。下文 U1/U2 表示两个定时功能单元，单 555 脚号不能套给双 556，按实际引脚表映射。",
+  "Type-C 仅供电且型号未指定时，可先查 TYPE-C-31-M-12，核实库身份、CC、重复电源脚、屏蔽脚、机械图及插口方向。孔槽可能封死焊盘出线，连续试布都卡在同一接口时优先复核封装方向与选型，不允许删除孔槽或照搬别的封装脚号。",
+  "定时器无稳态估算采用上阈值 Vc、下阈值 Vc/2 且放电残压忽略的近似。t_high = (R_A+R_B)·C·ln((VCC − Vc/2)/(VCC − Vc))，t_low ≈ 0.693·R_B·C。Vc = 2/3·VCC 时高电平对数因子也为 0.693。外部驱动 CONT 时须核对输入负载、阈值与实际调制深度，标称频率不能证明亮度曲线。",
+  "555 呼吸灯取值起点：U1 取 R_A=10k、R_B=470k、C=10uF（约 0.15 Hz，周期约 6.6 秒，占空比约 51%）；包络取 R_env=100k、C_env=10uF（时间常数 1 秒）；U2 取 R_A=10k、R_B=47k、C=10nF（Vc=2/3·VCC 时约 1.4 kHz，占空比约 55%）。任务对呼吸周期或载波频率有上下限时，先把标称值与任务指标对照，二者一致就直接采用；只有不一致时才按上面的公式重新取值，并把新取值记入决策账本。",
+  "555 呼吸灯外围：只将包络接入受调制通道的 CONT，两个通道的 CONT 不得误并联。按实物引脚表连接各通道 RESET；LED 串联合适限流电阻，按 (VOUT − Vf)/目标电流 选取，例如 3.7V 供电、红光 LED、10mA 时取 180Ω；R_A 不宜小于 1k。",
+  "【TP4056 单节锂电充电】先按完整订货后缀核验恒压和引脚，禁止将高压版本用于标准电芯。以下仅适用于原厂确认采用对应系数和脚位的型号，不能套用到 TP4056X 或把 NC 当 TEMP。PROG 脚电阻：I充电(mA) = 1200 / R_PROG(kΩ)；约 300mA 取 3.9kΩ（约 308mA）。TEMP 脚接 GND 表示不用温控，CE 脚接 VCC 表示使能；充电状态灯从 VBUS 经限流电阻接到 CHRG 脚（充电时点亮）。",
+  "【充电时切断负载的开关】P 沟道 MOS 作高边开关：源极接电池正极，漏极接 555 与灯的电源；栅极经 10kΩ 接 VBUS，并经 1MΩ 接地。未插充电器时栅极接近 0V，开关导通；插入后栅极接近 5V，高于电池电压，开关关断。按以上接法即可，不必反复推算栅极电压余量。",
+  "采用以上取值后，用 eda_decision_log 记录“参数来自 app_notes，未实测”并继续设计；只有用户给出的指标与这些数值冲突时才重新计算，并用 web_search 核对一处公开资料。"
+];
 
 export const SCHEMATIC_DESIGN_RULES: readonly string[] = [
   "紧凑模块化布局（参考工业级主板原理图标准）：按功能模块紧凑分组、居中偏上排布在 A4 图框核心区（单模块电源水平跨度约 450–700、竖直跨度约 250–380，避开右下标题栏），严禁把元件零散甩到图页四角留大片空白；",
@@ -63,14 +99,8 @@ export function formatDesignRules(domain: EdaDesignRuleDomain): string {
   if (domain === "all" || domain === "pour_and_rules") {
     sections.push("### 布线与铺铜规则管理器规范\n" + POUR_AND_RULE_MANAGER_RULES.map((r, i) => `${i + 1}. ${r}`).join("\n"));
   }
+  if (domain === "app_notes") {
+    sections.push("### 典型应用参考电路\n" + APPLICATION_NOTE_RULES.map((r, i) => `${i + 1}. ${r}`).join("\n"));
+  }
   return sections.join("\n\n");
 }
-
-/** 面向主 Agent 系统提示词的极简高密度工程约束（严格控制 Token 体积） */
-export const COMPACT_EDA_DESIGN_CONSTRAINTS =
-  "【硬件工程硬约束】" +
-  "标准化与省Token：DesignSpec 器件仅填真实立创 lcsc 编号即自动按持久化缓存回源注入引脚/焊盘（勿手贴 customPins/customPads），原理图须先过客户端器件标准化/保存/DRC 0 errors 才进 PCB；" +
-  "紧凑原理图美学：单模块紧凑居中于 A4 核心区（宽 450-700、高 250-380，禁散落四角），主功率链左→右内联串联（输入/TVS→Cin→IC→L1→Cout→FB分压→LED→输出），电容/分压/LED 竖直摆放（上拉/限流电阻在上）且底脚共 Y 共享水平 GND 总线，同页用直连导线或简洁网络标签（无红菱形端口）；" +
-  "电源类PCB：左入右出板边端子、热回路(Cin/IC/SW/BOOT/L1)最小化、SW 够载流不过大、FB 凯尔文采样远离 SW>=40mil、1oz 线宽参考(信号8-10/1A>=16/2A>=28mil)、MLCC 耐压>=1.5-2×工作电压；" +
-  "信号类：每电源脚就近 100nF 去耦、USB 90Ω 等长差分不跨地分割、ESD 过焊盘不留 Stub、晶振紧靠 MCU 且下方禁走高速线、高速换层配伴随 GND 过孔；" +
-  "原生与自研协同分工：库选型/复用模块(`eda_lib_search`/`eda_lib_cbb`)、模式与格式校验(`eda_cli_mode`/`eda_cli_format_validate`)、多层叠层(`eda_pcb_stackup`)、规则/差分/等长/禁布区(`eda_pcb_rules`)、扇出(`eda_pcb_fanout`)、铺铜(`eda_pcb_pour`)、飞线/DRC/DFM(`eda_pcb_ratlines`/`eda_client_drc(doc='all')`)、2D/3D特写截图(`eda_render_screenshot`)与制造导出(`eda_export_mfg`)一律用官方原生工具；原理图紧凑连线(`autoWire`)、PCB功能分区布局(`autoPlace`)与规则驱动双层布线(`eda_pcb_autoroute` 默认 `netclass_astar`)坚持自研优先，官方 `eda_sch_auto_layout`/`eda_pcb_auto_layout`/`client_ultrafast` 与 `eda_pcb_import_exchange` 作为可选能力按需调用，原地换料用 `eda_sch_replace_component`，原子改板回滚用 `eda_pcb_transaction`。";

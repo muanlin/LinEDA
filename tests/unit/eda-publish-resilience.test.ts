@@ -26,7 +26,7 @@ import {
   clearOfflineDraftMark,
   isOfflineDraft,
   markOfflineDraft
-} from "../../src/eda/eprj3/offline-draft.ts";
+} from "../../src/eda/eprj3/project-metadata.ts";
 import { buildClientSkeletonProject } from "../../src/eda/design/project-builder.ts";
 import { publishEprj3Build, renameResilient } from "../../src/eda/eprj3/project-write.ts";
 import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
@@ -278,8 +278,13 @@ test("发布重试拒绝覆盖在暂存期间被用户修改的目标", async ()
     await assert.rejects(createEprj3EngineService(workspace).retryPublish(stageDir), /等待重试期间已改变/);
     assert.equal(await readFile(old.manifestPath, "utf-8"), "changed by user");
     await stat(join(stageDir, "project", "Verified.eprj3"));
+    const recovered = await createEprj3EngineService(workspace).retryPublish(stageDir, true);
+    assert.equal(recovered.projectName, "Verified");
+    assert.notEqual(recovered.projectDir, old.projectDir);
+    assert.equal(await readFile(old.manifestPath, "utf-8"), "changed by user");
     await writeFile(join(stageDir, "project", "Verified.eprj3"), "changed after validation");
     await assert.rejects(createEprj3EngineService(workspace).retryPublish(stageDir), /暂存工程内容已改变/);
+    await assert.rejects(createEprj3EngineService(workspace).retryPublish(stageDir, true), /暂存工程内容已改变/);
   } finally {
     await rm(workspace, { recursive: true, force: true });
   }

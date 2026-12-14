@@ -12,10 +12,12 @@
 import type { ConnectivityIssue, DesignPinSpec, DesignSpec } from "../contracts/eda.ts";
 
 const GROUND_NET = /^(A|D|P|E)?GND$|^VSS$|(^|_)GND(_|$)/i;
-const POWER_NET = /^(VBUS|VBAT|BAT|VCC|VDD|VIN|VCHG|\+?\d+(\.\d+)?V|3V3|5V|12V)(_|$)/i;
+const POWER_NET = /^(VBUS|VBAT|BAT|VCC|VDD|VIN|VCHG|VLOAD|VLED|VSYS|\+?\d+(\.\d+)?V|3V3|5V|12V)(_|$)/i;
 const CATHODE_HINT = /(_K$|_K_|^K_|CATHODE|_NEG$)/i;
 const ANODE_HINT = /(_A$|_A_|^A_|ANODE|_POS$|\dA$)/i;
 const NPN_MARKER = /\bNPN\b|S8050|SS8050|S9013|S9014|2N3904|2N2222|MMBT3904|MMBT2222|BC847|BC817/i;
+const OPEN_DRAIN_PIN_RE = /^(CHRG|STDBY|FAULT|PG|PGOOD|OD|INT|ALERT|DONE|STAT\d?)$/i;
+const LOW_SIDE_SWITCH_RE = /2N7002|AO3400|SI2302|BSS138|NMOS|N[-_ ]?MOS|\bNPN\b|S8050|SS8050|2N3904|2N2222|MMBT3904/i;
 
 function isGroundNet(name: string): boolean {
   return GROUND_NET.test(name.trim());
@@ -67,10 +69,10 @@ export function checkDesignPolarity(
     const comp = compByRef.get(ref);
     const netOf = (pin: DesignPinSpec): string | undefined => netByEndpoint.get(`${ref}.${pin.number}`);
 
-    // PRE013: 两脚极性器件（LED/二极管）A/K 语义检查
+    // PRE013: 两脚极性器件（LED/二极管）A/K 语义与低侧驱动供电回路检查
     if (pins.length === 2) {
-      const anode = findPin(pins, ["A", "ANODE"]);
-      const cathode = findPin(pins, ["K", "CATHODE", "C"]);
+      const anode = findPin(pins, ["A", "ANODE", "+"]);
+      const cathode = findPin(pins, ["K", "CATHODE", "C", "-"]);
       if (anode && cathode && anode.number !== cathode.number) {
         const aNet = netOf(anode);
         const kNet = netOf(cathode);
@@ -105,6 +107,68 @@ export function checkDesignPolarity(
             message: `${ref} 阳极 ${anode.number}(${anode.name}) 直接接地网 '${aNet}' 而阴极未接，LED/二极管疑似极性接反`,
             fixHint: reverseHint
           });
+        }
+        // 低侧开关/开漏指示灯无供电回路检查：阴极接地，阳极侧（直接或经单颗限流电阻）只连到开漏脚或低侧 N-MOS/NPN 漏/集电极
+        if (isLed && kNet && isGroundNet(kNet) && aNet && !isPowerNet(aNet) && !isGroundNet(aNet)) {
+          const traceAnodeDriveNets = (startNet: string): readonly string[] => {
+            const members = spec.nets[startNet] ?? [];
+            const otherMembers = members.filter((m) => m !== `${ref}.${anode.number}`);
+            if (otherMembers.length === 1) {
+              const [otherRef, otherPin] = otherMembers[0]!.split(".");
+              const otherPins = otherRef ? pinsByRef.get(otherRef) : undefined;
+              if (otherRef && /^R\d/i.test(otherRef) && otherPins?.length === 2) {
+                const farPin = otherPins.find((p) => p.number !== otherPin);
+                const farNet = farPin ? netByEndpoint.get(`${otherRef}.${farPin.number}`) : undefined;
+                if (farNet) return [farNet];
+              }
+            }
+            return [startNet];
+          };
+          const driveNets = traceAnodeDriveNets(aNet);
+          if (driveNets.every((dn) => !isPowerNet(dn))) {
+            const sinks: string[] = [];
+            let hasOtherSource = false;
+            for (const dn of driveNets) {
+              for (const member of spec.nets[dn] ?? []) {
+                const [mRef, mPin] = member.split(".");
+                if (!mRef || !mPin || mRef === ref || /^R\d/i.test(mRef)) continue;
+                const mComp = compByRef.get(mRef);
+                const mPins = pinsByRef.get(mRef);
+                const pinMeta = mPins?.find((p) => p.number === mPin);
+                const pinName = pinMeta?.name.trim().toUpperCase() ?? "";
+                if (OPEN_DRAIN_PIN_RE.test(pinName)) {
+                  sinks.push(`${mRef}.${mPin}(${pinName})`);
+                  continue;
+                }
+                const marker = [mComp?.symbol ?? "", mComp?.value ?? "", mComp?.device ?? ""].join(" ");
+                const isLowSideDrain =
+                  LOW_SIDE_SWITCH_RE.test(marker) &&
+                  (pinName === "D" || pinName === "DRAIN" || pinName === "C" || pinName === "COLLECTOR") &&
+                  mPins?.some((p) => {
+                    const pn = p.name.trim().toUpperCase();
+                    const pNet = netByEndpoint.get(`${mRef}.${p.number}`);
+                    return (pn === "S" || pn === "SOURCE" || pn === "E" || pn === "EMITTER") &&
+                      pNet !== undefined && isGroundNet(pNet);
+                  });
+                if (isLowSideDrain) {
+                  sinks.push(`${mRef}.${mPin}(${pinName})`);
+                } else {
+                  hasOtherSource = true;
+                }
+              }
+            }
+            if (sinks.length > 0 && !hasOtherSource) {
+              issues.push({
+                code: "PRE013",
+                severity: "warning",
+                ref,
+                pin: anode.number,
+                net: aNet,
+                message: `${ref} 阴极接 '${kNet}'，而阳极侧仅连到低侧/开漏节点 ${sinks.join("、")}（未接电源轨），缺少供电回路不会点亮`,
+                fixHint: `低侧 N-MOS/NPN 驱动或 CHRG/STDBY 开漏指示灯应将 LED 阳极侧（经限流电阻）接电源轨，阴极侧接 ${sinks[0]}。`
+              });
+            }
+          }
         }
       }
     }

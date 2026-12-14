@@ -19,6 +19,7 @@ import type { Eprj3PcbGeometry } from "../../src/eda/contracts/eda.ts";
 import { asPcbMil, pcbPoint } from "../../src/eda/eprj3/units.ts";
 import { planDesignSpec } from "../../src/eda/design/project-builder.ts";
 import { validateDesignSpec } from "../../src/eda/design/spec-validator.ts";
+import { autoWireSchematic, getLastAutoWireUnresolvedPins } from "../../src/eda/design/auto-wire.ts";
 
 function makeHeaderSpec(overrides?: {
   readonly componentNcPins?: readonly string[];
@@ -111,6 +112,22 @@ describe("ncPins 双轨合并与 PRE012 诊断", () => {
   });
 });
 
+it("同通道定时输入仅通过阻容接地时缺少充电路径，有外部驱动时不拦截", () => {
+  const component = (ref: string, names: string[]) => ({
+    ref, value: ref, symbol: ref, footprint: ref,
+    customPins: names.map((name, index) => ({ name, number: String(index + 1), x: index * 20, y: 0 }))
+  });
+  const check = (source: string) => runPrewriteConnectivityGate({
+    projectName: "Timing", board: { widthMm: 20, heightMm: 20 },
+    components: [component("U7", ["2/TRIG", "2/THRES", "2/DISCH"]), component("R8", ["1", "2"]), component("C9", ["1", "2"])],
+    nets: { SENSE: ["U7.1", "U7.2", "R8.1", "C9.1"], GND: ["C9.2", ...(source === "GND" ? ["R8.2"] : [])],
+      DRIVE: ["U7.3", ...(source === "DRIVE" ? ["R8.2"] : [])] },
+    sch: { place: ["U7", "R8", "C9"].map((ref, i) => ({ ref, x: 150 + i * 120, y: 200 })), wires: [] }
+  }, true).errors.some((issue) => issue.code === "PRE021");
+  assert.equal(check("GND"), true);
+  assert.equal(check("DRIVE"), false);
+});
+
 function makeEdgeAccessSpec(outwardAngle: number, opts?: {
   readonly locked?: boolean;
   readonly mouthYMil?: number;
@@ -142,6 +159,52 @@ function makeEdgeAccessSpec(outwardAngle: number, opts?: {
 }
 
 describe("edgeAccess PRE009 精确报因", () => {
+  it("PH-2P 卧贴未声明 edgeAccess 仍须拦截移到对侧后未旋转的插口", () => {
+    const spec = makeEdgeAccessSpec(90);
+    const part = { ...spec.components[0]!, lcsc: "C47647", footprint: "CONN-SMD_2P-P2.00_PH2.0-SPWB",
+      customPads: [1, 2, 3, 4].map((number) => ({
+        number: String(number), x: number % 2 ? 50 : -50, y: number <= 2 ? -35 : 35, width: 20, height: 20
+      })) };
+    const reversed = (xMil: number, angle: number) => runPrewriteConnectivityGate({ ...spec, components: [part],
+      pcb: { place: [{ ref: "J1", xMil, yMil: 400, angle }] }
+    }, true).errors.some((e) => e.code === "PRE009");
+    assert.equal(reversed(100, 90), false);
+    assert.equal(reversed(680, 90), true);
+    assert.equal(reversed(680, 270), false);
+  });
+
+  it("卧贴 XH 的焊脚排不是插口，声明朝向和目标板边一致仍需核对封装", () => {
+    const spec = makeEdgeAccessSpec(90);
+    const part = { ...spec.components[0]!, lcsc: "C2830182", footprint: "CONN-SMD_2P-P2.54-H",
+      customPads: [1, 2, 3, 4].map((number) => ({
+        number: String(number), x: number % 2 ? 50 : -50, y: number <= 2 ? 35 : -35, width: 20, height: 20
+      })) };
+    const check = (angle: number, outwardAngle: number, mouthYMil: number) =>
+      runPrewriteConnectivityGate({ ...spec, components: [part], pcb: {
+        ...spec.pcb, place: [{ ...spec.pcb!.place[0]!, angle }],
+        edgeAccess: [{ ...spec.pcb!.edgeAccess![0]!, outwardAngle, mouthYMil }]
+      } }).errors.filter((e) => e.code === "PRE009");
+    assert.match(check(0, 90, 50)[0]!.message, /270°.*180°/);
+    assert.equal(check(180, 270, -50).length, 0);
+  });
+  it("单排 USB-C 插拔轴不能与触点排平行，普通接头不套用", () => {
+    const spec = makeEdgeAccessSpec(90);
+    const customPads = Array.from({ length: 8 }, (_, i) => ({
+      number: "A" + (i + 1), x: 0, y: i * 14 - 49, width: 6, height: 6
+    }));
+    const check = (value: string) => runPrewriteConnectivityGate({
+      ...spec, components: [{ ...spec.components[0]!, value, customPads }]
+    }, true).errors.some((e) => e.code === "PRE009" && e.message.includes("触点排平行"));
+    assert.equal(check("USB-C"), true);
+    assert.equal(check("HEADER"), false);
+  });
+  it("插口面允许贴边也不能让铜焊盘贴板边", () => {
+    const spec = makeEdgeAccessSpec(90);
+    const report = runPrewriteConnectivityGate({ ...spec, pcb: { ...spec.pcb,
+      place: [{ ref: "J1", xMil: 400, yMil: 767, angle: 0, locked: true }]
+    } }, true);
+    assert.ok(report.errors.some((f) => f.code === "PRE006" && f.fixHint.includes("至少 12 mil")));
+  });
   it("outwardAngle 方向错误时报出实测与期望朝向，而非笼统的位置/方向错误", () => {
     const report = runPrewriteConnectivityGate(makeEdgeAccessSpec(0), true);
     const pre009 = report.errors.filter((e) => e.code === "PRE009");
@@ -227,6 +290,53 @@ describe("极性/引脚语义启发式门禁 (PRE013/PRE014/PRE015)", () => {
     );
     const report = runPrewriteConnectivityGate(spec, true);
     assert.equal(report.warnings.filter((w) => w.code === "PRE013").length, 0, JSON.stringify(report.warnings));
+  });
+
+  it("LED 阴极接地且阳极经电阻只连到低侧 N-MOS 漏极或 CHRG 开漏脚时报 PRE013 无供电回路（复现 8403）", () => {
+    const spec = makePolaritySpec(
+      [
+        {
+          ref: "D1", value: "白色LED", symbol: "19-217", footprint: "LED0603",
+          customPins: [{ number: "1", name: "A", x: 20, y: 0 }, { number: "2", name: "C", x: -20, y: 0 }]
+        },
+        {
+          ref: "D2", value: "红色LED", symbol: "LTST-C190CKT", footprint: "LED0603",
+          customPins: [{ number: "1", name: "-", x: -20, y: 0 }, { number: "2", name: "+", x: 20, y: 0 }]
+        },
+        {
+          ref: "R6", value: "220", symbol: "RES", footprint: "R0603",
+          customPins: [{ number: "1", name: "1", x: -20, y: 0 }, { number: "2", name: "2", x: 20, y: 0 }]
+        },
+        {
+          ref: "R12", value: "1k", symbol: "RES", footprint: "R0603",
+          customPins: [{ number: "1", name: "1", x: -20, y: 0 }, { number: "2", name: "2", x: 20, y: 0 }]
+        },
+        {
+          ref: "Q2", value: "2N7002", symbol: "2N7002-SOT23", footprint: "SOT23",
+          customPins: [
+            { number: "1", name: "G", x: -20, y: 0 },
+            { number: "2", name: "S", x: 0, y: -20 },
+            { number: "3", name: "D", x: 0, y: 20 }
+          ]
+        },
+        {
+          ref: "U1", value: "TP4056", symbol: "TP4056", footprint: "ESOP-8",
+          customPins: [{ number: "7", name: "CHRG", x: 40, y: 0 }]
+        }
+      ],
+      {
+        GND: ["D1.2", "D2.1", "Q2.2"],
+        LED_ANODE: ["D1.1", "R6.1"],
+        LED_CATH: ["R6.2", "Q2.3"],
+        FAST_OUT: ["Q2.1"],
+        CHRG_LED: ["D2.2", "R12.2"],
+        CHRG: ["R12.1", "U1.7"]
+      }
+    );
+    const report = runPrewriteConnectivityGate(spec, true);
+    const pre013 = report.warnings.filter((w) => w.code === "PRE013");
+    assert.ok(pre013.some((w) => w.ref === "D1" && w.message.includes("缺少供电回路")), JSON.stringify(pre013));
+    assert.ok(pre013.some((w) => w.ref === "D2" && w.message.includes("缺少供电回路")), JSON.stringify(pre013));
   });
 
   it("NPN 集电极直接接地而发射极未接地时报 PRE014（复现本轮 Q1 C/E 假设）", () => {
@@ -386,5 +496,70 @@ describe("近共线合并消除错位冗余走线段", () => {
     ];
     const merged = mergeNearCollinearSameNet(input);
     assert.equal(merged.length, 2, "X 区间不重叠不应合并");
+  });
+});
+describe("autoWire 密集连接器引脚列不产生异网短路", () => {
+  const leftPins = [55, 45, 35, 25, 15, 5, -5, -15, -25, -35, -45, -55];
+  const leftNames = ["A1B12", "A4B9", "B8", "A5", "B7", "A6", "A7", "B6", "A8", "B5", "B4A9", "B1A12"];
+  const gndLeft = leftNames.filter((name) => name !== "A4B9" && name !== "B4A9" && name !== "A5" && name !== "B5");
+
+  function makeUsbConnectorSpec(): Record<string, unknown> {
+    return {
+      projectName: "AutoWireConnectorTest",
+      board: { widthMm: 30, heightMm: 30 },
+      components: [
+        {
+          ref: "J1",
+          value: "TYPE-C-31-M-12",
+          symbol: "TYPE-C-31-M-12",
+          footprint: "TYPE-C-31-M-12",
+          customPins: [
+            ...leftNames.map((number, i) => ({ number, name: number, x: -35, y: leftPins[i]! })),
+            { number: "4", name: "S4", x: 35, y: -25 },
+            { number: "3", name: "S3", x: 35, y: -35 },
+            { number: "2", name: "S2", x: 35, y: -45 },
+            { number: "1", name: "S1", x: 35, y: -55 }
+          ]
+        },
+        { ref: "R2", value: "5.1k", symbol: "R", footprint: "R0603" },
+        { ref: "R3", value: "5.1k", symbol: "R", footprint: "R0603" }
+      ],
+      nets: {
+        VBUS: ["J1.A4B9", "J1.B4A9"],
+        GND: [...gndLeft.map((name) => `J1.${name}`), "J1.1", "J1.2", "J1.3", "J1.4"],
+        CC1: ["J1.A5", "R2.1"],
+        CC2: ["J1.B5", "R3.1"]
+      },
+      sch: { autoWire: true, place: [{ ref: "J1", x: 140, y: 670 }] }
+    };
+  }
+
+  it("VBUS 旗标与导线不落到相邻 GND 引脚上，且不触发 PRE007 短路", () => {
+    const report = planDesignSpec(makeUsbConnectorSpec());
+    assert.equal(
+      report.errors.filter((e) => e.code === "PRE007").length,
+      0,
+      `不应出现异网短路: ${JSON.stringify(report.errors)}`
+    );
+    assert.equal(
+      report.errors.filter((e) => e.code === "PRE003").length,
+      0,
+      `自动连线应连通全部引脚: ${JSON.stringify(report.errors)}`
+    );
+  });
+
+  it("远离器件中心的引脚仍按水平方向出线，自动连线没有放弃的引脚", () => {
+    const wired = autoWireSchematic(validateDesignSpec(makeUsbConnectorSpec()));
+    const onGndPin = (x: number, y: number): boolean => Math.hypot(x - 105, y - 615) <= 0.5;
+    for (const wire of wired.sch.wires) {
+      if (wire.net !== "VBUS") continue;
+      for (const [x, y] of wire.points) {
+        assert.equal(onGndPin(x, y), false, `VBUS 导线不得经过 GND 引脚: ${JSON.stringify(wire)}`);
+      }
+    }
+    for (const flag of wired.sch.flags ?? []) {
+      assert.equal(onGndPin(flag.x, flag.y), false, `旗标不得压在 GND 引脚上: ${JSON.stringify(flag)}`);
+    }
+    assert.deepEqual([...getLastAutoWireUnresolvedPins()], []);
   });
 });

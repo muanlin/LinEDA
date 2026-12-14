@@ -13,7 +13,6 @@ import type { DesignPadSpec, DesignPinSpec } from "../contracts/eda.ts";
 import { serializeV3LogRecord } from "../eprj3/log-codec.ts";
 import { roundCoord } from "../eprj3/units.ts";
 import { buildOfficialA4FrameDocs, buildOfficialA4SheetRecords } from "./frame-a4.ts";
-import { buildOfficialPcbPreambleLines } from "./pcb-preamble.ts";
 
 export interface SymbolGraphicRecord {
   readonly type: "RECT" | "POLY" | "CIRCLE";
@@ -434,22 +433,4 @@ export function buildFootprintSilkAndCourtyardRecords(
     );
   }
   return lines;
-}
-
-/** 生成完全对齐嘉立创官方 `templates/pcb.epcb2` 的完整层栈、规则与自动布线参数头 */
-export function buildOfficialPcbHeaderRecords(
-  pcbUuid: string,
-  pcbTitle: string,
-  boardUuid: string,
-  layersCount: 2 | 4,
-  clientId: string,
-  _nextTicket?: () => number
-): string[] {
-  return buildOfficialPcbPreambleLines({
-    pcbUuid,
-    pcbTitle,
-    boardUuid,
-    clientId,
-    layersCount
-  }).lines;
 }

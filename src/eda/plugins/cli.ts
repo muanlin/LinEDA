@@ -9,6 +9,8 @@
  */
 
 import { dirname, resolve } from "node:path";
+import { resolveSafeExistingPath } from "lincode/workspace";
+import { withProjectWrite } from "../eprj3/project-write.ts";
 import {
   CommandRegistryKey,
   definePlugin,
@@ -16,7 +18,7 @@ import {
   ToolRegistryKey,
   type PluginDefinition
 } from "lincode/sdk";
-import { JlcCliServiceKey, type JlcCliService } from "../contracts/eda.ts";
+import { JlcCliServiceKey, type JlcCliApiDocResult, type JlcCliService } from "../contracts/eda.ts";
 import { createJlcCliService } from "../cli/session-pool.ts";
 import type { CliProcessRunner } from "../cli/locator.ts";
 import { loadEprj3Project } from "../eprj3/project-loader.ts";
@@ -36,6 +38,37 @@ export interface EdaCliPluginConfig {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** 官方 doc search 为字面匹配，中英文混排或多词查询常返回空；空结果时补上可直接查询的类名，避免逐个猜类名。 */
+const DOC_SEARCH_CLASSES: readonly (readonly [pattern: RegExp, label: string, className: string])[] = [
+  [/走线|布线|直线|track|trace|route|wire/i, "走线/直线", "PCB_PrimitiveLine"],
+  [/过孔|via/i, "过孔", "PCB_PrimitiveVia"],
+  [/网络|net/i, "网络", "PCB_Net"],
+  [/器件|元件|封装|component/i, "器件", "PCB_PrimitiveComponent"],
+  [/DRC|设计规则检查/i, "DRC", "PCB_Drc"],
+  [/文档|document/i, "PCB 文档", "PCB_Document"]
+];
+
+export function withDocSearchHint(
+  res: JlcCliApiDocResult,
+  search: string
+): JlcCliApiDocResult {
+  if (!res.ok) return res;
+  let total: unknown;
+  try {
+    total = (JSON.parse(res.content) as { readonly total?: unknown }).total;
+  } catch {
+    return res;
+  }
+  if (total !== 0) return res;
+  const related = DOC_SEARCH_CLASSES.filter(([pattern]) => pattern.test(search));
+  const hint = related.length
+    ? `search 只按字面匹配，“${search}”没有命中条目。可直接用 className 查询相关类：${related
+        .map(([, label, className]) => `${label} → ${className}`)
+        .join("；")}。`
+    : `search 只按字面匹配，“${search}”没有命中条目。请缩短为单个类名词（如 'Line'、'Via'、'Net'）后再查，或直接用 className 查询。`;
+  return { ...res, hint };
 }
 
 function validateEdaCliConfig(raw: unknown): EdaCliPluginConfig {
@@ -134,6 +167,11 @@ export function createEdaCliPlugin(): PluginDefinition<EdaCliPluginConfig> {
         }
       });
 
+      const guards = new Set<(path?: string) => void>();
+      cli.registerInvokeGuard = (guard) => {
+        guards.add(guard);
+        return () => { guards.delete(guard); };
+      };
       activeCli = cli;
       ctx.provide(JlcCliServiceKey, cli);
 
@@ -245,13 +283,13 @@ export function createEdaCliPlugin(): PluginDefinition<EdaCliPluginConfig> {
                   ...(methodName ? { methodName } : {}),
                   ...(search ? { search } : {})
                 });
-                return JSON.stringify(res, null, 2);
+                return JSON.stringify(search ? withDocSearchHint(res, search) : res, null, 2);
               }
               if (!className) {
                 throw new Error("className 必须是非空字符串");
               }
-              const res = await cli.queryApiDoc(className);
-              return JSON.stringify(res, null, 2);
+              const fallbackRes = await cli.queryApiDoc(className);
+              return JSON.stringify(fallbackRes, null, 2);
             }
           }),
 
@@ -338,6 +376,7 @@ export function createEdaCliPlugin(): PluginDefinition<EdaCliPluginConfig> {
                 throw new Error("当前 CLI 服务不支持 controlServer");
               }
               const action = args["action"] === "stop" ? "stop" : "activate";
+              if (action === "stop") for (const guard of guards) guard();
               return JSON.stringify(await cli.controlServer(action), null, 2);
             }
           }),
@@ -496,8 +535,9 @@ export function createEdaCliPlugin(): PluginDefinition<EdaCliPluginConfig> {
                   : undefined;
 
               signal?.throwIfAborted();
-              const result = await cli.withHeadlessSession(projectDir, async (session) => {
+              const invoke = () => cli.withHeadlessSession(projectDir, async (session) => {
                 signal?.throwIfAborted();
+                for (const guard of guards) guard(session.projectDir ? dirname(session.projectDir) : undefined);
                 const target = session.projectDir
                   ? await loadEprj3Project(config.rootDir, dirname(session.projectDir))
                   : undefined;
@@ -556,6 +596,8 @@ export function createEdaCliPlugin(): PluginDefinition<EdaCliPluginConfig> {
                   ...(signal ? { signal } : {})
                 });
               });
+              const path = projectDir ? await resolveSafeExistingPath(config.rootDir, projectDir) : undefined;
+              const result = path ? await withProjectWrite(path.endsWith(".eprj3") ? dirname(path) : path, invoke) : await invoke();
               return JSON.stringify(result, null, 2);
             }
           })

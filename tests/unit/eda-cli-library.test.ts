@@ -292,6 +292,14 @@ function createMockCliRunner(initial?: Partial<MockCliState>): {
   return { runner, state };
 }
 
+test("LED 有明确颜色要求时排除相反证据，未知颜色仍允许核对", () => {
+  const items = ["LED0805-RD_GREEN", "LED0805_RGB", "LED0805", "LED0805_WHITE"].map((name) =>
+    ({ name, uuid: name, libraryUuid: "sys-lib", footprintName: name }));
+  const filtered = rankAndFilterLibraryItems(items, { query: "白色 LED 0805", limit: 6 });
+  assert.deepEqual(filtered.map((i) => i.name).sort(), ["LED0805", "LED0805_WHITE"]);
+  assert.equal(rankAndFilterLibraryItems(items, { query: "LED 0805", limit: 6 }).length, 4);
+});
+
 test("器件库严格封装模式拒绝错误封装类别并保留默认宽松检索", () => {
   const item = {
     uuid: "dev-sot23",
@@ -516,6 +524,12 @@ test("Phase 3: 嘉立创EDA CLI 桥接、版本门禁、会话零泄漏与官方
       assert.match(passiveNoMatch.output, /不要凭记忆猜测 C 编号/);
 
       const invokesBeforePins = mock.state.invokeCount;
+      const ambiguous = await executor.execute({
+        id: "t-ambiguous", name: "eda_lib_resolve",
+        rawArguments: JSON.stringify({ items: [{ name: "10nF 0603" }] })
+      });
+      assert.match(ambiguous.output, /eda_lib_search/);
+      assert.equal(mock.state.invokeCount, invokesBeforePins);
       const pinsRes = await executor.execute({
         id: "t-pins",
         name: "eda_lib_pins",
@@ -536,6 +550,8 @@ test("Phase 3: 嘉立创EDA CLI 桥接、版本门禁、会话零泄漏与官方
       assert.match(batchResolveRes.output, /"fromCache":true/);
       assert.match(batchResolveRes.output, /"cacheRef":\{"lcsc":"C6186"\}/);
       assert.match(batchResolveRes.output, /"pinCount":/);
+      // 默认即带引脚号与名称表，整板核对不必再逐颗调用 eda_lib_pins
+      assert.match(batchResolveRes.output, /"pinMap":\[\{"n":/);
       assert.doesNotMatch(batchResolveRes.output, /"pins":\[/);
       assert.equal(mock.state.invokeCount, invokesBeforePins + 1, "批量解析缓存命中不应额外调用 CLI");
 

@@ -143,6 +143,9 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
       const eprj3 = ctx.get(Eprj3EngineServiceKey);
       const mfg = createEdaManufactureService(config.rootDir, cli, eprj3);
       ctx.provide(EdaManufactureServiceKey, mfg);
+      if (cli.registerInvokeGuard && mfg.assertScriptAllowed) {
+        ctx.onDispose(cli.registerInvokeGuard(mfg.assertScriptAllowed));
+      }
 
       const tools = ctx.getOptional(ToolRegistryKey);
       if (!tools) {
@@ -170,7 +173,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
         tools.register({
           name: "eda_client_drc",
           description:
-            "通过嘉立创EDA专业版无头会话运行客户端原生原理图 DRC（sch_Drc.check）、PCB 详细 DRC（pcb_Drc.checkDetailed）及嘉立创 DFM 可制造性检查（pcb_Dfm.checkDfm，只读）。",
+            "通过嘉立创EDA专业版无头会话运行客户端原生原理图 DRC（sch_Drc.check）、PCB 详细 DRC（pcb_Drc.checkDetailed）及嘉立创 DFM 可制造性检查（pcb_Dfm.checkDfm，只读）。nativeDistance、nativeClearance 是客户端原始值，禁止直接标为 mm 或 mil；用真实焊盘几何和规则核对。",
           parameters: {
             type: "object",
             properties: {
@@ -203,9 +206,19 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
             if (doc === "sch") {
               return JSON.stringify(await mfg.runClientSchDrc(projectDir));
             }
+            const importChangesNote = (res: { readonly violations?: readonly { readonly rule?: string | undefined; readonly category?: string | undefined }[] | undefined } | undefined): string | undefined => {
+              const hasImportChanges = res?.violations?.some(
+                (v) => v.rule === "Import Changes" || v.category === "Netlist Error"
+              );
+              return hasImportChanges
+                ? "检测到客户端 Import Changes / Netlist Error：请先用 eda_verify_netlist 核对逐脚网表并用 eda_pcb_ratlines 核对飞线；若确需同步原理图变更，请用 eda_pcb_import_changes 原地同步（保留已有走线与过孔）。注意按嘉立创 4.1.94+ 已知特性，已布线板卡即使网表完全一致也可能保留该徽章，严禁为此推倒重建工程。"
+                : undefined;
+            };
             if (doc === "pcb") {
               if (!mfg.runClientPcbDrc) throw new Error("当前服务未启用 runClientPcbDrc");
-              return JSON.stringify(await mfg.runClientPcbDrc(projectDir));
+              const pcb = await mfg.runClientPcbDrc(projectDir);
+              const note = importChangesNote(pcb);
+              return JSON.stringify(note ? { ...pcb, note } : pcb);
             }
             if (doc === "dfm") {
               if (!mfg.runClientDfm) throw new Error("当前服务未启用 runClientDfm");
@@ -218,8 +231,12 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
             const dfm = mfg.runClientDfm
               ? await mfg.runClientDfm(projectDir, dfmRules ? { rules: dfmRules } : undefined)
               : undefined;
+            const note = importChangesNote(pcb);
             return JSON.stringify({
-              ok: sch.ok && (pcb?.ok ?? true) && (dfm ? dfm.ok || !dfm.available : true),
+              ok: sch.ok && pcb?.ok === true && dfm?.available === true && dfm.ok,
+              drcPassed: sch.ok && pcb?.ok === true,
+              ...(!dfm?.available ? { incomplete: "DFM 不可用，不能确认制造检查通过。分别报告原理图、PCB 与 DFM 结果。" } : {}),
+              ...(note ? { note } : {}),
               sch,
               ...(pcb ? { pcb } : {}),
               ...(dfm ? { dfm } : {})
@@ -328,13 +345,14 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
         tools.register({
           name: "eda_pcb_ratlines",
           description:
-            "通过官方 PCB_Document.getRatlines 与 PCB_Net.getNetLength 查询客户端实时剩余未连飞线及关键网络走线长度（只读）。",
+            "通过官方 PCB_Document.getRatlines 与 PCB_Net.getNetLength 查询客户端实时剩余未连飞线及关键网络走线长度（只读）。返回的 connections 标明每条飞线两端是哪个焊盘/过孔及所在层，指定 net 和 planRepair=true 才尝试按现有铜线寻路，operations 是待复核的单网候选。",
           parameters: {
             type: "object",
             properties: {
               projectDir: { type: "string", description: "工作区内的 .eprj3 工程目录相对路径" },
+              planRepair: { type: "boolean", description: "按 net 试算局部补线，不写入工程" },
               net: { type: "string", description: "可选：仅查询指定网络名的飞线与真实走线长度" },
-              limit: { type: "number", description: "可选：单页最多返回条数（默认 200）" }
+              limit: { type: "number", description: "明细上限，默认展示 8 条样本。指定 net 可缩小范围。" }
             },
             required: ["projectDir"],
             additionalProperties: false
@@ -349,10 +367,16 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               typeof args["limit"] === "number" && Number.isFinite(args["limit"])
                 ? Math.max(1, Math.floor(args["limit"]))
                 : undefined;
+            if (args["planRepair"] === true && !net) throw new Error("局部寻路需要指定 net");
             const res = await mfg.queryClientRatlines(reqStr(args, "projectDir"), {
+              ...(args["planRepair"] === true ? { planRepair: true } : {}),
               ...(net ? { net } : {}),
               ...(limit !== undefined ? { limit } : {})
             });
+            if (limit === undefined && !args["planRepair"] && res.items.length > 8) {
+              return JSON.stringify({ ...res, items: res.items.slice(0, 8), hasMore: true,
+                connections: res.connections?.slice(0, 8), message: res.message + " 明细只展示前 8 条，按 net 查询其余端点。" });
+            }
             return JSON.stringify(res);
           }
         }),
@@ -713,7 +737,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
         tools.register({
           name: "eda_pcb_autoroute",
           description:
-            "【底层】新设计布线优先用 eda_route_design；本工具用于 verifyOnly/resumePending 回读补线或用户指定引擎。执行 PCB 自动布线并原生保存（默认 strategy='netclass_astar' 自研优先：采用 LinEDA 规则驱动双层正交 A* 布线器实现功率加粗、敏感信号避让 SW 与 EP 散热过孔并经官方 API 原生写入；嘉立创内置引擎 client_ultrafast / client / auto 作为可选策略。clearExisting=true 会删除所有已有走线与过孔，仅在用户明确要求整板重布且确认可丢弃铜线时使用；失败后不得用它重试。支持 fanoutFinePitch=true 原生批量扇出。",
+            "【底层】新设计布线优先用 eda_route_design；本工具用于 verifyOnly/resumePending 回读补线或用户指定引擎。执行 PCB 自动布线并原生保存（默认 strategy='netclass_astar' 自研优先：采用 LinEDA 规则驱动双层正交 A* 布线器实现功率加粗、敏感信号避让 SW 与 EP 散热过孔并经官方 API 原生写入；嘉立创内置引擎 client_ultrafast / client / auto 作为可选策略。clearExisting=true 会删除所有已有走线与过孔，仅在用户明确要求整板重布且确认可丢弃铜线时使用；失败后不得用它重试。支持 fanoutFinePitch=true 原生批量扇出。返回 stalled=true 时停止写入。保存后查飞线和 DRC，局部补线须先通过 eda_pcb_ratlines(net, planRepair=true) 求候选，禁止直连飞线。",
           parameters: {
             type: "object",
             properties: {
@@ -731,7 +755,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               verifyOnly: { type: "boolean", description: "只回读当前会话中待核对的布线批次，不执行布线或再次保存" },
               resumePending: {
                 type: "boolean",
-                description: "确认旧批次已提交且磁盘可读后，结算其部分落盘结果，从现有铜线继续规划，只补未连通部分。不能与 verifyOnly、clearExisting 或 save=false 同用"
+                description: "仅在上次结果明确允许、客户端确认保存且磁盘已部分落盘时增量重算一次。不能与 verifyOnly、clearExisting 或 save=false 同用"
               },
               fanoutFinePitch: {
                 type: "boolean",
@@ -763,7 +787,14 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
                 ? { fanoutFinePitch: args["fanoutFinePitch"] }
                 : {})
             });
-            return JSON.stringify(res);
+            return JSON.stringify(withEdaOutcome({ ...res }, {
+              status: res.ok ? "succeeded" : res.persistence === "pending" ? "partial" : "failed",
+              summary: res.message,
+              nextStep: res.nextStep ?? (!save ? "试布不作为已保存工程。" : res.saved || res.ok
+                ? "查询 eda_pcb_ratlines，并核对网表、铺铜和客户端 DRC。"
+                : "停止写入，核对客户端状态和缺失网络，不要切换引擎重发。"),
+              ...(res.stalled ? { code: "convergence-stop" } : {})
+            }));
           }
         }),
 
@@ -780,7 +811,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
                 doc: {
                   type: "string",
                   enum: ["sch", "pcb", "both", "pcb_2d", "pcb_3d", "all"],
-                  description: "截图目标：sch/pcb/both（默认）/pcb_2d（2D逼真渲染）/pcb_3d（3D装配图）/all"
+                  description: "关键截图用 both（默认，原理图+PCB）。可单选 sch/pcb/pcb_2d/pcb_3d。仅明确要求全部视图时用 all，包含可能超时的 3D 渲染。"
                 },
                 region: {
                   type: "object",
@@ -862,7 +893,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
                 detail: "high" as const
               })));
               return {
-                output: JSON.stringify(res),
+                output: JSON.stringify({ ...res, hint: "eda-shot-* 是 PNG 图片标识，不是 read_tool_output 引用。不要用 read_file 读取图片或猜测引用。" }),
                 artifacts,
                 contentParts
               };
@@ -959,6 +990,91 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
         }),
 
         tools.register({
+          name: "eda_sch_mark_nc",
+          description:
+            "原地给已有工程的原理图引脚标注或取消 NC（无连接）标记（SCH_PrimitivePin.modify）并保存，可选顺带调用 importChanges 同步到 PCB（完整保留已有 PCB 走线与过孔）。发现漏标 NC 时直接用本工具原地修补，无需推倒重建工程（需 Build 模式）。",
+          parameters: {
+            type: "object",
+            properties: {
+              projectDir: { type: "string", description: "工作区内的 .eprj3 工程目录相对路径" },
+              items: {
+                type: "array",
+                minItems: 1,
+                description: "要标注/取消 NC 的器件引脚列表（必须用引脚编号字符串）",
+                items: {
+                  type: "object",
+                  properties: {
+                    designator: { type: "string", description: "器件位号，如 J1、U1" },
+                    pins: { type: "array", items: { type: "string" }, minItems: 1, description: "引脚编号数组，如 ['A6','A7']" },
+                    noConnected: { type: "boolean", description: "true=标为 NC（默认），false=取消 NC" },
+                    pageName: { type: "string", description: "可选：所在原理图页名（省略则自动全页定位）" }
+                  },
+                  required: ["designator", "pins"],
+                  additionalProperties: false
+                }
+              },
+              syncToPcb: { type: "boolean", description: "可选：标注后是否立即原地同步到 PCB（默认 false，同步会保留已有走线）" }
+            },
+            required: ["projectDir", "items"],
+            additionalProperties: false
+          },
+          execute: async (args) => {
+            if (!mfg.markSchNcPins) throw new Error("当前服务未启用 markSchNcPins");
+            const rawItems = args["items"];
+            if (!Array.isArray(rawItems) || rawItems.length === 0) {
+              throw new Error("items 必须是非空数组");
+            }
+            const items = rawItems.map((entry, idx) => {
+              if (!isRecord(entry) || typeof entry["designator"] !== "string" || !entry["designator"].trim()) {
+                throw new Error(`items[${idx}].designator 必须是非空字符串`);
+              }
+              if (!Array.isArray(entry["pins"]) || entry["pins"].length === 0) {
+                throw new Error(`items[${idx}].pins 必须是非空字符串数组`);
+              }
+              const pins = entry["pins"].map((p, pi) => {
+                if (typeof p !== "string" && typeof p !== "number") {
+                  throw new Error(`items[${idx}].pins[${pi}] 必须是引脚编号`);
+                }
+                return String(p).trim();
+              });
+              return {
+                designator: entry["designator"].trim(),
+                pins,
+                ...(typeof entry["noConnected"] === "boolean" ? { noConnected: entry["noConnected"] } : {}),
+                ...(typeof entry["pageName"] === "string" && entry["pageName"].trim() ? { pageName: entry["pageName"].trim() } : {})
+              };
+            });
+            const syncToPcb = args["syncToPcb"] === true;
+            return JSON.stringify(await mfg.markSchNcPins(reqStr(args, "projectDir"), items, { syncToPcb }));
+          }
+        }),
+
+        tools.register({
+          name: "eda_pcb_import_changes",
+          description:
+            "通过嘉立创EDA专业版原生 PCB_Document.importChanges 将原理图增量变更原地同步到 PCB 并保存，完整保留已有 PCB 走线、过孔与铺铜。当原理图做过原地微调或客户端 DRC 报 Import Changes 时优先使用本工具，无需推倒重建工程（需 Build 模式）。",
+          parameters: {
+            type: "object",
+            properties: {
+              projectDir: { type: "string", description: "工作区内的 .eprj3 工程目录相对路径" },
+              schematicName: { type: "string", description: "可选：目标原理图名称（默认使用首个原理图）" }
+            },
+            required: ["projectDir"],
+            additionalProperties: false
+          },
+          execute: async (args) => {
+            if (!mfg.syncSchematicToPcb) throw new Error("当前服务未启用 syncSchematicToPcb");
+            const schematicName = typeof args["schematicName"] === "string" && args["schematicName"].trim()
+              ? args["schematicName"].trim()
+              : undefined;
+            return JSON.stringify(await mfg.syncSchematicToPcb(
+              reqStr(args, "projectDir"),
+              schematicName ? { schematicName } : undefined
+            ));
+          }
+        }),
+
+        tools.register({
           name: "eda_sch_auto_layout",
           description:
             "【备选】仅在用户明确要求或主流程工具无法满足时使用。可选工具：调用官方原理图自动布局/自动布线与功能分组整体变换接口（SCH_Document.autoLayout / autoRouting 与 SCH_SourceDocument.getFunctionGroups / transformFunctionGroup）。原理图布局与连线默认优先使用 LinEDA 自研紧凑确定性 autoWire，本工具用于局部功能分组平移或显式对比官方排版（需 Build 模式）。",
@@ -1047,7 +1163,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               save: { type: "boolean", description: "提交后是否自动保存（默认 true）" },
               operations: {
                 type: "array",
-                description: "execute 时必填。move_component: ref,xMil?,yMil?,angle?,layer?；add_track: net,layerId,startX,startY,endX,endY,widthMil；add_via: net,xMil,yMil,holeMil,diameterMil；clear_routing 无其他字段。坐标以 mil 为单位。",
+                description: "execute 时必填。move_component: ref,xMil?,yMil?,angle?,layer?；移动卧贴插座要按封装本地开口角加器件角复核，不能仅凭器件角判定朝向。C47647 左边 90°、右边 270°；add_track: net,layerId,startX,startY,endX,endY,widthMil；add_via: net,xMil,yMil,holeMil,diameterMil；clear_routing 无其他字段。坐标以 mil 为单位。",
                 items: {
                   type: "object",
                   properties: { op: { type: "string", enum: ["move_component", "add_track", "add_via", "clear_routing"] } },
@@ -1085,7 +1201,9 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
                 ? "继续运行 PCB DRC 并复核修改结果。"
                 : res.rolledBack && res.rollbackConfirmed && res.diskConfirmed
                   ? "事务已验证恢复到写入前状态；按 errors 中的具体原因修正后再提交。"
-                  : "画布或磁盘状态未确认；隔离会话已关闭。不要再次写入，先在嘉立创EDA客户端打开目标工程并核对实际几何。"
+                  : res.committed && res.saved
+                    ? "其余操作已提交并保存，只有 errors 中列出的走线未能写入。调用 eda_pcb_ratlines 重新获取飞线，用 planRepair=true 对单网试算合法路径；同一条飞线两次未成功则停止并在交付报告中列出。"
+                    : "画布或磁盘状态未确认；隔离会话已关闭。不要再次写入，先在嘉立创EDA客户端打开目标工程并核对实际几何。"
             }));
           }
         }),

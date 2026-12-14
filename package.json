@@ -1,6 +1,6 @@
 {
   "name": "lineda",
-  "version": "1.2.5",
+  "version": "1.2.6",
   "license": "MIT",
   "author": "muanlin",
   "homepage": "https://github.com/muanlin/LinEDA#readme",
@@ -107,7 +107,7 @@
     "permissionTier": "workspace-write"
   },
   "dependencies": {
-    "lincode": "file:deps/lincode-1.4.10.tgz"
+    "lincode": "file:deps/lincode-1.5.1-discovery-local.tgz"
   },
   "files": [
     "dist",
@@ -127,6 +127,7 @@
   "scripts": {
     "start": "node --conditions=lineda-source bin/lineda.ts",
     "build": "node scripts/build.mjs",
+    "configs:sync": "node scripts/sync-configs.mjs",
     "prepack": "node scripts/build.mjs",
     "pack:check": "npm pack --dry-run",
     "plugin:check": "node scripts/verify-plugin-pkg.mjs .",

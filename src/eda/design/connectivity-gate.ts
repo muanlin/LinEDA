@@ -14,6 +14,7 @@
  * - `PRE012`：ncPins 声明不匹配任何引脚编号（如误用引脚名），给出编号建议
  * - `PRE013`/`PRE014`/`PRE015`：极性/引脚语义启发式预警（LED A/K 接反、NPN C/E 接反、共享 NC 网模拟悬空）
  * - `PRE016`：连接器远离板边预警（插口可能朝板内，应靠板边且朝板外）
+ * - `PRE022`：自动连线并试布的设计中，单脚网络没有可布线的第二个端点
  */
 
 import type {
@@ -24,6 +25,7 @@ import type {
 } from "../contracts/eda.ts";
 import {
   footprintPadToPcb,
+  padBounds,
   mmToMil,
   normalizeAngleDeg,
   pcbPoint,
@@ -32,9 +34,10 @@ import {
   symbolPinToSheet
 } from "../eprj3/units.ts";
 import { resolveFootprintPads, resolveSymbolPins } from "./presets.ts";
-import { isConnectorComponent } from "./auto-place.ts";
+import { computeLocalFootprintBox, connectorMouth, reversedMouth, isConnectorComponent } from "./auto-place.ts";
 import { checkDesignPolarity } from "./polarity-gate.ts";
 import { checkDesignBatteryCharging, TP4056X_DATASHEET } from "./battery-charging.ts";
+import { getLastAutoWireUnresolvedPins } from "./auto-wire.ts";
 
 const SNAP_EPSILON = 0.5; // 原理图 0.5 unit = 5 mil 吸附容差
 
@@ -111,9 +114,38 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
   const compByRef = new Map(spec.components.map((c) => [c.ref, c]));
   const errors: ConnectivityIssue[] = [];
   const warnings: ConnectivityIssue[] = [];
-  for (const failure of checkDesignBatteryCharging(spec)) {
-    warnings.push({ code: "PRE011", severity: "warning", ...failure,
-      fixHint: `按原厂订货表锁定完整型号，并复核电芯、PROG 电阻和 USB 预算：${TP4056X_DATASHEET}` });
+  for (const { supported, ...failure } of checkDesignBatteryCharging(spec)) {
+    if (!supported) {
+      warnings.push({ code: "PRE011", severity: "warning", fieldPath: "batteryCharging", ...failure,
+        fixHint: "按实际器件原厂手册与电芯规格独立校核，勿将预检通过视为充电参数已验证。" });
+      continue;
+    }
+    errors.push({ code: "PRE011", severity: "error", fieldPath: "batteryCharging", ...failure,
+      fixHint: `按电芯硬性规格核对原厂订货表，冲突时更换器件并修正已冻结决策，不得提高电芯限值。补齐 batteryCharging 的 chargerRef、cellMaxChargeVoltage、cellMaxChargeCurrentMa、usbInputLimitMa 并核对 PROG：${TP4056X_DATASHEET}` });
+  }
+  const placement = spec.pcb?.autoPlace;
+  if (typeof placement === "object" && placement.trialRoute) {
+    // 自动生成的同名端口不算第二个电气端点。单脚网会被 PCB 寻路直接跳过。
+    if (spec.sch.autoWire) {
+      for (const [net, members] of Object.entries(spec.nets)) {
+        if (new Set(members).size !== 1) continue;
+        const member = members[0]!;
+        const [ref, pin] = member.split(".");
+        errors.push({
+          code: "PRE022", severity: "error", fieldPath: "nets", net, ref, pin,
+          message: `网络 '${net}' 只有 ${member}，自动生成的端口无法形成 PCB 连接`,
+          fixHint: "按电路功能核对另一端。用 patch.nets 同步修订相关网络的完整引脚列表，删除旧网用 null，并同步 pcb.autoPlace.trackRules。仅资料确认可悬空时才用 ncPins。"
+        });
+      }
+    }
+    const unknown = placement.trackRules?.flatMap((rule) => rule.nets.filter((net) => !Object.hasOwn(spec.nets, net))) ?? [];
+    if (!placement.trackRules?.length || !placement.routeClearanceMil || unknown.length) {
+      errors.push({
+        code: "PRE017", severity: "error", fieldPath: "pcb.autoPlace",
+        message: unknown.length ? `试布规则含未知网络：${unknown.join("、")}` : "试布缺少正式布线规则，器件外框间距不能替代走线间距",
+        fixHint: `补齐 pcb.autoPlace.routeClearanceMil 与 trackRules [{name,nets,minMil,defaultMil}]，网络取自 ${Object.keys(spec.nets).join("、")}。正式布线直接复用。`
+      });
+    }
   }
   // 1. 解析全部原理图引脚绝对坐标
   const resolvedPinsRecord: Record<
@@ -271,6 +303,43 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
       }
     }
   }
+  // 仅检查两端功能不同的常规阻容；不能把屏蔽脚、并联引脚或连接器误判为短接。
+  for (const [ref, pins] of pinsByRef) {
+    if (!/^[RC]\d/i.test(ref) || pins.length !== 2 || pins[0]!.number === pins[1]!.number) continue;
+    const [a, b] = pins.map((pin) => `${ref}.${pin.number}`);
+    const net = netByRefPin.get(a!);
+    if (net && net === netByRefPin.get(b!)) {
+      errors.push({ code: "PRE019", severity: "error", ref, net, fieldPath: "nets",
+        message: `${a} 与 ${b} 均接到 '${net}'，该两端器件被同一网络旁路`,
+        fixHint: "按原理图功能核对两端的目标网络，用 patch.nets 同时更正相关网络的完整引脚列表，勿凭空添加网络。" });
+    }
+  }
+
+  // 同一通道的触发、阈值输入共用 RC 时，若全部外接支路只通地，节点无法自行充电。
+  for (const [ref, pins] of pinsByRef) {
+    for (const pin of pins) {
+      const trigger = /^(\d*)[\/_-]?TRIG(?:GER)?$/i.exec(pin.name.trim());
+      if (!trigger) continue;
+      const threshold = pins.find((p) =>
+        /^(\d*)[\/_-]?THR(?:ES(?:H(?:OLD)?)?)?$/i.exec(p.name.trim())?.[1] === trigger[1]);
+      const net = netByRefPin.get(`${ref}.${pin.number}`);
+      if (!threshold || !net || netByRefPin.get(`${ref}.${threshold.number}`) !== net) continue;
+      const branches = spec.nets[net]!.filter((id) =>
+        id !== `${ref}.${pin.number}` && id !== `${ref}.${threshold.number}`);
+      if (!branches.some((id) => /^R\d/i.test(id)) || !branches.some((id) => /^C\d/i.test(id))) continue;
+      if (!branches.every((id) => {
+        const [part, number] = id.split(".");
+        if (!part || !/^[RC]\d/i.test(part)) return false;
+        const ends = pinsByRef.get(part);
+        const other = ends?.length === 2 && ends.some((p) => p.number === number)
+          ? ends.find((p) => p.number !== number) : undefined;
+        return other && /^GND$/i.test(netByRefPin.get(`${part}.${other.number}`) ?? "");
+      })) continue;
+      errors.push({ code: "PRE021", severity: "error", ref, net, fieldPath: "nets",
+        message: `${ref} 的 ${pin.name} 与 ${threshold.name} 共用 '${net}'，外接阻容仅通地，未找到充电路径`,
+        fixHint: "核对同通道放电端、定时电阻与电源的连接，按实际拓扑用 patch.nets 同步修正各网络完整引脚列表，勿直接短接电源。" });
+    }
+  }
 
   interface PcbPadBox {
     readonly ref: string;
@@ -312,10 +381,27 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
     }
     const layerId = pPlace.layer === "bottom" ? 2 : 1;
     const angle = pPlace.angle ?? 0;
-    const normAngle = normalizeAngleDeg(angle);
-    const swapWH = normAngle === 90 || normAngle === 270;
     const origin = pcbPoint(pPlace.xMil, pPlace.yMil);
     const fpPads = resolveFootprintPads(comp.footprint, comp.customPads);
+    if (comp.footprintBBox) {
+      // 用真实封装外框核对板边，不包含布局器额外预留的装配空间。
+      const box = computeLocalFootprintBox(comp, fpPads, angle, layerId, false);
+      const left = boardMinX - box.minX;
+      const right = boardMaxX - box.maxX;
+      const bottom = boardMinY - box.minY;
+      const top = boardMaxY - box.maxY;
+      const dx = Math.max(left, Math.min(right, origin.x)) - origin.x;
+      const dy = Math.max(bottom, Math.min(top, origin.y)) - origin.y;
+      if (left > right || bottom > top || Math.max(Math.abs(dx), Math.abs(dy)) > 0.5) {
+        errors.push({
+          code: "PRE006", severity: "error", ref: comp.ref, fieldPath: "pcb.place",
+          coord: { x: origin.x, y: origin.y, unit: "pcb_mil" },
+          message: `器件 '${comp.ref}' 封装外框越出板框（D014），当前落点 (${origin.x}, ${origin.y}) mil`,
+          fixHint: left > right || bottom > top ? "当前方向的封装超过板框尺寸，请核实机械图和方向。"
+            : `核对机械图及插口允许伸出量。使外框入板的最小平移约 dx=${roundCoord(dx, 3)}, dy=${roundCoord(dy, 3)} mil；仍需复核 edgeAccess、焊盘间距与固定位置，不得擅自移动用户锁定的器件。`
+        });
+      }
+    }
     const padMap: Record<string, { readonly xMil: number; readonly yMil: number; readonly layerId: number }> = {};
     let compMinX = Number.POSITIVE_INFINITY;
     let compMinY = Number.POSITIVE_INFINITY;
@@ -324,15 +410,14 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
 
     for (const pad of fpPads) {
       const abs = footprintPadToPcb(origin, pcbPoint(pad.x, pad.y), angle, layerId);
-      const padLayer = pad.layerId === 11 ? 11 : layerId;
+      const padLayer = pad.layerId === 11 ? 11 : pad.holeDiameter || pad.layerId === 12 ? 12 : layerId;
       padMap[pad.number] = { xMil: abs.x, yMil: abs.y, layerId: padLayer };
 
-      const halfW = (swapWH ? pad.height : pad.width) / 2;
-      const halfH = (swapWH ? pad.width : pad.height) / 2;
-      const pMinX = roundCoord(abs.x - halfW, 2);
-      const pMaxX = roundCoord(abs.x + halfW, 2);
-      const pMinY = roundCoord(abs.y - halfH, 2);
-      const pMaxY = roundCoord(abs.y + halfH, 2);
+      const box = padBounds(abs, pad.width, pad.height, angle + (pad.padAngleDeg ?? 0));
+      const pMinX = roundCoord(box.minX, 2);
+      const pMaxX = roundCoord(box.maxX, 2);
+      const pMinY = roundCoord(box.minY, 2);
+      const pMaxY = roundCoord(box.maxY, 2);
 
       if (pMinX < compMinX) compMinX = pMinX;
       if (pMaxX > compMaxX) compMaxX = pMaxX;
@@ -360,16 +445,20 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
       ) {
         const outsideBoard =
           pMinX < boardMinX || pMaxX > boardMaxX || pMinY < boardMinY || pMaxY > boardMaxY;
-        warnings.push({
+        const minEdge = Math.min(pMinX - boardMinX, boardMaxX - pMaxX, pMinY - boardMinY, boardMaxY - pMaxY);
+        const edgeAccess = spec.pcb?.edgeAccess?.find((entry) => entry.ref === comp.ref);
+        const blocking = !!edgeAccess;
+        (blocking ? errors : warnings).push({
           code: "PRE006",
-          severity: "warning",
+          severity: blocking ? "error" : "warning",
           ref: comp.ref,
           pin: pad.number,
           coord: { x: abs.x, y: abs.y, unit: "pcb_mil" },
           message: outsideBoard
             ? `PCB 焊盘 ${comp.ref}.${pad.number} 外沿 [${pMinX}..${pMaxX}, ${pMinY}..${pMaxY}] 越出板框 [${boardMinX}..${boardMaxX}, ${boardMinY}..${boardMaxY}] mil（D014）`
             : `PCB 焊盘 ${comp.ref}.${pad.number} (${abs.x}, ${abs.y}) 距板边不足 ${BOARD_EDGE_MARGIN_MIL} mil 安全距（D014）`,
-          fixHint: `请向板框内部平移器件 ${comp.ref}（或开启 pcb.autoPlace: true）确保所有焊盘距板边 >= ${BOARD_EDGE_MARGIN_MIL} mil`
+          fixHint: `当前铜边距 ${roundCoord(minEdge, 2)} mil，向板内移动至少 ${Math.ceil(BOARD_EDGE_MARGIN_MIL - minEdge)} mil。` +
+            (edgeAccess ? "核对真实插口面与出线方向；若与 maxInsetMil 冲突，应核对封装或换型，不得虚改机械基准。" : "")
         });
       }
     }
@@ -441,6 +530,13 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
   for (const box of allPcbCompBoxes) {
     const comp = compByRef.get(box.ref);
     if (!comp || !isConnectorComponent(comp)) continue;
+    const mouth = connectorMouth(comp);
+    const pos = spec.pcb?.place.find((p) => p.ref === box.ref);
+    if (pos && pos.layer !== "bottom" && mouth !== undefined && !spec.pcb?.edgeAccess?.some((a) => a.ref === box.ref) &&
+        reversedMouth(mouth, pos.angle ?? 0, pos.xMil, pos.yMil, { minX: boardMinX, minY: boardMinY, maxX: boardMaxX, maxY: boardMaxY })) {
+      errors.push({ code: "PRE009", severity: "error", ref: box.ref, message: box.ref + " 插口朝向板内",
+        fixHint: "核对机械图，本地开口角为 " + mouth + "°，旋转器件后重新计算板边位置" });
+    }
     const distToEdge = Math.min(
       box.minX - boardMinX, boardMaxX - box.maxX,
       box.minY - boardMinY, boardMaxY - box.maxY
@@ -457,6 +553,20 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
     }
   }
 
+  if (requirePinDeclarations && spec.pcb) {
+    const missing = spec.components.filter((c) => !Object.keys(resolvedPadsRecord[c.ref] ?? {}).length);
+    const unplaced = missing.filter((c) => !spec.pcb?.place.some((p) => p.ref === c.ref));
+    if (unplaced.length && spec.pcb.autoPlace) errors.push({
+      code: "PRE018", severity: "error", fieldPath: "pcb.place",
+      message: `自动布局未找到完整落点（板框 ${spec.board.widthMm} × ${spec.board.heightMm} mm，${unplaced.length}/${spec.components.length} 个器件未放置）。未放置器件没有板上焊盘坐标。`,
+      fixHint: "核对锁定器件位置、板边和间距。若尺寸可调，在任务上限内用 patch.board 调整 widthMm/heightMm，同步更新远端接口的 pcb.place（完整数组）。autoPlace 已启用，无需重复开启或重新查库。"
+    });
+    else if (missing.length) errors.push({
+      code: "PRE018", severity: "error", fieldPath: "pcb.place",
+      message: `PCB 未解析到以下器件的焊盘：${missing.map((c) => c.ref).join("、")}`,
+      fixHint: "核对封装和板框空间，补齐放置表或启用 pcb.autoPlace，再预检。"
+    });
+  }
   const placements = new Map(spec.pcb?.place.map((item) => [item.ref, item]));
   const proximity = typeof spec.pcb?.autoPlace === "object" ? spec.pcb.autoPlace.proximity ?? [] : [];
   for (const constraint of proximity) {
@@ -501,8 +611,32 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
     const spanOk = access.edge === "left" || access.edge === "right" ? mouth.y >= boardMinY && mouth.y <= boardMaxY :
       mouth.x >= boardMinX && mouth.x <= boardMaxX;
     const failures: string[] = [];
+    // 单排 USB-C 的 A/B 触点排与插拔轴垂直。只检查明确矛盾，不从外框猜插口面偏移。
+    const part = spec.components.find((c) => c.ref === access.ref);
+    // 这些卧贴封装的焊脚排位于插口背面。核对本地坐标，不能把目标板边法向当成封装朝向。
+    if (part && connectorMouth(part) === 270 && (Math.sin(angle) > -0.999999 || access.mouthYMil >= 0)) {
+      const rotation = normalizeAngleDeg(expectedHeading - 270);
+      failures.push(`${part.lcsc} 焊脚排在本地 +Y，插口朝 -Y。outwardAngle 应为 270°，mouthYMil 应为负值，按机械图核对口面。${access.edge} 边器件 angle 应为 ${rotation}°，旋转后须重新计算落点`);
+    }
+    if (part && connectorMouth(part) === 90 && (Math.sin(angle) < 0.999999 || access.mouthYMil <= 0)) {
+      failures.push(`${part.lcsc} 插口朝 +Y，outwardAngle 应为 90°，mouthYMil 应为正值，器件 angle 应为 ${normalizeAngleDeg(expectedHeading - 90)}°`);
+    }
+    if (part && /TYPE[ _-]?C|USB[_ -]?C/i.test([part.device, part.symbol, part.value, part.footprint].join(" "))) {
+      const pins = resolveFootprintPads(part.footprint, part.customPads).filter((p) => /^[AB]\d/i.test(p.number));
+      if (pins.length >= 6) {
+        const xs = pins.map((p) => p.x);
+        const ys = pins.map((p) => p.y);
+        const dx = Math.max(...xs) - Math.min(...xs);
+        const dy = Math.max(...ys) - Math.min(...ys);
+        if (dy < 1 && dx > 50 && Math.abs(Math.cos(angle)) > 0.99) {
+          failures.push("本地 A/B 触点呈水平单排，声明插拔轴与触点排平行。按机械图核对本地 90°/270°、插口面 Y 和器件旋转");
+        } else if (dx < 1 && dy > 50 && Math.abs(Math.sin(angle)) > 0.99) {
+          failures.push("本地 A/B 触点呈垂直单排，声明插拔轴与触点排平行。按机械图核对本地 0°/180°、插口面 X 和器件旋转");
+        }
+      }
+    }
     if (error > 0.1) {
-      failures.push(`出线朝向实测 ${roundCoord(heading, 1)}°，${access.edge} 板边期望 ${expectedHeading}°（outwardAngle 为封装局部角：0=+X、逆时针为正，随器件 angle=${turn}° 旋转；器件 angle=0 时 ${access.edge} 边应填 outwardAngle=${expectedHeading}）`);
+      failures.push(`出线朝向实测 ${roundCoord(heading, 1)}°，${access.edge} 板边期望 ${expectedHeading}°（outwardAngle 为封装局部角：0=+X、逆时针为正，随器件 angle=${turn}° 旋转；保持真实局部角，调整器件旋转）`);
     }
     if (inset > access.maxInsetMil) {
       failures.push(`插口中心板坐标 (${roundCoord(mouth.x, 1)}, ${roundCoord(mouth.y, 1)}) 距 ${access.edge} 板边 ${roundCoord(inset, 1)} mil，超出 maxInsetMil=${access.maxInsetMil}`);
@@ -513,7 +647,7 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
     if (failures.length === 0) continue;
     errors.push({ code: "PRE009", severity: "error", ref: access.ref,
       message: `${access.ref} 插口板边约束未满足：${failures.join("；")}`,
-      fixHint: "按封装几何修正 mouthXMil/mouthYMil（封装本地坐标，插口面中心通常取封装外框对应边）与 outwardAngle（期望朝向减去器件 angle），或平移锁定落点使插口贴近板边" });
+      fixHint: "先按机械图确定口面中心和本地插拔方向，不能把焊脚外沿当作口面。再调整器件 angle 和落点，保持焊盘在板内；用户锁定位置冲突须先确认" });
   }
 
   // 3. 构建每页的几何连接图（Union-Find）并检查 PRE001 / PRE005
@@ -738,9 +872,21 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
             .slice(0, 3)
             .map((d) => `${d.ref}.${d.pin}`)
             .join(", ");
-          const bridgeHint = Number.isFinite(bestDist)
-            ? `最短桥接建议：在图页 '${bestB.sheet}' 连接 (${bestB.x}, ${bestB.y}) 到 (${bestA.x}, ${bestA.y})，或在断路引脚处添加同名电源/端口 '${netName}'，或设置 sch.autoWire: true`
-            : `请为跨页断路引脚 [${detachedLabel}] 添加同名电源/端口 '${netName}'，或设置 sch.autoWire: true`;
+          const autoWireUnresolved = new Set(getLastAutoWireUnresolvedPins());
+          const allDetachedUnresolved =
+            spec.sch.autoWire === true &&
+            detached.every((d) => autoWireUnresolved.has(`${d.ref}.${d.pin}`));
+          let bridgeHint: string;
+          if (allDetachedUnresolved) {
+            // 自动连线已尽力但该引脚周围没有不碰撞的出线位置：应调整布局，而不是让模型手算坐标补线
+            bridgeHint = `已开启 sch.autoWire，但引脚 [${detachedLabel}] 周围没有不碰撞的出线位置（被相邻引脚、器件或导线占满），自动连线未为其放置旗标。请在 sch.place 中调整该器件的位置或旋转、拉开与相邻器件的间距后重新预检；不要改为自己手算坐标编写 sch.wires`;
+          } else if (spec.sch.autoWire === true) {
+            bridgeHint = `最短桥接建议：在图页 '${bestB.sheet}' 连接 (${bestB.x}, ${bestB.y}) 到 (${bestA.x}, ${bestA.y})，或在断路引脚处添加同名电源/端口 '${netName}'（sch.autoWire 已开启，仍断路通常说明这些引脚所在位置过于拥挤）`;
+          } else {
+            bridgeHint = Number.isFinite(bestDist)
+              ? `最短桥接建议：在图页 '${bestB.sheet}' 连接 (${bestB.x}, ${bestB.y}) 到 (${bestA.x}, ${bestA.y})，或在断路引脚处添加同名电源/端口 '${netName}'，或设置 sch.autoWire: true`
+              : `请为跨页断路引脚 [${detachedLabel}] 添加同名电源/端口 '${netName}'，或设置 sch.autoWire: true`;
+          }
 
           errors.push({
             code: "PRE003",

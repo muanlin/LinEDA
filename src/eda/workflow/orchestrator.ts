@@ -40,7 +40,8 @@ export async function routeAndReviewDesign(
     part.pads.flatMap((pad) => pad.netName ? [pad.netName] : [])
   ));
   const unknown = trackRules.flatMap((rule) => rule.nets.filter((net) => !knownNets.has(net)));
-  if (unknown.length) return { ok: false, stage: "rules", unknown };
+  if (unknown.length) return { ok: false, stage: "rules", unknown, availableNets: [...knownNets].sort(),
+    next: "从 availableNets 取实际网络名。已在 autoPlace 声明规则时仅传 projectDir。" };
   signal?.throwIfAborted();
   const rules = await manufacture.managePcbRules(projectDir, {
     action: "configure", trackRules, ...(clearanceMil !== undefined ? { clearanceMil } : {})
@@ -48,20 +49,44 @@ export async function routeAndReviewDesign(
   if (!rules.ok || !trackRules.every((rule) => rules.appliedTrackRules?.includes(rule.name))) {
     return { ok: false, stage: "rules", rules, next: "核对客户端实际应用的网络类规则" };
   }
-  const route = await manufacture.runClientAutoRoute(projectDir, {
+  let route = await manufacture.runClientAutoRoute(projectDir, {
     strategy: "netclass_astar", save: true, clearExisting: false, signal
   });
+  const move = route.placementRepair;
+  if (move && manufacture.runPcbTransaction && route.saved === false && route.committed === false &&
+      !route.ok && !route.persistence && !route.stalled && !route.canResume) {
+    signal?.throwIfAborted();
+    const tx = await manufacture.runPcbTransaction(projectDir, {
+      action: "execute", operations: [move], expectedBoard: before.pcbs[0], save: true, rollbackOnError: true
+    });
+    if (!tx.ok || !tx.saved || !tx.committed || tx.appliedCount !== 1) {
+      return { ok: false, stage: "placement", route: { ...route, stalled: true }, tx,
+        next: "局部移动未确认，停止写入，核对客户端与磁盘位置。" };
+    }
+    signal?.throwIfAborted();
+    // 事务已核对磁盘。下一次调用重新提取几何与孔槽，不复用候选铜线。
+    route = await manufacture.runClientAutoRoute(projectDir, {
+      strategy: "netclass_astar", save: true, clearExisting: false, signal
+    });
+    route = { ...route, warnings: [...route.warnings, `已单独提交并回读局部让位：${move.ref} → (${move.xMil}, ${move.yMil}) mil，请复核机械适配。`] };
+  }
   signal?.throwIfAborted();
+  if (route.persistence === "pending" && route.canResume && !route.stalled) {
+    route = await manufacture.runClientAutoRoute(projectDir, {
+      strategy: "netclass_astar", save: true, clearExisting: false, resumePending: true, signal
+    });
+    signal?.throwIfAborted();
+  }
   if (route.persistence === "pending") {
     return {
-      ok: false, stage: "routing", route,
-      next: "先用 eda_pcb_autoroute(verifyOnly=true) 核对落盘。确认已提交但仅部分落盘时，用 resumePending=true 从当前磁盘增量补线"
+      ok: false, stage: "routing", route: { ...route, stalled: true, canResume: false },
+      next: "布线回读未收敛，停止自动写入，报告未连网络和未确认项，禁止原生脚本绕过。"
     };
   }
   if (!route.saved && !route.ok) {
     return {
       ok: false, stage: "routing", route,
-      next: route.unroutedNets?.length ? "查看未布通网络及端点，调整局部布局后再试" : route.message
+      next: route.nextStep ?? (route.unroutedNets?.length ? "查看未布通网络及端点，调整局部布局后再试" : route.message)
     };
   }
   const pcb = (await eprj3.queryGeometry(projectDir)).pcbs[0];
@@ -95,17 +120,42 @@ export async function routeAndReviewDesign(
   } catch (err) {
     drcError = err instanceof Error ? err.message : String(err);
   }
-  const ok = route.ok && widths.every((item) => item.ok) && proximity.every((item) => item.ok) && drc?.ok === true;
+  let ratlinesRemaining: number | undefined;
+  let ratlineError: string | undefined;
+  let remainingNets: readonly string[] = [];
+  try {
+    const result = await manufacture.queryClientRatlines?.(projectDir, { limit: 20 });
+    if (result?.ok && (!result.hasMore || result.total > 0)) {
+      ratlinesRemaining = result.total;
+      remainingNets = result.unroutedNets;
+    }
+    else ratlineError = "未取得有效飞线结果";
+  } catch (err) {
+    ratlineError = err instanceof Error ? err.message : String(err);
+  }
+  const onlyImportChangesBadge =
+    drc?.ok === false &&
+    drc.violations.length > 0 &&
+    drc.violations.every((v) => v.rule === "Import Changes" || v.category === "Netlist Error");
+  const ok = route.ok && ratlinesRemaining === 0 && widths.every((item) => item.ok) && proximity.every((item) => item.ok) && drc?.ok === true;
   return {
-    ok, stage: "review", route, widths, proximity, drc, drcError,
-    next: ok ? "按目标检查铺铜与导出" : "结合未布通网络、实际距离、线宽与 DRC 定位局部修复"
+    ok, stage: "review", route, widths, proximity, drc, drcError, ratlinesRemaining, ratlineError,
+    ...(remainingNets.length ? { remainingNets } : {}),
+    next: ok ? "按目标检查铺铜与导出，铺铜后重查飞线和 DRC" : ratlinesRemaining === undefined
+      ? "飞线状态未知，停止写入并检查客户端连接。"
+      : ratlinesRemaining > 0 ? remainingNets.length
+        ? `客户端仍有飞线。对 remainingNets 逐网调用 eda_pcb_ratlines，先传 net=${JSON.stringify(remainingNets[0])} 和 planRepair=true，不要重布整板。`
+        : "先仅传 projectDir 调用 eda_pcb_ratlines，得到网名后再指定单网 net 和 planRepair=true。"
+      : onlyImportChangesBadge
+        ? "走线、线宽与零飞线均已通过，客户端 DRC 仅剩 Import Changes / Netlist Error。先用 eda_verify_netlist 核对逐脚网表；确需同步时调用 eda_pcb_import_changes 原地同步（保留已有走线），严禁为此推倒重建工程。"
+        : "核对走线回读、线宽、距离与 DRC，禁止重复整板布线。"
   };
 }
 
 const KNOWN_LIMITATIONS: readonly string[] = [
   "本地离线 DRC 采用 AABB 近似几何计算，不涵盖圆弧走线、泪滴与板厂特定蚀刻公差。",
   "底层（BottomLayer）贴装器件在本地仅作近似 X 镜像换算，存在底层器件的板卡必须以嘉立创EDA客户端真实 DRC 为准。",
-  "铺铜区域由 AI 规划并经客户端填充重建，但孤岛清除、热焊盘连接与回流平面分割需在客户端人工复核。",
+  "本报告不证明已完成铺铜。须在客户端确认填充、孤岛、热焊盘连接与回流平面。",
   "经客户端自动布线或自定义脚本生成的铜线直接存于 .epcb2，不在 DesignSpec 内，切勿使用 overwrite=true 全量重建覆盖。"
 ];
 
@@ -232,6 +282,7 @@ export function createEdaWorkflowService(deps: {
       pendingChecks.push(...offlineVerify.findings.filter((finding) => finding.code === "I011").map((finding) => finding.message));
       let clientSchDrc: EdaClientDrcResult | undefined;
       let clientPcbDrc: EdaClientDrcResult | undefined;
+      let ratlinesRemaining: number | undefined;
       let clientDfm: EdaDeliveryReport["clientDfm"];
       let screenshots: readonly EdaScreenshotItem[] | undefined;
       const wantScreenshots = options?.includeScreenshots === true || Boolean(options?.screenshotOutDir);
@@ -256,6 +307,16 @@ export function createEdaWorkflowService(deps: {
       };
 
       if (options?.runClientChecks) {
+        try {
+          const lines = await manufacture?.queryClientRatlines?.(projectDir, { limit: 20 });
+          if (lines?.ok && (!lines.hasMore || lines.total > 0)) {
+            ratlinesRemaining = lines.total;
+            if (lines.total === 0) verifiedInClient.push("客户端 PCB 飞线为 0");
+            else pendingChecks.push(`客户端仍有 ${lines.total} 条飞线：${lines.unroutedNets.join(", ")}`);
+          } else pendingChecks.push("客户端飞线状态未知");
+        } catch (error) {
+          pendingChecks.push(`客户端飞线未确认：${error instanceof Error ? error.message : String(error)}`);
+        }
         clientSchDrc = await runClientDrc("客户端原理图 DRC", manufacture ? () => manufacture.runClientSchDrc(projectDir) : undefined);
         const checkPcbDrc = manufacture?.runClientPcbDrc?.bind(manufacture);
         clientPcbDrc = await runClientDrc("客户端 PCB DRC", checkPcbDrc ? () => checkPcbDrc(projectDir) : undefined);
@@ -266,7 +327,7 @@ export function createEdaWorkflowService(deps: {
         } catch (error: unknown) {
           pendingChecks.push(`客户端 DFM 执行失败（${error instanceof Error ? error.message : String(error)}）`);
         }
-      } else pendingChecks.push("本次未执行客户端原理图及 PCB DRC");
+      } else pendingChecks.push("本次未执行客户端飞线、原理图及 PCB DRC");
       pendingChecks.push("人工确认实物插拔与丝印、装配工艺及功能测试；充电设计另需电芯、恒压、终止与温升实测");
 
       if (wantScreenshots && manufacture) {
@@ -299,7 +360,7 @@ export function createEdaWorkflowService(deps: {
       const ok = offlineVerify.ok && screenshotsConfirmed && lastManufacturingExport?.ok !== false &&
         missingManufacturing.length === 0 &&
         (!clientDfm?.available || clientDfm.ok) &&
-        (!options?.runClientChecks || (clientSchDrc?.ok === true && clientPcbDrc?.ok === true));
+        (!options?.runClientChecks || (ratlinesRemaining === 0 && clientSchDrc?.ok === true && clientPcbDrc?.ok === true));
       const baseReport: Omit<EdaDeliveryReport, "markdown"> = {
         ok,
         releaseStatus: ok ? "review-pending" : "blocked",
@@ -309,6 +370,7 @@ export function createEdaWorkflowService(deps: {
         offlineVerify,
         ...(clientSchDrc ? { clientSchDrc } : {}),
         ...(clientPcbDrc ? { clientPcbDrc } : {}),
+        ...(ratlinesRemaining !== undefined ? { ratlinesRemaining } : {}),
         ...(clientDfm ? { clientDfm } : {}),
         ...(screenshots ? { screenshots } : {}),
         ...(lastManufacturingExport ? { lastManufacturingExport } : {}),

@@ -1,0 +1,146 @@
+{
+  "plugins": [
+    {
+      "id": "tool-files-write",
+      "enabled": true,
+      "config": {
+        "enabledTools": [
+          "copy_file",
+          "move_file",
+          "create_directory"
+        ]
+      }
+    },
+    {
+      "id": "policy-mode",
+      "config": {
+        "protectedSourceDirs": [
+          "src",
+          "bin",
+          "scripts",
+          "tests",
+          "configs",
+          "package.json",
+          "tsconfig.json",
+          "package-lock.json",
+          "deps",
+          "node_modules",
+          ".lineda",
+          ".lincode",
+          "output"
+        ],
+        "permissionRules": [
+          {
+            "tool": "write_file",
+            "effect": "deny"
+          },
+          {
+            "tool": "copy_file",
+            "path": "**/*.eprj3",
+            "effect": "deny"
+          },
+          {
+            "tool": "copy_file",
+            "path": "**/*.esch2",
+            "effect": "deny"
+          },
+          {
+            "tool": "copy_file",
+            "path": "**/*.epcb2",
+            "effect": "deny"
+          },
+          {
+            "tool": "copy_file",
+            "path": "**/*.epan2",
+            "effect": "deny"
+          },
+          {
+            "tool": "copy_file",
+            "path": "**/*.ecfg",
+            "effect": "deny"
+          },
+          {
+            "tool": "copy_file",
+            "path": "**/*.evar",
+            "effect": "deny"
+          },
+          {
+            "tool": "copy_file",
+            "path": "**/.lineda-offline-draft.json",
+            "effect": "deny"
+          },
+          {
+            "tool": "move_file",
+            "path": "**/*.eprj3",
+            "effect": "deny"
+          },
+          {
+            "tool": "move_file",
+            "path": "**/*.esch2",
+            "effect": "deny"
+          },
+          {
+            "tool": "move_file",
+            "path": "**/*.epcb2",
+            "effect": "deny"
+          },
+          {
+            "tool": "move_file",
+            "path": "**/*.epan2",
+            "effect": "deny"
+          },
+          {
+            "tool": "move_file",
+            "path": "**/*.ecfg",
+            "effect": "deny"
+          },
+          {
+            "tool": "move_file",
+            "path": "**/*.evar",
+            "effect": "deny"
+          },
+          {
+            "tool": "move_file",
+            "path": "**/.lineda-offline-draft.json",
+            "effect": "deny"
+          },
+          {
+            "tool": "create_directory",
+            "path": "**/*.eprj3",
+            "effect": "deny"
+          },
+          {
+            "tool": "create_directory",
+            "path": "**/*.esch2",
+            "effect": "deny"
+          },
+          {
+            "tool": "create_directory",
+            "path": "**/*.epcb2",
+            "effect": "deny"
+          },
+          {
+            "tool": "create_directory",
+            "path": "**/*.epan2",
+            "effect": "deny"
+          },
+          {
+            "tool": "create_directory",
+            "path": "**/*.ecfg",
+            "effect": "deny"
+          },
+          {
+            "tool": "create_directory",
+            "path": "**/*.evar",
+            "effect": "deny"
+          },
+          {
+            "tool": "create_directory",
+            "path": "**/.lineda-offline-draft.json",
+            "effect": "deny"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -19,7 +19,6 @@ import { runBootstrap } from "lincode/host";
 import { resolveLinEdaPackageRoot } from "../src/eda/shared/package-root.ts";
 import {
   BAILIAN_SHARED_DEFAULTS,
-  resolveBailianApiKey,
   resolveLinEdaProfile
 } from "../src/eda/shared/bailian-config.ts";
 import { installedPrefix, installUpdate } from "../src/update/installer.ts";
@@ -56,7 +55,7 @@ function loadModelCredentials(): boolean {
       return {};
     }
   })();
-  for (const name of [BAILIAN_SHARED_DEFAULTS.apiKeyEnvName, BAILIAN_SHARED_DEFAULTS.legacyApiKeyEnvName]) {
+  for (const name of [BAILIAN_SHARED_DEFAULTS.apiKeyEnvName, BAILIAN_SHARED_DEFAULTS.searchApiKeyEnvName]) {
     if (process.env[name]?.trim()) continue;
     for (const path of envFiles) {
       if (!existsSync(path)) continue;
@@ -71,13 +70,8 @@ function loadModelCredentials(): boolean {
       if (typeof key === "string" && key.trim()) process.env[name] = key.trim();
     }
   }
-  // Keep the stored legacy value intact; expose it under the new provider key for existing installs.
-  const apiKey = resolveBailianApiKey(
-    process.env[BAILIAN_SHARED_DEFAULTS.apiKeyEnvName],
-    process.env[BAILIAN_SHARED_DEFAULTS.legacyApiKeyEnvName]
-  );
-  if (apiKey) process.env[BAILIAN_SHARED_DEFAULTS.apiKeyEnvName] = apiKey;
-  return apiKey !== undefined;
+  // 百炼与 DeepSeek 原厂属于不同凭据域，禁止自动交叉代用。
+  return Boolean(process.env[BAILIAN_SHARED_DEFAULTS.apiKeyEnvName]?.trim());
 }
 
 function printProductHelp(): void {
@@ -87,6 +81,10 @@ function printProductHelp(): void {
 
 常用选项:
   --config <path>        指定应用配置（LINEDA_DEFAULT_PROFILE=bailian-pro 时默认使用百炼 Pro）
+  --framework-files      给默认预设启用通用复制、移动与建目录（含批量操作）
+  --patch <path>         叠加自选的 LinCode 插件、工具与规则配置
+  --dump-config          打印最终配置与补丁路径后退出
+  --no-local-config      忽略工作区 .lineda/config.* 配置
   --print [prompt]       无头单轮执行（可附 --image/--file）
   --web [--port <n>]     以 Web 工作台启动
   --continue / -c        续接最近会话（.lineda/sessions）
@@ -141,6 +139,14 @@ async function main(): Promise<void> {
     await runPackageUpdate(argv.includes("--update"));
     return;
   }
+  // 由宿主在信任检查后合并；不把外部配置当作应用自带的权限策略。
+  const frameworkFiles = argv.indexOf("--framework-files");
+  if (frameworkFiles >= 0) {
+    if (argv.some((arg) => /^--(?:patch|config)(?:=|$)/.test(arg))) {
+      throw new Error("--framework-files 只用于内置预设；自定义 --config 或 --patch 请合并到自己的配置，避免覆盖权限规则。");
+    }
+    argv.splice(frameworkFiles, 1, "--patch", resolve(applicationRootDir, "configs/framework-files.json"));
+  }
   const hasBailianCredential = loadModelCredentials();
   if (argv.includes("--web") && !argv.includes("--no-update-check") && process.stderr.isTTY && !process.env["CI"] &&
       installedPrefix(applicationRootDir) && hasProductUpdateAccess()) {
@@ -155,6 +161,7 @@ async function main(): Promise<void> {
       ? (argv.includes("--web") ? "configs/eda-deepseek-web.yaml" : "configs/eda-deepseek-tui.yaml")
       : "configs/eda-mock-tui.yaml";
   await runBootstrap({
+    argv,
     applicationRootDir,
     workspaceStateDir: ".lineda",
     defaultConfigPath

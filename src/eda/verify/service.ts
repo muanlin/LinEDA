@@ -15,6 +15,7 @@ import type {
 } from "../contracts/eda.ts";
 import { validateDesignSpec } from "../design/spec-validator.ts";
 import { extractProjectGeometry } from "../eprj3/geometry.ts";
+import { readDesignSnapshot } from "../eprj3/project-metadata.ts";
 import { loadEprj3Project } from "../eprj3/project-loader.ts";
 import { runErcAndLint } from "./erc-lint.ts";
 import { runFormatGate } from "./format-gate.ts";
@@ -60,7 +61,7 @@ export function createEdaVerifyService(workspaceRoot: string): EdaVerifyService 
       const loaded = await loadEprj3Project(workspaceRoot, projectDir);
       const geometry = extractProjectGeometry(loaded);
       const spec: DesignSpec | undefined =
-        options.designSpec !== undefined ? validateDesignSpec(options.designSpec) : undefined;
+        options.designSpec !== undefined ? validateDesignSpec(options.designSpec) : await readDesignSnapshot(workspaceRoot, loaded);
 
       const findings: EdaVerifyFinding[] = [];
 
@@ -91,7 +92,11 @@ export function createEdaVerifyService(workspaceRoot: string): EdaVerifyService 
       }
 
       if (gateSet.has("drc")) {
-        findings.push(...runLocalDrcGate(geometry, options.drcRules, loaded));
+        const placement = spec?.pcb?.autoPlace;
+        const clearance = typeof placement === "object" ? placement.routeClearanceMil : undefined;
+        findings.push(...runLocalDrcGate(geometry, { ...options.drcRules,
+          ...(clearance ? { minClearanceMil: Math.max(clearance, options.drcRules?.minClearanceMil ?? 0) } : {})
+        }, loaded));
       }
 
       const countsByGate: Record<EdaVerifyGate, { errors: number; warnings: number }> = {

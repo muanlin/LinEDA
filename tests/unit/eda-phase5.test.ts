@@ -32,7 +32,7 @@ import { evaluateRepairConvergence } from "../../src/eda/workflow/orchestrator.t
 import { createDecisionLedger } from "../../src/eda/workflow/decision-ledger.ts";
 import { formatDesignRules } from "../../src/eda/workflow/design-rules.ts";
 import { trackRepeatedSignature } from "../../src/eda/shared/convergence.ts";
-import { clearOfflineDraftMark } from "../../src/eda/eprj3/offline-draft.ts";
+import { clearOfflineDraftMark } from "../../src/eda/eprj3/project-metadata.ts";
 import type { CliExecOutput, CliProcessRunner } from "../../src/eda/cli/locator.ts";
 
 // 1x1 透明 PNG 的 Base64 数据，用于离线验证多模态 PNG 截图落盘与 ToolArtifact 透传
@@ -234,7 +234,8 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
       { id: "commands", config: {} },
       { id: "mode-manager", config: { defaultMode: "build" } },
       { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false } },
-      { id: "tools", config: {} }
+      { id: "tools", config: {} },
+      { id: "tool-web", config: {} }
     ], [
       { plugin: edaEprj3Plugin, config: { rootDir: workDir } },
       { plugin: edaVerifyPlugin, config: { rootDir: workDir } },
@@ -263,7 +264,9 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
         "eda_export_mfg",
         "eda_delivery_report",
         "eda_decision_log",
-        "eda_independent_review"
+        "eda_independent_review",
+        "web_search",
+        "web_fetch"
       ]) {
         assert.ok(registry.get(tool), `应注册工具 ${tool}`);
       }

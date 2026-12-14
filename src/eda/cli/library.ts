@@ -26,6 +26,7 @@ import type {
   JlcCliService
 } from "../contracts/eda.ts";
 import { roundCoord } from "../eprj3/units.ts";
+import { parseEngineeringValue } from "../design/spec-validator.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -511,6 +512,22 @@ export function isOfficialLcscId(id: string | undefined): boolean {
   return LCSC_ID_RE.test(trimmed) && !PSEUDO_LCSC_RE.test(trimmed);
 }
 
+const passivePair = /^(\d+(?:\.\d+)?)\s*([kKMm]?(?:Ω|ohms?)?|[Rr]|[uµμnp]F)\s+(0201|0402|0603|0805|1206|1210)(?:\s+(电阻|电容))?$/i;
+const passiveNameError = "阻容值与封装不是唯一型号。请用 eda_lib_search 检索并核对实际值和封装，再以 lcsc 解析。";
+
+export function passiveSearchKeyword(query: string): string {
+  const pair = passivePair.exec(query);
+  if (!pair) return query;
+  const [, value, unit, size, kind] = pair;
+  if (/f$/i.test(unit!)) {
+    return kind === "电阻" ? query : `${value}${unit!.replace(/[µμU]/g, "u")} ${size}`;
+  }
+  if (kind === "电容") return query;
+  const scale = unit!.replace(/Ω|ohms?$/i, "");
+  if (scale === "M") return `CR${size} ${value}M`;
+  return `${value}${scale || "R"} ${size}`;
+}
+
 /**
  * 对嘉立创系统库原始检索结果做工程质量与相关性排序：
  * - 优先保留有立创商城 C 编号（supplierId）、同时具备真实 symbol 与 footprint 的器件；
@@ -540,14 +557,26 @@ export function rankAndFilterLibraryItems(
       t
     )
   );
-  const isCapQuery = /\b\d+(?:\.\d+)?\s*(?:uf|nf|pf)\b/i.test(qLower);
-  const isResQuery = /\b\d+(?:\.\d+)?\s*(?:ohm|k|m|ω)\b/i.test(qLower);
+  const query = options.query?.trim() ?? "";
+  const size = /\b(0201|0402|0603|0805|1206|1210)\b/.exec(query)?.[1];
+  const valueQuery = query.replace(/\b(0201|0402|0603|0805|1206|1210)\b/, "").replace(/\s+电阻$/, "").trim();
+  const cap = /\b\d+(?:\.\d+)?\s*[uµμnp]f\b/i.exec(valueQuery);
+  const res = /\b\d+(?:\.\d+)?\s*(?:[km]\s*(?:ohms?|Ω)?|ohms?|Ω|r)(?=$|\s)/i.exec(valueQuery);
+  const isCapQuery = !!cap;
+  const isResQuery = !cap && (!!res || (!!size && /^\d+(?:\.\d+)?$/.test(valueQuery)));
+  const isLedQuery = /(?:\bled\b|发光二极管)/i.test(query);
+  const colors = [/白色?|(?:^|[^a-z])white(?![a-z])/i, /绿色?|(?:^|[^a-z])green(?![a-z])/i,
+    /红色?|(?:^|[^a-z])red(?![a-z])/i, /蓝色?|(?:^|[^a-z])blue(?![a-z])/i, /全彩|RGB/i];
+  const requestedColors = isLedQuery ? colors.filter((color) => color.test(query)) : [];
+  const numeric = (s: string) => parseEngineeringValue(s.replace(/\s/g, "").replace(/[μµU]/g, "u").replace(/ω/gi, "Ω"));
+  const requested = numeric(cap?.[0] ?? res?.[0] ?? valueQuery);
 
   // 去重（按 uuid 或 supplierId+name）
   const seen = new Set<string>();
   const deduped: EdaLibraryDeviceItem[] = [];
   for (const item of items) {
     const key = item.uuid || `${item.supplierId ?? ""}|${item.name}`;
+    if (lcscUpper && item.supplierId?.trim().toUpperCase() !== lcscUpper) continue;
     if (seen.has(key)) continue;
     seen.add(key);
     deduped.push(item);
@@ -649,6 +678,21 @@ export function rankAndFilterLibraryItems(
   const passiveRelevant = (item: EdaLibraryDeviceItem): boolean => {
     const prefix = item.designatorPrefix?.trim().toUpperCase() ?? "";
     const footprint = (item.footprintName ?? "").trim();
+    if (size && footprint && !footprint.includes(size)) return false;
+    if (isLedQuery) {
+      const label = [item.name, footprint, item.symbolName, item.description].join(" ");
+      if (requestedColors.length === 1) {
+        const colorLabel = /发光颜色[:：]\s*([^,，;；\s]+)/.exec(item.description ?? "")?.[1] ??
+          [item.name, footprint, item.symbolName, item.model3dName].join(" ");
+        if (!requestedColors[0]!.test(colorLabel) && colors.some((color) => color.test(colorLabel))) return false;
+      }
+      return /LED|发光二极管/i.test(label) && !/^(?:C|R)\d{4}/i.test(footprint);
+    }
+    const declared = (isCapQuery ? /容值[:：]\s*([\d.]+\s*[uµμnp]F)/i :
+      /阻值[:：]\s*([\d.]+\s*[kM]?\s*(?:Ω|ohms?))/i).exec(item.description ?? "");
+    const actual = declared ? numeric(declared[1]!) : undefined;
+    if (requested !== undefined && actual !== undefined &&
+        Math.abs(actual - requested) > Math.abs(requested) * 1e-6) return false;
     if (isCapQuery) {
       return prefix.startsWith("C") || /^c(0201|0402|0603|0805|1206|1210)/i.test(footprint);
     }
@@ -657,7 +701,7 @@ export function rankAndFilterLibraryItems(
     }
     return true;
   };
-  const relevantPool = (isCapQuery || isResQuery) ? pool.filter(passiveRelevant) : pool;
+  const relevantPool = (isCapQuery || isResQuery || isLedQuery) ? pool.filter(passiveRelevant) : pool;
   const footprintMatched = options.requireFootprintMatch && fpPref
     ? relevantPool.filter((item) => (item.footprintName ?? "").trim().toLowerCase().replace(/[^a-z0-9]/g, "") === fpPref.replace(/[^a-z0-9]/g, ""))
     : relevantPool;
@@ -696,7 +740,8 @@ export function createEdaLibraryService(
       const parsed: unknown = JSON.parse(readFileSync(cacheFilePath, "utf-8"));
       if (isRecord(parsed) && isRecord(parsed["entries"])) {
         for (const [k, v] of Object.entries(parsed["entries"])) {
-          if (isValidCachedGeometry(v)) {
+          const requested = k.split("|", 1)[0];
+          if (isValidCachedGeometry(v) && (!requested || v.device.supplierId?.toUpperCase() === requested)) {
             geometryCache.set(k, { ...v, fromCache: true });
           }
         }
@@ -734,7 +779,7 @@ export function createEdaLibraryService(
     limit: number,
     page: number
   ): string =>
-    `${lcsc ?? ""}|${(query ?? "").toLowerCase()}|${(preferredFootprint ?? "").toLowerCase()}|${requireFootprintMatch ? "1" : "0"}|${requireLcsc ? "1" : "0"}|${preferBasic ? "1" : "0"}|${limit}|${page}`;
+    `${lcsc ?? ""}|${query ?? ""}|${(preferredFootprint ?? "").toLowerCase()}|${requireFootprintMatch ? "1" : "0"}|${requireLcsc ? "1" : "0"}|${preferBasic ? "1" : "0"}|${limit}|${page}`;
 
   const parseRawGeometry = (
     raw: unknown,
@@ -753,6 +798,10 @@ export function createEdaLibraryService(
       throw new Error("官方系统库返回了无效的器件元数据");
     }
 
+    const requested = cacheKey.split("|", 1)[0];
+    if (requested && device.supplierId?.trim().toUpperCase() !== requested) {
+      throw new Error(`请求料号 ${requested}，官方库回传 ${device.supplierId ?? "无料号"}，未使用或缓存该几何。请核对料号。`);
+    }
     const pins = normalizeSymbolPins(raw["symbol"]);
     const pads = normalizeFootprintPads(raw["footprint"]);
     const symbolBBox = isRecord(raw["symbol"])
@@ -806,7 +855,7 @@ export function createEdaLibraryService(
         const res = await cli.invokeSession(session.sessionId, SEARCH_DEVICE_SCRIPT, {
           args: {
             ...(inferredLcsc ? { lcsc: inferredLcsc } : {}),
-            ...(query ? { query } : {}),
+            ...(query ? { query: passiveSearchKeyword(query) } : {}),
             preferBasic,
             limit,
             page
@@ -903,7 +952,7 @@ export function createEdaLibraryService(
             args: {
               searchQueries: pending.map((p) => ({
                 ...(p.lcsc ? { lcsc: p.lcsc } : {}),
-                ...(p.query ? { query: p.query } : {}),
+                ...(p.query ? { query: passiveSearchKeyword(p.query) } : {}),
                 preferBasic: p.preferBasic,
                 limit: p.limit,
                 page: p.page
@@ -953,6 +1002,7 @@ export function createEdaLibraryService(
     }): Promise<EdaLibraryDeviceGeometry> {
       const lcsc = options.lcsc?.trim().toUpperCase();
       const name = options.name?.trim();
+      if (!lcsc && name && passivePair.test(name)) throw new Error(passiveNameError);
       const subPartName = options.subPartName?.trim();
       if (!lcsc && !name) {
         throw new Error("resolveDeviceGeometry 必须提供 lcsc 或 name 参数");
@@ -1012,6 +1062,10 @@ export function createEdaLibraryService(
           ...(name ? { name } : {}),
           ...(subPartName ? { subPartName } : {})
         };
+        if (!lcsc && name && passivePair.test(name)) {
+          results[i] = { ok: false, query: queryObj, error: passiveNameError };
+          continue;
+        }
         if (!lcsc && !name) {
           results[i] = { ok: false, query: queryObj, error: "必须提供 lcsc 或 name 参数" };
           continue;
@@ -1083,6 +1137,7 @@ export function createEdaLibraryService(
     }): EdaLibraryDeviceGeometry | undefined {
       const lcsc = options.lcsc?.trim().toUpperCase();
       const name = options.name?.trim().toLowerCase();
+      if (!lcsc && name && passivePair.test(name)) return undefined;
       const subPartName = options.subPartName?.trim() ?? "";
       const candidates: string[] = [];
       if (lcsc) {
@@ -1091,7 +1146,7 @@ export function createEdaLibraryService(
           candidates.push(`${lcsc}|${name}|${subPartName}`);
         }
       }
-      if (name) {
+      if (name && !lcsc) {
         candidates.push(`|${name}|${subPartName}`);
       }
       for (const key of candidates) {

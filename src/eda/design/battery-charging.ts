@@ -4,6 +4,13 @@ import { parseEngineeringValue } from "./spec-validator.ts";
 // 原厂订货表与 PROG 特性。商城搜索摘要可能把 -435 标成 4.20 V。
 export const TP4056X_DATASHEET = "https://www.toppwr.com/uploadfile/file/20240130/65b892cad921f.pdf";
 
+const chargingVoltageByPart = new Map([["C3294513", 4.35], ["C2763448", 4.20]]);
+
+export function supportsChargingCheck(names: readonly string[], lcsc: string | undefined): boolean {
+  return chargingVoltageByPart.has(lcsc?.trim().toUpperCase() ?? "") ||
+    names.some((name) => /\bTP4056X(?:\b|_|435|42)/i.test(name));
+}
+
 export function checkTp4056xCharging(
   ref: string,
   names: readonly string[],
@@ -12,14 +19,14 @@ export function checkTp4056xCharging(
   programmingOhms: number | undefined
 ): string | undefined {
   const code = lcsc?.trim().toUpperCase();
-  const catalogVoltage = code === "C3294513" ? 4.35 : code === "C2763448" ? 4.20 : undefined;
+  const catalogVoltage = chargingVoltageByPart.get(code ?? "");
   const voltages = new Set(catalogVoltage === undefined ? [] : [catalogVoltage]);
-  const isFamily = names.some((name) => /\bTP4056X\b/i.test(name));
   for (const name of names) {
     const part = /\bTP4056X[-_ ]*(435|42)(?!\d)/i.exec(name);
     if (part) voltages.add(part[1] === "435" ? 4.35 : 4.20);
   }
-  if (!isFamily && !voltages.size && requirements?.chargerRef !== ref) return undefined;
+  if (!supportsChargingCheck(names, lcsc)) return requirements?.chargerRef === ref
+    ? `${ref} 暂无适用的充电器校验规则，必须按原厂资料独立复核恒压、电流和供电预算` : undefined;
   if (voltages.size !== 1) return `${ref} 充电器料号未能唯一对应原厂恒压版本，请核对完整 MPN 与订货表`;
   const voltage = [...voltages][0]!;
   if (requirements?.chargerRef !== ref) {
@@ -52,12 +59,13 @@ export function findProgrammingOhms(
   return matches.length === 1 ? parseEngineeringValue(matches[0]!.value) : undefined;
 }
 
-export function checkDesignBatteryCharging(spec: DesignSpec): readonly { ref: string; message: string }[] {
+export function checkDesignBatteryCharging(spec: DesignSpec): readonly { ref: string; message: string; supported: boolean }[] {
   const netByPin = new Map(Object.entries(spec.nets).flatMap(([net, pins]) => pins.map((pin) => [pin, net] as const)));
   const resistors = spec.components.filter(({ ref }) => /^R\d/i.test(ref));
   return spec.components.flatMap(({ ref, device, symbol, value, lcsc }) => {
-    const message = checkTp4056xCharging(ref, [device ?? "", symbol, value], lcsc, spec.batteryCharging,
+    const names = [device ?? "", symbol, value];
+    const message = checkTp4056xCharging(ref, names, lcsc, spec.batteryCharging,
       spec.batteryCharging?.chargerRef === ref ? findProgrammingOhms(ref, netByPin, resistors) : undefined);
-    return message ? [{ ref, message }] : [];
+    return message ? [{ ref, message, supported: supportsChargingCheck(names, lcsc) }] : [];
   });
 }

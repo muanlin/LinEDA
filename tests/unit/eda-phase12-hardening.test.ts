@@ -393,6 +393,10 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
     const d004Ok = findingsOk.filter((f) => f.code === "D004");
     assert.equal(d004Ok.length, 0, "旋转后的 0.5mm QFN 相邻焊盘实际间距 9.84mil，不应误报 D004");
 
+    const tight = runLocalDrcGate({ projectName: "QfnTest", projectDir: ".", sheets: [], pcbs: [qfnPcb] },
+      { minClearanceMil: 10 });
+    assert.ok(tight.some((f) => f.code === "D004" && f.fixHint.includes("平移或重布无效")));
+
     // 验证当同器件焊盘确实重叠时，fixHint 不再荒谬地提示“拉开 U1 与 U1”
     const badPcb: Eprj3PcbGeometry = {
       ...qfnPcb,
@@ -551,6 +555,9 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
       assert.equal(g2.fromCache, true);
       assert.equal(g2.device.name, "TPS63070RNMR");
       assert.equal(resolveInvokeCount, 1);
+      assert.equal(lib2.getCachedGeometry?.({ lcsc: "C109323", name: g2.device.name }), undefined);
+      await assert.rejects(lib2.resolveDeviceGeometry({ lcsc: "C109323", name: g2.device.name }), /请求料号 C109323/);
+      assert.equal(lib2.getCachedGeometry?.({ lcsc: "C109323" }), undefined);
 
       // (c) eda_geometry_query(detail='routing', net='VIN') 返回精确走线/过孔 ID
       const buildRes = await buildEprj3Project(
@@ -837,7 +844,8 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
         layers: [1, 2],
         outlineMil: [0, 0, 1000, 1000]
       });
-      assert.equal(pourRes.ok, true);
+      assert.equal(pourRes.ok, false, "仅有重建回执，没有图元 ID 与填充证据");
+      assert.equal(pourRes.rebuilt, true);
       assert.equal(pourRes.removedPreviousCount, 2);
       assert.match(pourRes.message, /已清理 2 块同层旧铺铜/);
       assert.equal(pourArgs[0]?.["replaceExisting"], true);

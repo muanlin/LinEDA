@@ -193,7 +193,12 @@ export async function downloadRelease(release: UpdateRelease, fetcher: typeof fe
   }
   if (!release.archiveAssetId) throw new Error("发布清单缺少整包资产 ID，请重新检查更新");
   const response = await fetchProductAsset(release.archiveAssetId, requireProductToken(), fetcher, AbortSignal.timeout(60_000));
-  if (!response.ok || !response.body) throw new Error(`下载安装包失败（HTTP ${response.status}）`);
+  return saveVerifiedArchive(response, releaseAssetName(release.version), release.sha256);
+}
+
+export async function saveVerifiedArchive(response: Response, name: string, expected: string): Promise<string> {
+  if (!/^(?:lineda|lincode)-\d+\.\d+\.\d+\.tgz$/.test(name)) throw new Error("无效的安装包文件名");
+  if (!response.ok || !response.body) throw new Error(`下载 ${name} 失败（HTTP ${response.status}）`);
   const bytes: Uint8Array[] = [];
   const hash = createHash("sha256");
   let length = 0;
@@ -210,9 +215,9 @@ export async function downloadRelease(release: UpdateRelease, fetcher: typeof fe
   } finally {
     await reader.cancel().catch(() => {});
   }
-  if (hash.digest("hex") !== release.sha256) throw new Error("安装包 SHA-256 校验失败");
+  if (hash.digest("hex") !== expected) throw new Error("安装包 SHA-256 校验失败");
   const stage = await mkdtemp(join(tmpdir(), "lineda-download-"));
-  const archive = join(stage, releaseAssetName(release.version));
+  const archive = join(stage, name);
   try {
     await writeFile(archive, Buffer.concat(bytes));
     return archive;

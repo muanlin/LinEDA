@@ -23,7 +23,8 @@ const SOURCE_DOMAINS = [
   "southchip.com", "silergy.com", "jlcpcb.com", "jlc.com", "lcsc.com", "szlcsc.com", "ti.com.cn"
 ];
 
-const BROWSER_HEADERS: Readonly<Record<string, string>> = {
+/** 浏览器请求头：直连资料站与 Bing 兜底共用，全部 fetch 携带 UA/Accept-Language */
+export const BROWSER_HEADERS: Readonly<Record<string, string>> = {
   "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
   "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
   "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"
@@ -41,8 +42,16 @@ export interface EdaSearchAttempt {
   readonly error?: string | undefined;
 }
 
+export interface EdaSourceLink {
+  readonly title: string;
+  readonly url: string;
+  /** DeepSeek Search 返回的长摘要（600–800 字符）；Bing 兜底结果没有摘要 */
+  readonly summary?: string | undefined;
+  readonly authority?: number | undefined;
+}
+
 export interface EdaSearchResult {
-  readonly results: readonly { title: string; url: string }[];
+  readonly results: readonly EdaSourceLink[];
   readonly attempts: readonly EdaSearchAttempt[];
 }
 
@@ -76,7 +85,7 @@ function decodeHtml(text: string): string {
 }
 
 /** HTML 去标签取正文：剔除 script/style、块级标签换行、折叠空白，供关键词摘录 */
-function htmlToText(html: string): string {
+export function htmlToText(html: string): string {
   return decodeHtml(
     html
       .replace(/<script\b[\s\S]*?<\/script>/gi, " ")
@@ -111,10 +120,10 @@ async function fetchText(
   return response.text();
 }
 
-/** DeepSeek 官方 Search/Fetch 原始 JSON API 凭据：与模型适配器共用 DEEPSEEK_API_KEY（见 model/deepseek-provider.ts） */
+/** DeepSeek 官方 Search/Fetch 原始 JSON API 凭据：独立使用 DEEPSEEK_API_KEY，不复用百炼凭据 */
 interface DeepSeekCredentials { readonly apiKey: string; readonly baseUrl: string }
 
-function deepseekCredentials(): DeepSeekCredentials | undefined {
+export function deepseekCredentials(): DeepSeekCredentials | undefined {
   const apiKey = process.env["DEEPSEEK_API_KEY"]?.trim();
   if (!apiKey) return undefined;
   const raw = process.env["DEEPSEEK_BASE_URL"]?.trim() || "https://api.deepseek.com";
@@ -162,7 +171,7 @@ function stripTags(fragment: string): string {
 }
 
 /** Bing 结果解析：收集全部可解析的 h2>a 链接，之后再单独应用来源白名单。 */
-function parseBingLinks(html: string): { title: string; url: string }[] {
+export function parseBingLinks(html: string): { title: string; url: string }[] {
   const out: { title: string; url: string }[] = [];
   for (const match of html.matchAll(/<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)) {
     let href = decodeHtml(match[1] ?? "");
@@ -191,12 +200,25 @@ function normalizedQueries(query: string): string[] {
   return [`${model} datasheet`, trimmed];
 }
 
-function dedupeResults(results: readonly { title: string; url: string }[]): { title: string; url: string }[] {
-  const out = new Map<string, { title: string; url: string }>();
+function dedupeResults<T extends { title: string; url: string }>(results: readonly T[]): T[] {
+  const out = new Map<string, T>();
   for (const result of results) {
     if (!out.has(result.url)) out.set(result.url, result);
   }
   return [...out.values()];
+}
+
+/** DeepSeek Search 结果里可直接透传的文本字段 */
+function readTextFields(item: object): Pick<EdaSourceLink, "summary" | "authority"> {
+  const record = item as Record<string, unknown>;
+  const summary = typeof record["summary"] === "string" && record["summary"].trim() !== ""
+    ? record["summary"]
+    : undefined;
+  const authority = typeof record["authority"] === "number" ? record["authority"] : undefined;
+  return {
+    ...(summary ? { summary: summary.slice(0, 1000) } : {}),
+    ...(authority !== undefined ? { authority } : {})
+  };
 }
 
 export async function searchEdaSources(
@@ -232,12 +254,16 @@ export async function searchEdaSources(
           if (!Array.isArray(raw)) {
             attempts.push({ engine: "deepseek", query: searchQuery, outcome: "http-error", status: response.status, error: "DeepSeek Search 响应缺少 results 数组" });
           } else {
-            const links: { title: string; url: string }[] = [];
+            const links: EdaSourceLink[] = [];
             for (const item of raw) {
               if (!item || typeof item !== "object" || !("url" in item) || typeof item.url !== "string" || !URL.canParse(item.url)) continue;
               const url = new URL(item.url);
               url.hash = "";
-              links.push({ title: "title" in item && typeof item.title === "string" ? item.title : "", url: url.href });
+              links.push({
+                title: "title" in item && typeof item.title === "string" ? item.title : "",
+                url: url.href,
+                ...readTextFields(item)
+              });
             }
             const allowed = links.filter((item) => isSourceUrl(new URL(item.url)));
             attempts.push({

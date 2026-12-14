@@ -89,9 +89,9 @@ try {
   assert.ok(versionOut.stdout.includes("LinCode runtime v"), `缺少运行时版本: ${versionOut.stdout}`);
   console.log(`[verify-pack] headless 冒烟通过 · ${versionOut.stdout.trim()}`);
 
-  // 工作区没有 .env 时，从旧凭证名装配百炼；退出交互，不发送模型请求。
+  // 工作区没有 .env 时，从独立凭证名装配百炼；退出交互，不发送模型请求。
   const credentialsPath = join(parent, "test-credentials.json");
-  writeFileSync(credentialsPath, JSON.stringify({ DEEPSEEK_API_KEY: "offline-pack-test" }));
+  writeFileSync(credentialsPath, JSON.stringify({ BAILIAN_API_KEY: "offline-pack-test" }));
   const bailianEnv = { ...process.env, LINCODE_CREDENTIALS_PATH: credentialsPath };
   delete bailianEnv.DEEPSEEK_API_KEY;
   delete bailianEnv.BAILIAN_API_KEY;
@@ -100,7 +100,7 @@ try {
     [join(appRoot, "dist/bin/lineda.js"), "--config", join(appRoot, "configs/eda-deepseek-tui.yaml"), "--no-update-check"],
     { cwd: projectDir, env: bailianEnv, input: "/exit\n", encoding: "utf-8", timeout: 15_000 }
   );
-  assert.equal(bailian.status, 0, `百炼旧凭证名迁移失败: ${bailian.stderr}`);
+  assert.equal(bailian.status, 0, `百炼凭证装配失败: ${bailian.stderr}`);
   assert.match(bailian.stdout, /阿里云百炼.*deepseek-v4\.1-flash-1017/i);
 
   // 4. 装配 + LDO 离线链路（脚本置于应用目录，cwd 为工程目录）

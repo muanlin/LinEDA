@@ -17,9 +17,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import test from "node:test";
 import {
   startFromAppConfig as startNextHost,
@@ -206,8 +206,14 @@ test("正式入口: 独立 LinCode 宿主装配 LinEDA 插件子路径，Type-C 
       nextRuntime.getService(Eprj3EngineServiceKey),
       nextRuntime.getService(EdaVerifyServiceKey)
     );
-    assert.ok(nextResult.build.projectDir.replace(/\\/g, "/").startsWith(nextWs.replace(/\\/g, "/")),
-      "工程必须写入用户启动目录（临时工作区）");
+    const actualProjectPath = await realpath(nextResult.build.projectDir);
+    const canonicalWorkspace = await realpath(nextWs);
+    const projectRelativePath = relative(canonicalWorkspace, actualProjectPath);
+    assert.ok(
+      projectRelativePath !== "" && projectRelativePath !== ".." &&
+        !projectRelativePath.startsWith(".." + sep) && !isAbsolute(projectRelativePath),
+      "工程必须写入用户启动目录（临时工作区）：" + actualProjectPath + " / " + canonicalWorkspace
+    );
     assert.equal(existsSync(join(APP_ROOT, "bench-ldo")), false, "应用安装位置不得被写入工程");
 
     // 5. 坐标单位红线：原理图 10 mil/单位、PCB mil/单位（样板 J1 落点）

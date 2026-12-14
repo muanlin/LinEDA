@@ -1,6 +1,6 @@
 # LinEDA 总体架构与分阶段实施方案
 
-> **实现基线**：LinEDA `1.2.5`（应用包形态：基座由 `lincode` 运行时依赖提供，仓库内仅保留 EDA 领域代码与插件）。本文保留 Phase 0–6 的设计路线与验收目标。实际入口与当前实现见 [README](../README.md) 与 [docs/MIGRATION_PROGRESS.md](MIGRATION_PROGRESS.md)，客户端能力按实机结果验收。
+> **实现基线**：LinEDA `1.2.6`（应用包形态：基座由 `lincode` 运行时依赖提供，仓库内仅保留 EDA 领域代码与插件）。本文保留 Phase 0–6 的设计路线与验收目标。实际入口与当前实现见 [README](../README.md) 与 [docs/MIGRATION_PROGRESS.md](MIGRATION_PROGRESS.md)，客户端能力按实机结果验收。
 > **基线参考**：
 > - 上游框架：[muanlin/LinCode](https://github.com/muanlin/LinCode)（v1.4.1 初始基线，文档工具同步自 v1.4.4）
 > - 工程格式：嘉立创EDA专业版 `.eprj3` 文件夹工程与 V3 日志记录规范（`easyeda-eprj3-format`）
@@ -368,7 +368,7 @@ flowchart LR
 
 | 插件 ID | 源码入口 | 注册工具 / 命令示例 | 依赖服务 | 审批级别 |
 | :--- | :--- | :--- | :--- | :--- |
-| `eda-eprj3` | `src/plugins/eda-eprj3.ts` | `eda_project_inspect`, `eda_geometry_query`, `eda_design_plan`, `eda_project_build` | `ToolRegistryKey`, `PolicyServiceKey` | 读：Readonly；写：Build |
+| `eda-eprj3` | `src/plugins/eda-eprj3.ts` | `eda_project_inspect`, `eda_geometry_query`, `eda_design_plan`, `eda_project_build`, `eda_project_copy` | `ToolRegistryKey`, `PolicyServiceKey` | 读：Readonly；写：Build |
 | `eda-verify` | `src/plugins/eda-verify.ts` | `eda_verify_all`, `eda_verify_erc`, `eda_verify_netlist`, `eda_verify_drc` | `Eprj3EngineServiceKey`, `ToolRegistryKey` | Readonly |
 | `eda-cli` | `src/plugins/eda-cli.ts` | `eda_cli_doctor`, `eda_cli_doc_api`, `eda_cli_open_preview`, `eda_cli_invoke`；命令 `/eda-doctor` | `ToolRegistryKey`, `PolicyServiceKey`, `CommandRegistryKey` | 诊断只读；`invoke` 需人工审批 |
 | `eda-library` | `src/plugins/eda-library.ts` | `eda_lib_search`, `eda_lib_pins`, `eda_lib_footprint` | `JlcCliServiceKey`, `ToolRegistryKey` | Readonly |

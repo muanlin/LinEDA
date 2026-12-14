@@ -27,7 +27,7 @@ import edaEprj3Plugin from "../../src/eda/plugins/eprj3.ts";
 import edaLibraryPlugin from "../../src/eda/plugins/library.ts";
 import edaManufacturePlugin from "../../src/eda/plugins/manufacture.ts";
 import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
-import { clearOfflineDraftMark } from "../../src/eda/eprj3/offline-draft.ts";
+import { clearOfflineDraftMark } from "../../src/eda/eprj3/project-metadata.ts";
 import { createEdaVerifyService } from "../../src/eda/verify/service.ts";
 import { resolveFootprintPads } from "../../src/eda/design/presets.ts";
 import type { CliExecOutput, CliProcessRunner } from "../../src/eda/cli/locator.ts";

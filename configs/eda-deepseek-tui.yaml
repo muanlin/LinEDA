@@ -1,85 +1,90 @@
-# LinEDA - 阿里云百炼 DeepSeek V4.1 Flash 1017 + 全套 EDA 插件 TUI 配置（独立 LinCode 宿主）
-# 运行方式：node dist/bin/lineda.js --config configs/eda-deepseek-tui.yaml
-# 产品默认：defaultMode=build、defaultPermission=auto-safe（自动审批；高危命令与保护路径仍拦截）、protectedSourceDirs、会话路径 .lineda/sessions。
-# LinEDA 整包更新由产品更新器处理。
+# 由 scripts/sync-configs.mjs 生成，请编辑源文件后运行 npm run configs:sync。
 plugins:
   - id: model-bailian
     packageName: lineda
     subpath: ./plugins/model-bailian
     config:
-      profile: flash
+      profile: "flash"
   - id: storage-jsonl
     config:
       dir: ".lineda/sessions"
   - id: mode-manager
     config:
-      defaultMode: build
-      defaultPermission: auto-safe
+      defaultMode: "build"
+      defaultPermission: "auto-safe"
   - id: approval-tui
   - id: policy-mode
     config:
       requireApprovalInBuild: true
       protectedSourceDirs:
-        - src
-        - bin
-        - scripts
-        - tests
-        - configs
-        - package.json
-        - tsconfig.json
+        - "src"
+        - "bin"
+        - "scripts"
+        - "tests"
+        - "configs"
+        - "package.json"
+        - "tsconfig.json"
       additionalReadOnlyTools:
-        - eda_project_inspect
-        - eda_geometry_query
-        - eda_project_plan
-        - eda_decision_log
-        - eda_independent_review
-        - eda_design_plan
-        - eda_cli_doctor
-        - eda_cli_doc_api
-        - eda_cli_sessions
-        - eda_cli_functions
-        - eda_cli_format_validate
-        - eda_lib_search
-        - eda_lib_resolve
-        - eda_lib_pins
-        - eda_lib_footprint
-        - eda_lib_cbb
-        - eda_verify_all
-        - eda_verify_erc
-        - eda_verify_netlist
-        - eda_verify_drc
-        - eda_client_netlist
-        - eda_client_drc
-        - eda_pcb_ratlines
-        - eda_render_screenshot
-        - eda_delivery_report
-        - eda_design_rules
-        - eda_research
-        - eda_workflow_stage
-        - eda_skill_guide
-        - eda_skill_check
+        - "read_tool_output"
+        - "discover_tools"
+        - "eda_project_inspect"
+        - "eda_geometry_query"
+        - "eda_project_plan"
+        - "eda_decision_log"
+        - "eda_independent_review"
+        - "eda_design_plan"
+        - "eda_cli_doctor"
+        - "eda_cli_doc_api"
+        - "eda_cli_sessions"
+        - "eda_cli_functions"
+        - "eda_cli_format_validate"
+        - "eda_lib_search"
+        - "eda_lib_resolve"
+        - "eda_lib_pins"
+        - "eda_lib_footprint"
+        - "eda_lib_cbb"
+        - "eda_verify_all"
+        - "eda_verify_erc"
+        - "eda_verify_netlist"
+        - "eda_verify_drc"
+        - "eda_client_netlist"
+        - "eda_client_drc"
+        - "eda_pcb_ratlines"
+        - "eda_render_screenshot"
+        - "eda_delivery_report"
+        - "eda_design_rules"
+        - "eda_research"
+        - "web_search"
+        - "web_fetch"
+        - "eda_workflow_stage"
+        - "eda_skill_guide"
+        - "eda_skill_check"
       additionalBuildTools:
-        - eda_project_build
-        - eda_project_retry_publish
-        - eda_cli_open_preview
-        - eda_cli_invoke
-        - eda_cli_mode
-        - eda_cli_server
-        - eda_sch_replace_component
-        - eda_sch_auto_layout
-        - eda_pcb_stackup
-        - eda_pcb_rules
-        - eda_pcb_auto_layout
-        - eda_pcb_fanout
-        - eda_pcb_pour
-        - eda_pcb_autoroute
-        - eda_route_design
-        - eda_pcb_transaction
-        - eda_pcb_import_exchange
-        - eda_export_mfg
+        - "eda_project_build"
+        - "eda_project_copy"
+        - "eda_project_retry_publish"
+        - "eda_cli_open_preview"
+        - "eda_cli_invoke"
+        - "eda_cli_mode"
+        - "eda_cli_server"
+        - "eda_sch_replace_component"
+        - "eda_sch_mark_nc"
+        - "eda_sch_auto_layout"
+        - "eda_pcb_import_changes"
+        - "eda_pcb_stackup"
+        - "eda_pcb_rules"
+        - "eda_pcb_auto_layout"
+        - "eda_pcb_fanout"
+        - "eda_pcb_pour"
+        - "eda_pcb_autoroute"
+        - "eda_route_design"
+        - "eda_pcb_transaction"
+        - "eda_pcb_import_exchange"
+        - "eda_export_mfg"
   - id: tools
     config:
       toolTimeoutMs: 300000
+      maxOutputChars: 16000
   - id: sandbox-local
   - id: tool-files-read
   - id: tool-document
@@ -100,6 +105,7 @@ plugins:
   - id: eda-manufacture
     packageName: lineda
     subpath: ./eda/plugins/manufacture
+  - id: tool-web
   - id: eda-workflow
     packageName: lineda
     subpath: ./eda/plugins/workflow
@@ -110,8 +116,6 @@ plugins:
     config:
       maxMessages: 1000
       maxToolOutputChars: 16000
-      olderToolOutputChars: 3000
-      recentFullGroups: 8
       maxTotalChars: 2400000
   - id: compaction-basic
     config:
@@ -125,33 +129,34 @@ plugins:
   - id: commands
   - id: dialog-selector
   - id: session-manager
+    config:
+      exportDir: ".lineda/exports"
   - id: plugin-manager
   - id: agent-loop
     config:
-      maxSteps: 50
-      maxToolCalls: 80
+      maxSteps: 100
+      maxToolCalls: 160
   - id: subagent
     config:
       readOnlyTools:
-        - eda_project_inspect
-        - eda_geometry_query
-        - eda_verify_all
-        - eda_verify_erc
-        - eda_verify_netlist
-        - eda_verify_drc
-        - eda_client_drc
-        - eda_client_netlist
-        - eda_pcb_ratlines
-        - eda_render_screenshot
-        - eda_design_rules
+        - "eda_project_inspect"
+        - "eda_geometry_query"
+        - "eda_verify_all"
+        - "eda_verify_erc"
+        - "eda_verify_netlist"
+        - "eda_verify_drc"
+        - "eda_client_drc"
+        - "eda_client_netlist"
+        - "eda_pcb_ratlines"
+        - "eda_render_screenshot"
+        - "eda_design_rules"
   - id: lineda-tui-logo
     packageName: lineda
     subpath: ./tui/plugins/logo
   - id: lineda-updater
     packageName: lineda
     subpath: ./tui/plugins/update
-  # productVersion 须与 package.json 版本同步。
   - id: cli-tui
     config:
-      productName: LinEDA
-      productVersion: 1.2.5
+      productName: "LinEDA"
+      productVersion: "1.2.6"

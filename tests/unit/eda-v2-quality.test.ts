@@ -25,7 +25,6 @@ import {
   stripEmptyShells
 } from "../../src/eda/cli/instantiator.ts";
 import { autoRoutePcbGeometry } from "../../src/eda/design/auto-route.ts";
-import { autoWireSchematic } from "../../src/eda/design/auto-wire.ts";
 import { runPrewriteConnectivityGate } from "../../src/eda/design/connectivity-gate.ts";
 import { buildEprj3Project, materializeDesignSpec } from "../../src/eda/design/project-builder.ts";
 import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";

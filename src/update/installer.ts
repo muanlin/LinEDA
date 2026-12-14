@@ -79,8 +79,8 @@ function messageOf(error: unknown): string {
 async function checkPackage(app: string, workDir: string, release: Pick<UpdateRelease, "version" | "lincodeVersion">, source = false): Promise<void> {
   const meta: { name?: unknown; version?: unknown; bin?: { lineda?: unknown } } =
     JSON.parse(await readFile(join(app, "package.json"), "utf8"));
-  const runtime: { version?: unknown } = JSON.parse(await readFile(join(app, "node_modules/lincode/package.json"), "utf8"));
-  if (meta.name !== "lineda" || meta.version !== release.version || runtime.version !== release.lincodeVersion ||
+  const runtime: { name?: unknown; version?: unknown } = JSON.parse(await readFile(join(app, "node_modules/lincode/package.json"), "utf8"));
+  if (meta.name !== "lineda" || meta.version !== release.version || runtime.name !== "lincode" || runtime.version !== release.lincodeVersion ||
       (meta.bin?.lineda !== ENTRY && meta.bin?.lineda !== `./${ENTRY}`)) {
     throw new Error("安装包入口、版本或内置 LinCode 与更新清单不匹配");
   }
@@ -193,8 +193,18 @@ export async function installFrameworkUpdate(update: InstallFrameworkUpdate): Pr
     if (packageMeta.name !== "lineda" || packageMeta.version !== update.installedVersion ||
         oldRuntime.name !== "lincode" || oldRuntime.version !== update.installedFrameworkVersion ||
         update.frameworkVersion === oldRuntime.version) throw new Error("安装位置或版本已变化，请重新检查");
-    if (source && packageMeta.dependencies?.["lincode"] !== `file:deps/lincode-${update.installedFrameworkVersion}.tgz`) {
-      throw new Error("项目的 LinCode 依赖声明与已安装版本不一致，请先同步依赖");
+    if (sourceLock !== undefined) {
+      const dependency = packageMeta.dependencies?.["lincode"];
+      const lock: { packages?: Record<string, { dependencies?: Record<string, unknown>; version?: unknown; resolved?: unknown }> } =
+        JSON.parse(sourceLock);
+      const lockedRuntime = lock.packages?.["node_modules/lincode"];
+      // 本地临时构建包可以带后缀；以 npm 锁定的路径和版本为准，不从文件名推断版本。
+      if (typeof dependency !== "string" || !/^file:deps\/[a-zA-Z0-9][a-zA-Z0-9._-]*\.tgz$/.test(dependency) ||
+          lock.packages?.[""]?.dependencies?.["lincode"] !== dependency ||
+          lockedRuntime?.resolved !== dependency || lockedRuntime?.version !== oldRuntime.version ||
+          !existsSync(join(app, dependency.slice("file:".length)))) {
+        throw new Error("项目的 LinCode 依赖声明、锁文件或已安装版本不一致，或本地依赖包缺失，请先同步依赖");
+      }
     }
 
     stage = await mkdtemp(join(stagingRoot, ".lineda-framework-stage-"));
