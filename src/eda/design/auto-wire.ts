@@ -911,15 +911,16 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
     }
     const r = ((rot % 360) + 360) % 360;
     if (r === 180) {
-      return { sheet: "", ref: netName, minX: fx - 34 - textW, minY: fy - 5, maxX: fx - 2, maxY: fy + 5 };
+      // 单页 addNetLabel(rotation=0) 从锚点向右侧绘字，跨页端口向左侧绘字；两侧均保留文字碰撞区，杜绝 Type-C 密集引脚 VBUS/CC2 重叠
+      return { sheet: "", ref: netName, minX: fx - 34 - textW, minY: fy - 8, maxX: fx + Math.min(textW, 42), maxY: fy + 8 };
     }
     if (r === 90) {
-      return { sheet: "", ref: netName, minX: fx - 9, minY: fy + 2, maxX: fx + 18 + textW, maxY: fy + 32 };
+      return { sheet: "", ref: netName, minX: fx - 10, minY: fy + 2, maxX: fx + 18 + textW, maxY: fy + 32 };
     }
     if (r === 270) {
-      return { sheet: "", ref: netName, minX: fx - 9, minY: fy - 32, maxX: fx + 18 + textW, maxY: fy - 2 };
+      return { sheet: "", ref: netName, minX: fx - 10, minY: fy - 32, maxX: fx + 18 + textW, maxY: fy - 2 };
     }
-    return { sheet: "", ref: netName, minX: fx + 2, minY: fy - 5, maxX: fx + 34 + textW, maxY: fy + 5 };
+    return { sheet: "", ref: netName, minX: fx + 2, minY: fy - 8, maxX: fx + 34 + textW, maxY: fy + 8 };
   };
 
   const occupiedFlagBoxes: { readonly sheet: string; readonly box: SheetBodyBox }[] = [];
@@ -1483,45 +1484,54 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
     const width = 25 + 45 + Math.min(92, net.length * 6.5 + 5);
     for (const ref of refs) portSpace.set(ref, Math.max(width, portSpace.get(ref) ?? 0));
   }
-  const sheets = [...(spec.sheets?.length ? spec.sheets : ["P1"])];
-  const boxes: DesignSchGroupBoxSpec[] = [];
-  const sizes = new Map(spec.components.map((part) => {
-    const pins = resolveSymbolPins(part.symbol, part.customPins);
-    const dx = Math.max(0, ...pins.map((pin) => Math.abs(pin.x)));
-    const dy = Math.max(0, ...pins.map((pin) => Math.abs(pin.y)));
-    const lead = Math.max(portSpace.get(part.ref) ?? 0, pins.length >= 6 ? 115 : 50);
-    return [part.ref, { w: Math.max(130, Math.ceil((dx + lead) / 5) * 10),
-      h: Math.max(120, Math.ceil((dy + 40) / 5) * 10) }];
-  }));
-  type Rect = { sheet: string; x: number; top: number; w: number; h: number };
-  const occupied: Rect[] = place.map((item) => {
-    const size = sizes.get(item.ref);
-    if (!size) throw new Error(`design.sch.place 包含未知位号 '${item.ref}'`);
-    const rotated = (item.rotation ?? 0) % 180 !== 0;
-    const w = rotated ? size.h : size.w;
-    const h = rotated ? size.w : size.h;
-    return { sheet: item.sheet ?? sheets[0]!, x: item.x - w / 2, top: item.y + h / 2, w, h };
-  });
-  // 留出 A4 内框及右下标题栏。候选起点只取已有矩形边缘，避免全页逐格搜索。
-  const fit = (sheet: string, w: number, h: number): Rect | undefined => {
-    const used = occupied.filter((rect) => rect.sheet === sheet);
-    const xs = [...new Set([40, ...used.map((rect) => rect.x + rect.w + 10)])].sort((a, b) => a - b);
-    const tops = [...new Set([790, ...used.map((rect) => rect.top - rect.h - 10)])].sort((a, b) => b - a);
-    for (const top of tops) for (const x of xs) {
-      if (x < 40 || x + w > 1130 || top > 790 || top - h < 210) continue;
-      if (used.every((rect) => x + w + 10 <= rect.x || rect.x + rect.w + 10 <= x ||
-          top - h >= rect.top + 10 || top <= rect.top - rect.h - 10)) return { sheet, x, top, w, h };
-    }
-    return undefined;
-  };
-  const sequence = [...groups, spec.components.filter((part) => !grouped.has(part.ref)).map((part) => part.ref)];
-  for (const [index, group] of sequence.entries()) {
-    const refs = group.filter((ref) => !placed.has(ref));
-    const title = !spec.sch.groups?.length && refs.length === group.length ? spec.sch.groupTitles?.[index] : undefined;
-    const header = title ? 30 : 0;
-    while (refs.length) {
-      // 按列和行分别取最大符号尺寸，避免一个大 IC 撑开全部无源件的间距。
-      const shapes = [];
+  const runLayout = (singlePageCompact: boolean) => {
+    const sheets = [...(spec.sheets?.length ? spec.sheets : ["P1"])];
+    const boxes: DesignSchGroupBoxSpec[] = [];
+    const nextPlace = [...place];
+    const sizes = new Map(spec.components.map((part) => {
+      const pins = resolveSymbolPins(part.symbol, part.customPins);
+      const dx = Math.max(0, ...pins.map((pin) => Math.abs(pin.x)));
+      const dy = Math.max(0, ...pins.map((pin) => Math.abs(pin.y)));
+      if (singlePageCompact) {
+        // 单页内无跨页菱形端口，按真实引脚尺寸紧凑留白，使 20~30 颗元件的中小板完整排入 P1 单页
+        const lead = pins.length >= 6 ? 72 : pins.length >= 3 ? 42 : 34;
+        const minW = pins.length >= 6 ? 140 : pins.length >= 3 ? 110 : 100;
+        const minH = pins.length >= 6 ? 100 : pins.length >= 3 ? 90 : 80;
+        const vPad = pins.length >= 6 ? 28 : 24;
+        return [part.ref, {
+          w: Math.max(minW, Math.ceil((dx + lead) / 5) * 10),
+          h: Math.max(minH, Math.ceil((dy + vPad) / 5) * 10)
+        }];
+      }
+      const lead = Math.max(portSpace.get(part.ref) ?? 0, pins.length >= 6 ? 115 : 50);
+      return [part.ref, {
+        w: Math.max(130, Math.ceil((dx + lead) / 5) * 10),
+        h: Math.max(120, Math.ceil((dy + 40) / 5) * 10)
+      }];
+    }));
+    type Rect = { sheet: string; x: number; top: number; w: number; h: number };
+    type Shape = { widths: number[]; heights: number[]; columns: number; count: number; w: number; h: number; score: number };
+    const baseOccupied: Rect[] = nextPlace.map((item) => {
+      const size = sizes.get(item.ref);
+      if (!size) throw new Error(`design.sch.place 包含未知位号 '${item.ref}'`);
+      const rotated = (item.rotation ?? 0) % 180 !== 0;
+      const w = rotated ? size.h : size.w;
+      const h = rotated ? size.w : size.h;
+      return { sheet: item.sheet ?? sheets[0]!, x: item.x - w / 2, top: item.y + h / 2, w, h };
+    });
+    const fitIn = (usedAll: readonly Rect[], sheet: string, w: number, h: number): Rect | undefined => {
+      const used = usedAll.filter((rect) => rect.sheet === sheet);
+      const xs = [...new Set([40, ...used.map((rect) => rect.x + rect.w + 10)])].sort((a, b) => a - b);
+      const tops = [...new Set([790, ...used.map((rect) => rect.top - rect.h - 10)])].sort((a, b) => b - a);
+      for (const top of tops) for (const x of xs) {
+        if (x < 40 || x + w > 1130 || top > 790 || top - h < 210) continue;
+        if (used.every((rect) => x + w + 10 <= rect.x || rect.x + rect.w + 10 <= x ||
+            top - h >= rect.top + 10 || top <= rect.top - rect.h - 10)) return { sheet, x, top, w, h };
+      }
+      return undefined;
+    };
+    const buildShapes = (refs: readonly string[], header: number): Shape[] => {
+      const shapes: Shape[] = [];
       for (let columns = 1; columns <= Math.min(8, refs.length); columns++) {
         const widths: number[] = [];
         const heights: number[] = [];
@@ -1544,37 +1554,119 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
         shapes.push({ widths, heights, columns, count, w, h, score: w * h + Math.abs(w - 1.6 * h) * 50 });
       }
       shapes.sort((a, b) => b.count - a.count || a.score - b.score);
-      if (!shapes.length) throw new Error(`器件 ${refs[0]} 超出 A4 自动布局范围，请指定落点`);
-      const capacity = shapes[0]!.count;
-      const candidates = shapes.filter((shape) => shape.count === capacity);
-      let chosen = candidates[0]!;
-      let region: Rect | undefined;
-      for (const sheet of sheets) {
-        for (const shape of candidates) {
-          region = fit(sheet, shape.w, shape.h);
-          if (region) { chosen = shape; break; }
+      return shapes;
+    };
+
+    const sequence = [...groups, spec.components.filter((part) => !grouped.has(part.ref)).map((part) => part.ref)];
+    // 单页紧凑模式：对少量功能分区做轻量回溯组合（允许窄高/扁宽灵活拼装），尽量让整板无损排入 P1 单页
+    if (singlePageCompact) {
+      const activeGroups = sequence
+        .map((group, index) => {
+          const refs = group.filter((ref) => !placed.has(ref));
+          const title = !spec.sch.groups?.length && refs.length === group.length ? spec.sch.groupTitles?.[index] : undefined;
+          const header = title ? 30 : 0;
+          const shapes = buildShapes(refs, header).filter((s) => s.count === refs.length);
+          return { refs, title, header, shapes };
+        })
+        .filter((g) => g.refs.length > 0);
+      if (activeGroups.length <= 6 && activeGroups.every((g) => g.shapes.length > 0)) {
+        type Choice = { region: Rect; shape: Shape };
+        let bestChoices: Choice[] | undefined;
+        let bestMetric = Number.POSITIVE_INFINITY;
+        const search = (idx: number, occ: Rect[], chosen: Choice[], areaSum: number) => {
+          if (idx === activeGroups.length) {
+            const maxX = Math.max(...chosen.map((c) => c.region.x + c.region.w));
+            const minY = Math.min(...chosen.map((c) => c.region.top - c.region.h));
+            const metric = areaSum + (maxX - 40) * (790 - minY) * 0.25;
+            if (metric < bestMetric) {
+              bestMetric = metric;
+              bestChoices = [...chosen];
+            }
+            return;
+          }
+          const g = activeGroups[idx]!;
+          for (const shape of g.shapes) {
+            const region = fitIn(occ, sheets[0]!, shape.w, shape.h);
+            if (!region) continue;
+            occ.push(region);
+            chosen.push({ region, shape });
+            search(idx + 1, occ, chosen, areaSum + shape.score);
+            chosen.pop();
+            occ.pop();
+          }
+        };
+        search(0, [...baseOccupied], [], 0);
+        if (bestChoices) {
+          for (let idx = 0; idx < activeGroups.length; idx += 1) {
+            const g = activeGroups[idx]!;
+            const { region, shape } = bestChoices[idx]!;
+            const { sheet, x, top, w, h } = region;
+            if (g.title) boxes.push({ sheet, title: g.title, x, y: top - h, width: w, height: h });
+            let left = x;
+            let y = top - g.header;
+            for (const [i, ref] of g.refs.entries()) {
+              const col = i % shape.columns;
+              const row = Math.floor(i / shape.columns);
+              if (!col && row) { left = x; y -= shape.heights[row - 1]!; }
+              nextPlace.push({ ref, sheet, x: left + shape.widths[col]! / 2, y: y - shape.heights[row]! / 2 });
+              left += shape.widths[col]!;
+            }
+          }
+          return { sheets: [sheets[0]!], place: nextPlace, boxes };
         }
-        if (region) break;
       }
-      if (!region) {
-        let n = sheets.length + 1;
-        while (sheets.includes(`P${n}`)) n++;
-        sheets.push(`P${n}`);
-        region = fit(`P${n}`, chosen.w, chosen.h)!;
-      }
-      occupied.push(region);
-      const { sheet, x, top, w, h } = region;
-      if (title) boxes.push({ sheet, title, x, y: top - h, width: w, height: h });
-      let left = x;
-      let y = top - header;
-      for (const [i, ref] of refs.splice(0, chosen.count).entries()) {
-        const col = i % chosen.columns;
-        const row = Math.floor(i / chosen.columns);
-        if (!col && row) { left = x; y -= chosen.heights[row - 1]!; }
-        place.push({ ref, sheet, x: left + chosen.widths[col]! / 2, y: y - chosen.heights[row]! / 2 });
-        left += chosen.widths[col]!;
+      return undefined;
+    }
+
+    const occupied = [...baseOccupied];
+    for (const [index, group] of sequence.entries()) {
+      const refs = group.filter((ref) => !placed.has(ref));
+      const title = !spec.sch.groups?.length && refs.length === group.length ? spec.sch.groupTitles?.[index] : undefined;
+      const header = title ? 30 : 0;
+      while (refs.length) {
+        const shapes = buildShapes(refs, header);
+        if (!shapes.length) throw new Error(`器件 ${refs[0]} 超出 A4 自动布局范围，请指定落点`);
+        const capacity = shapes[0]!.count;
+        const candidates = shapes.filter((shape) => shape.count === capacity);
+        let chosen = candidates[0]!;
+        let region: Rect | undefined;
+        for (const sheet of sheets) {
+          for (const shape of candidates) {
+            region = fitIn(occupied, sheet, shape.w, shape.h);
+            if (region) { chosen = shape; break; }
+          }
+          if (region) break;
+        }
+        if (!region) {
+          let n = sheets.length + 1;
+          while (sheets.includes(`P${n}`)) n++;
+          sheets.push(`P${n}`);
+          region = fitIn(occupied, `P${n}`, chosen.w, chosen.h)!;
+        }
+        occupied.push(region);
+        const { sheet, x, top, w, h } = region;
+        if (title) boxes.push({ sheet, title, x, y: top - h, width: w, height: h });
+        let left = x;
+        let y = top - header;
+        for (const [i, ref] of refs.splice(0, chosen.count).entries()) {
+          const col = i % chosen.columns;
+          const row = Math.floor(i / chosen.columns);
+          if (!col && row) { left = x; y -= chosen.heights[row - 1]!; }
+          nextPlace.push({ ref, sheet, x: left + chosen.widths[col]! / 2, y: y - chosen.heights[row]! / 2 });
+          left += chosen.widths[col]!;
+        }
       }
     }
-  }
-  return { ...spec, sheets, sch: { ...spec.sch, autoPlaceGroups: groups, place, ...(boxes.length ? { groups: boxes } : {}) } };
+    return { sheets, place: nextPlace, boxes };
+  };
+
+  // 32 颗及以下器件的中小板优先尝试单页紧凑排版（无跨页端口膨胀）；更大规模电路自动分页保持 A4 可读性
+  const initialSheets = spec.sheets?.length ? spec.sheets.length : 1;
+  const compactResult = initialSheets === 1 && spec.components.length <= 32 ? runLayout(true) : undefined;
+  const chosen = compactResult ?? runLayout(false)!;
+  return {
+    ...spec,
+    sheets: chosen.sheets,
+    sch: { ...spec.sch, autoPlaceGroups: groups, place: chosen.place, ...(chosen.boxes.length ? { groups: chosen.boxes } : {}) }
+  };
 }

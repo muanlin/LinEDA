@@ -19,6 +19,7 @@ import { runBootstrap } from "lincode/host";
 import { resolveLinEdaPackageRoot } from "../src/eda/shared/package-root.ts";
 import {
   BAILIAN_SHARED_DEFAULTS,
+  readPersistedBailianModel,
   resolveLinEdaProfile
 } from "../src/eda/shared/bailian-config.ts";
 import { installedPrefix, installUpdate } from "../src/update/installer.ts";
@@ -80,7 +81,7 @@ function printProductHelp(): void {
 用法: lineda [选项] [提示词]
 
 常用选项:
-  --config <path>        指定应用配置（LINEDA_DEFAULT_PROFILE=bailian-pro 时默认使用百炼 Pro）
+  --config <path>        指定应用配置（有百炼凭据时默认使用百炼 Flash，可用 LINEDA_DEFAULT_PROFILE 覆盖）
   --framework-files      给默认预设启用通用复制、移动与建目录（含批量操作）
   --patch <path>         叠加自选的 LinCode 插件、工具与规则配置
   --dump-config          打印最终配置与补丁路径后退出
@@ -154,7 +155,8 @@ async function main(): Promise<void> {
       if (release) console.error(`LinEDA v${release.version} 可更新。关闭 Web 工作台后运行 lineda --update 确认安装。`);
     }).catch(() => {});
   }
-  const profile = resolveLinEdaProfile(process.env["LINEDA_DEFAULT_PROFILE"], hasBailianCredential);
+  const persistedModel = readPersistedBailianModel();
+  const profile = resolveLinEdaProfile(process.env["LINEDA_DEFAULT_PROFILE"], hasBailianCredential, persistedModel);
   const defaultConfigPath = profile === "bailian-pro"
     ? (argv.includes("--web") ? "configs/eda-bailian-pro-web.yaml" : "configs/eda-bailian-pro-tui.yaml")
     : profile === "bailian-flash"

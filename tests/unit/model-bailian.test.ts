@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import type { ModelRequest } from "lincode/sdk";
 import { BailianModelProvider } from "../../src/plugins/model-bailian.ts";
 import {
-  resolveLinEdaProfile
+  clearPersistedBailianModel,
+  readPersistedBailianModel,
+  resolveLinEdaProfile,
+  writePersistedBailianModel
 } from "../../src/eda/shared/bailian-config.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -27,11 +33,28 @@ const commonOptions = {
   defaultMaxTokens: 128
 } as const;
 
-test("按百炼凭据选择默认全局配置", () => {
-  assert.equal(resolveLinEdaProfile(undefined, true), "bailian-pro");
+test("按百炼凭据与持久化偏好选择默认全局配置", () => {
+  assert.equal(resolveLinEdaProfile(undefined, true), "bailian-flash");
   assert.equal(resolveLinEdaProfile(undefined, false), "mock");
-  assert.equal(resolveLinEdaProfile("bailian-flash", false), "bailian-flash");
+  assert.equal(resolveLinEdaProfile(undefined, true, "deepseek-v4-pro-0813"), "bailian-pro");
+  assert.equal(resolveLinEdaProfile(undefined, true, "deepseek-v4.1-flash-1214"), "bailian-flash");
+  assert.equal(resolveLinEdaProfile("bailian-pro", false), "bailian-pro");
+  assert.equal(resolveLinEdaProfile("bailian-flash", true, "deepseek-v4-pro-0813"), "bailian-flash");
   assert.throws(() => resolveLinEdaProfile("unknown", false), /LINEDA_DEFAULT_PROFILE/);
+
+  const dir = mkdtempSync(join(tmpdir(), "lineda-pref-"));
+  const prefPath = join(dir, "model-preference.json");
+  try {
+    assert.equal(readPersistedBailianModel(prefPath), undefined);
+    assert.equal(writePersistedBailianModel("deepseek-v4-pro-0813", prefPath), true);
+    assert.equal(readPersistedBailianModel(prefPath), "deepseek-v4-pro-0813");
+    assert.equal(writePersistedBailianModel("deepseek-v4.1-flash-1017", prefPath), true);
+    assert.equal(readPersistedBailianModel(prefPath), "deepseek-v4.1-flash-1017");
+    clearPersistedBailianModel(prefPath);
+    assert.equal(readPersistedBailianModel(prefPath), undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("仅对只读预检移除冗余闭括号，不修补截断、混合文本或写入调用", async () => {
@@ -131,6 +154,77 @@ test("8df2 收尾请求即使百炼仍返回未知工具也不执行，流式与
   assert.equal(stopped.content.split(message).length, 2);
   assert.ok(stopped.content.includes(gap));
   assert.doesNotMatch(stopped.content, /磁盘未确认 2 段/);
+});
+
+test("收尾与正常模式均拦截泄漏的原始 DSML 标记，合法工具调用自动恢复、未知工具拒绝执行", async () => {
+  const dsmlUnknown = `<｜DSML｜ calls>\n<｜DSML｜ invoke name="eda_verify_design">\n<｜DSML｜ parameter name="projectDir" string="true">E:\\LinEDA\\output\\p1</｜DSML｜ parameter>\n<｜DSML｜ parameter name="verifyOnly" string="false">true</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>`;
+  const dsmlValid = `准备校验。\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="eda_verify_all">\n<｜DSML｜ parameter name="projectDir" string="true">E:\\LinEDA\\output\\p1</｜DSML｜ parameter>\n<｜DSML｜ parameter name="checkRouted" string="false">true</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>`;
+  const tools: ModelRequest["tools"] = [
+    { name: "eda_verify_all", description: "verify", parameters: { type: "object", properties: {} } }
+  ];
+
+  // 1) 收尾模式下泄漏 DSML：流式与非流式均替换为干净中文收尾报告
+  const stopProvider = new BailianModelProvider({
+    ...commonOptions,
+    fetchImpl: async (_input, init) => {
+      const data = { choices: [{ finish_reason: "stop", message: { content: dsmlUnknown }, delta: { content: dsmlUnknown } }] };
+      return String(init?.body).includes('"stream":true')
+        ? new Response("data: " + JSON.stringify(data) + "\n\ndata: [DONE]\n\n")
+        : Response.json(data);
+    }
+  });
+  const stopReq: ModelRequest = {
+    messages: [
+      { role: "assistant", content: "", toolCalls: [{ id: "r", name: "eda_route_design", rawArguments: "{}" }] },
+      {
+        role: "tool", toolName: "eda_route_design", toolCallId: "r",
+        content: '{"ok":false,"route":{"missingTracks":1,"unroutedNets":["VBUS"]},"outcome":{"code":"convergence-stop"}}'
+      }
+    ]
+  };
+  const stopSync = await stopProvider.complete(stopReq);
+  assert.equal(stopSync.toolCalls, undefined);
+  assert.doesNotMatch(stopSync.content, /DSML/i);
+  assert.match(stopSync.content, /VBUS/);
+  let stopStreamDone;
+  for await (const event of stopProvider.completeStream(stopReq)) stopStreamDone = event;
+  assert.ok(stopStreamDone?.type === "done" && stopStreamDone.response.content === stopSync.content);
+
+  // 2) 正常模式下泄漏已注册工具的 DSML：自动恢复为结构化 toolCalls（流式与非流式一致）
+  const recoverProvider = new BailianModelProvider({
+    ...commonOptions,
+    fetchImpl: async (_input, init) => {
+      const data = { choices: [{ finish_reason: "stop", message: { content: dsmlValid }, delta: { content: dsmlValid } }] };
+      return String(init?.body).includes('"stream":true')
+        ? new Response("data: " + JSON.stringify(data) + "\n\ndata: [DONE]\n\n")
+        : Response.json(data);
+    }
+  });
+  const normalReq: ModelRequest = { messages: [{ role: "user", content: "检查工程" }], tools };
+  const recSync = await recoverProvider.complete(normalReq);
+  assert.equal(recSync.finishReason, "tool_calls");
+  assert.equal(recSync.content, "准备校验。");
+  assert.equal(recSync.toolCalls?.length, 1);
+  assert.equal(recSync.toolCalls?.[0]?.name, "eda_verify_all");
+  assert.deepEqual(JSON.parse(recSync.toolCalls?.[0]?.rawArguments ?? "{}"), {
+    projectDir: "E:\\LinEDA\\output\\p1",
+    checkRouted: true
+  });
+  let recStreamDone;
+  for await (const event of recoverProvider.completeStream(normalReq)) recStreamDone = event;
+  assert.ok(recStreamDone?.type === "done" && recStreamDone.response.finishReason === "tool_calls");
+  assert.equal(recStreamDone.response.toolCalls?.[0]?.name, "eda_verify_all");
+
+  // 3) 正常模式下泄漏未注册工具：剥离 DSML 并拦截，不产生 toolCalls
+  const rejectProvider = new BailianModelProvider({
+    ...commonOptions,
+    fetchImpl: async () => Response.json({ choices: [{ finish_reason: "stop", message: { content: dsmlUnknown } }] })
+  });
+  const rejected = await rejectProvider.complete(normalReq);
+  assert.equal(rejected.finishReason, "stop");
+  assert.equal(rejected.toolCalls, undefined);
+  assert.doesNotMatch(rejected.content, /<\s*[｜|]\s*DSML/i);
+  assert.match(rejected.content, /已拦截/);
 });
 
 test("只读回执后残句最多续接一次，流式和非流式累计用量并保留工具调用", async () => {

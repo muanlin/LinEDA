@@ -29,6 +29,7 @@ import type {
 import {
   buildAttrIndex,
   getAttrString,
+  resolveComponentFootprintUuid,
   type LoadedEprj3Project,
   type LoadedPcbFile
 } from "../eprj3/project-loader.ts";
@@ -685,21 +686,7 @@ function checkPcbDrc(
     const attrIndex = buildAttrIndex(loadedPcb.mainDoc);
     for (const rec of loadedPcb.mainDoc.activeList) {
       if (rec.type !== "COMPONENT") continue;
-      let fpUuid = getAttrString(attrIndex, rec.id, "Footprint");
-      if (!fpUuid) {
-        const attrs = rec.body["attrs"];
-        if (typeof attrs === "object" && attrs !== null && !Array.isArray(attrs)) {
-          const fpRaw = (attrs as Record<string, unknown>)["FootprintName"];
-          if (typeof fpRaw === "string" && fpRaw.trim().startsWith("{")) {
-            try {
-              const parsed = JSON.parse(fpRaw) as { uuid?: unknown };
-              if (typeof parsed.uuid === "string") fpUuid = parsed.uuid;
-            } catch {
-              // ignore
-            }
-          }
-        }
-      }
+      const fpUuid = resolveComponentFootprintUuid(rec, attrIndex, loadedPcb.embeddedDocsByUuid);
       if (!fpUuid) continue;
       const fpDoc = loadedPcb.embeddedDocsByUuid.get(fpUuid);
       if (!fpDoc) continue;

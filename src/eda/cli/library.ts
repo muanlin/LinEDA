@@ -564,9 +564,9 @@ export function rankAndFilterLibraryItems(
   const res = /\b\d+(?:\.\d+)?\s*(?:[km]\s*(?:ohms?|Ω)?|ohms?|Ω|r)(?=$|\s)/i.exec(valueQuery);
   const isCapQuery = !!cap;
   const isResQuery = !cap && (!!res || (!!size && /^\d+(?:\.\d+)?$/.test(valueQuery)));
-  const isLedQuery = /(?:\bled\b|发光二极管)/i.test(query);
-  const colors = [/白色?|(?:^|[^a-z])white(?![a-z])/i, /绿色?|(?:^|[^a-z])green(?![a-z])/i,
-    /红色?|(?:^|[^a-z])red(?![a-z])/i, /蓝色?|(?:^|[^a-z])blue(?![a-z])/i, /全彩|RGB/i];
+  const isLedQuery = /(?:\bled\b|发光二极管|白光|红光|绿光|蓝光|黄光|\bLTST[-_])/i.test(query);
+  const colors = [/白色?|白光|(?:^|[^a-z])white(?![a-z])/i, /绿色?|绿光|(?:^|[^a-z])green(?![a-z])/i,
+    /红色?|红光|(?:^|[^a-z])red(?![a-z])/i, /蓝色?|蓝光|(?:^|[^a-z])blue(?![a-z])/i, /全彩|RGB/i];
   const requestedColors = isLedQuery ? colors.filter((color) => color.test(query)) : [];
   const numeric = (s: string) => parseEngineeringValue(s.replace(/\s/g, "").replace(/[μµU]/g, "u").replace(/ω/gi, "Ω"));
   const requested = numeric(cap?.[0] ?? res?.[0] ?? valueQuery);
@@ -686,7 +686,7 @@ export function rankAndFilterLibraryItems(
           [item.name, footprint, item.symbolName, item.model3dName].join(" ");
         if (!requestedColors[0]!.test(colorLabel) && colors.some((color) => color.test(colorLabel))) return false;
       }
-      return /LED|发光二极管/i.test(label) && !/^(?:C|R)\d{4}/i.test(footprint);
+      return /LED|发光二极管/i.test(label) && !/^(?:C|R)\d{4}|^CONN[-_]/i.test(footprint);
     }
     const declared = (isCapQuery ? /容值[:：]\s*([\d.]+\s*[uµμnp]F)/i :
       /阻值[:：]\s*([\d.]+\s*[kM]?\s*(?:Ω|ohms?))/i).exec(item.description ?? "");

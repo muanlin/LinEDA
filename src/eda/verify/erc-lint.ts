@@ -33,6 +33,7 @@ import {
   buildAttrIndex,
   classifySchComponent,
   getAttrString,
+  resolveComponentSymbolUuid,
   type LoadedEprj3Project
 } from "../eprj3/project-loader.ts";
 import { roundCoord } from "../eprj3/units.ts";
@@ -556,7 +557,7 @@ export function runErcAndLint(
         const y = typeof rec.body["y"] === "number" ? rec.body["y"] : 0;
 
         // L006: 空壳符号拦截
-        const symbolUuid = getAttrString(attrIndex, rec.id, "Symbol");
+        const symbolUuid = resolveComponentSymbolUuid(rec, attrIndex, sheet.embeddedDocsByUuid);
         if (symbolUuid) {
           const symDoc = sheet.embeddedDocsByUuid.get(symbolUuid);
           if (symDoc) {

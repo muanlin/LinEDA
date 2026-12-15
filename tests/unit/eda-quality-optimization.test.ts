@@ -39,7 +39,7 @@ import { isRouteTrackCovered, trackSlotConflict, uncoveredRouteSegments, viaSlot
 import { parseEngineeringValue } from "../../src/eda/design/spec-validator.ts";
 import { autoWireSchematic } from "../../src/eda/design/auto-wire.ts";
 import { checkTp4056xCharging } from "../../src/eda/design/battery-charging.ts";
-import { checkMaterializedDesign, materializeDesignSpec, planDesignSpec } from "../../src/eda/design/project-builder.ts";
+import { checkMaterializedDesign, materializeDesignSpec, planDesignSpec, resolveNonOverlappingSchAttrs } from "../../src/eda/design/project-builder.ts";
 import { asPcbMil, pcbPoint } from "../../src/eda/eprj3/units.ts";
 import { readEdaSource, searchEdaSources } from "../../src/eda/workflow/research.ts";
 import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
@@ -465,6 +465,112 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
     for (const d of diagSegments) {
       const dist = segmentToSegmentDist(d.startX, d.startY, d.endX, d.endY, 280, 260, 280, 340);
       assert.ok(dist > 0.5, `倒角斜线 (${d.startX},${d.startY})->(${d.endX},${d.endY}) 横穿了同网既有走线`);
+    }
+  });
+
+  it("7646 prepareRouteTracks 在穿过同层同网焊盘中心处显式拆分（非交互层不误拆），覆盖且幂等", () => {
+    const padComp = {
+      recordId: "c7",
+      designator: "C7",
+      value: "10uF",
+      footprintName: "C0805",
+      footprintUuid: "fp-c0805",
+      layerId: 1,
+      isBottomLayer: false,
+      locked: false,
+      origin: pcbPoint(513.8, 452.61),
+      angle: 180,
+      pads: [
+        {
+          padId: "p1",
+          number: "1",
+          layerId: 1,
+          local: pcbPoint(0, 0),
+          pcbAt: pcbPoint(553.17, 452.61),
+          width: asPcbMil(55.5),
+          height: asPcbMil(53.15),
+          netName: "VBUS"
+        }
+      ],
+      bbox: { minX: 480, minY: 420, maxX: 590, maxY: 485 }
+    };
+    const board = {
+      pcbName: "PCB",
+      relPath: "PCB.epcb2",
+      hasBottomLayerComponents: false,
+      warnings: [],
+      components: [padComp],
+      tracks: [],
+      vias: []
+    };
+    const throughPadL1 = {
+      net: "VBUS",
+      layerId: 1 as const,
+      startX: 553.17,
+      startY: 400,
+      endX: 553.17,
+      endY: 597.78,
+      widthMil: 20
+    };
+    const splitL1 = prepareRouteTracks(board, [throughPadL1], []);
+    assert.equal(splitL1.length, 2, "同层同网焊盘中心处应拆成两段");
+    assert.ok(splitL1.some((s) => s.startX === 553.17 && s.startY === 400 && s.endX === 553.17 && s.endY === 452.61));
+    assert.ok(splitL1.some((s) => s.startX === 553.17 && s.startY === 452.61 && s.endX === 553.17 && s.endY === 597.78));
+    assert.deepEqual(prepareRouteTracks(board, splitL1, []), splitL1);
+    assert.ok(isRouteTrackCovered(throughPadL1, projectCopper(board, splitL1.map((t) => ({ op: "add_track", ...t }))).tracks));
+
+    // L2 走线不与 L1 SMD 焊盘交互，不应误拆
+    const underPadL2 = { ...throughPadL1, layerId: 2 as const };
+    const splitL2 = prepareRouteTracks(board, [underPadL2], []);
+    assert.equal(splitL2.length, 1);
+  });
+
+  it("7646 同网拐角已有 45° 倒角时不生成铜宽重叠的平行双倒角", () => {
+    const baseParts = atY(300);
+    const makePad = (c: (typeof baseParts)[number], x: number, y: number, ref: string) => ({
+      ...c,
+      designator: ref,
+      origin: pcbPoint(x, y),
+      pads: c.pads.map((p) => ({
+        ...p,
+        netName: "GND",
+        pcbAt: pcbPoint(x, y),
+        width: asPcbMil(24),
+        height: asPcbMil(24)
+      }))
+    });
+    const board = {
+      pcbName: "PCB",
+      relPath: "PCB.epcb2",
+      hasBottomLayerComponents: false,
+      warnings: [],
+      outline: {
+        recordId: "edge",
+        widthMil: asPcbMil(600),
+        heightMil: asPcbMil(600),
+        polygon: [pcbPoint(0, 0), pcbPoint(600, 0), pcbPoint(600, 600), pcbPoint(0, 600)],
+        bbox: { minX: 0, minY: 0, maxX: 600, maxY: 600 }
+      },
+      components: [
+        makePad(baseParts[0]!, 100, 300, "R1"),
+        makePad(baseParts[1]!, 300, 100, "R2")
+      ],
+      // 预先在拐角 (300, 300) 附近放置既有 15 mil 45° 倒角，验证新路由不再叠加 12 mil 平行双倒角
+      tracks: [
+        { recordId: "d0", netName: "GND", layerId: 1 as const, width: asPcbMil(10), start: pcbPoint(285, 300), end: pcbPoint(300, 285), locked: false }
+      ],
+      vias: []
+    };
+    const routed = autoRoutePcbGeometry(board, { clearanceMil: 6.5, netTrackWidthsMil: { GND: { minMil: 8, defaultMil: 10 } } });
+    assert.equal(routed.ok, true);
+    const newDiags = routed.tracks.filter((t) => t.startX !== t.endX && t.startY !== t.endY);
+    for (const d of newDiags) {
+      const sameAsExisting =
+        (Math.hypot(d.startX - 285, d.startY - 300) <= 0.1 && Math.hypot(d.endX - 300, d.endY - 285) <= 0.1) ||
+        (Math.hypot(d.startX - 300, d.startY - 285) <= 0.1 && Math.hypot(d.endX - 285, d.endY - 300) <= 0.1);
+      if (sameAsExisting) continue;
+      const dist = segmentToSegmentDist(d.startX, d.startY, d.endX, d.endY, 285, 300, 300, 285);
+      assert.ok(dist >= 10, `同拐角出现间距仅 ${dist.toFixed(2)} mil 的重叠平行双倒角`);
     }
   });
 
@@ -1689,5 +1795,273 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }
+  });
+
+  it("9dc7 25 器件三分区原理图单页紧凑排布，且 VLOAD-R-LED-Q 独立发光区落至 PCB 右侧", () => {
+    const base = buildBuckTestSpec();
+    const extraR = Array.from({ length: 12 }, (_, idx) => ({
+      ref: `R${10 + idx}`,
+      value: "10k",
+      symbol: "RES",
+      footprint: "R0603"
+    }));
+    const ledComp = {
+      ref: "D2",
+      value: "2835白光0.5W",
+      symbol: "LED",
+      footprint: "LED-SMD_2835",
+      customPads: [
+        { number: "1", x: -40, y: 0, width: 35, height: 60, layerId: 1 as const, shape: "RECT" as const },
+        { number: "2", x: 40, y: 0, width: 35, height: 60, layerId: 1 as const, shape: "RECT" as const }
+      ]
+    };
+    const qComp = {
+      ref: "Q1",
+      value: "2N7002",
+      symbol: "NMOS",
+      footprint: "SOT23",
+      customPins: [
+        { number: "1", name: "G", x: -20, y: 0 },
+        { number: "2", name: "S", x: 0, y: -20 },
+        { number: "3", name: "D", x: 0, y: 20 }
+      ],
+      customPads: [
+        { number: "1", x: -37, y: -43, width: 24, height: 31, layerId: 1 as const, shape: "RECT" as const },
+        { number: "2", x: 37, y: -43, width: 24, height: 31, layerId: 1 as const, shape: "RECT" as const },
+        { number: "3", x: 0, y: 43, width: 24, height: 31, layerId: 1 as const, shape: "RECT" as const }
+      ]
+    };
+    const rLed = { ref: "R99", value: "150", symbol: "RES", footprint: "R0603" };
+    const spec: DesignSpec = {
+      ...base,
+      board: { widthMm: 50, heightMm: 35, layers: 2 },
+      components: [...base.components, ...extraR, ledComp, qComp, rLed],
+      nets: {
+        ...base.nets,
+        ...Object.fromEntries(extraR.map((r, i) => [`SIG_${i}`, [`${r.ref}.1`, `${extraR[(i + 1) % extraR.length]!.ref}.2`]])),
+        VOUT_5V: [...(base.nets["VOUT_5V"] ?? []), "R99.1"],
+        LED_ANODE: ["R99.2", "D2.2"],
+        LED_CATH: ["D2.1", "Q1.3"],
+        PWM_OUT: ["Q1.1", "R10.1"],
+        GND: [...(base.nets["GND"] ?? []), "Q1.2"]
+      },
+      sch: {
+        place: [],
+        wires: [],
+        autoWire: true,
+        autoPlaceGroups: [
+          ["J1", "C1", "C2", "U1", "C3", "L1", "C4", "R1", "R2", "J2"],
+          extraR.map((r) => r.ref),
+          ["Q1", "R99", "D2"]
+        ],
+        groupTitles: ["输入与电源", "定时与控制", "LED驱动发光区"]
+      },
+      pcb: { autoPlace: true, place: [] }
+    };
+    const mat = materializeDesignSpec(spec);
+    assert.deepEqual(mat.sheets, ["P1"], `25 器件应紧凑排入单页 P1，实际 sheets=${JSON.stringify(mat.sheets)}`);
+    for (const box of mat.sch.groups ?? []) {
+      assert.ok(box.y >= 210 && box.x + box.width <= 1130, `分区框越界: ${JSON.stringify(box)}`);
+    }
+    const d2Place = mat.pcb?.place.find((p) => p.ref === "D2");
+    assert.ok(d2Place && d2Place.xMil > 50 / 0.0254 * 0.72, `D2 独立发光区应位于 PCB 右侧，实际 xMil=${d2Place?.xMil}`);
+
+    // LED 查询（如 LTST-C190 白色）不得把白色连接器排进候选
+    const ranked = rankAndFilterLibraryItems(
+      [
+        { uuid: "conn", libraryUuid: "sys", name: "2.0mm-6pin白色立贴", supplierId: "C2941257", footprintName: "CONN-SMD_6P-P2.00", has3DModel: true },
+        { uuid: "led", libraryUuid: "sys", name: "D-W060306W1-KS2", supplierId: "C118340", footprintName: "LED0603-RD", description: "0603 白色 发光二极管", has3DModel: true }
+      ],
+      { query: "LTST-C190 白色", requireLcsc: true, limit: 2 }
+    );
+    assert.deepEqual(ranked.map((r) => r.supplierId), ["C118340"]);
+  });
+
+  it("50x35mm 板双侧插口(USBC1+CN1)同边分槽靠左板边不互挡，手动堵口触发 PRE016 error", () => {
+    const usbcPads = [
+      { number: "A1B12", x: -125.98, y: 97.405, width: 23.621, height: 51.188 },
+      { number: "A4B9", x: -94.49, y: 97.405, width: 23.621, height: 51.181 },
+      { number: "B8", x: -68.9, y: 97.405, width: 11.811, height: 51.181 },
+      { number: "A5", x: -49.21, y: 97.405, width: 11.811, height: 51.181 },
+      { number: "B7", x: -29.53, y: 97.405, width: 11.811, height: 51.181 },
+      { number: "A6", x: -9.84, y: 97.405, width: 11.811, height: 51.181 },
+      { number: "A7", x: 9.84, y: 97.405, width: 11.811, height: 51.181 },
+      { number: "B6", x: 29.53, y: 97.405, width: 11.811, height: 51.181 },
+      { number: "A8", x: 49.2, y: 97.405, width: 11.811, height: 51.181 },
+      { number: "B5", x: 68.9, y: 97.405, width: 11.811, height: 51.181 },
+      { number: "B4A9", x: 94.5, y: 97.405, width: 23.623, height: 51.18 },
+      { number: "B1A12", x: 125.99, y: 97.405, width: 23.623, height: 51.18 },
+      { number: "1", x: 170.28, y: 67.155, width: 47.244, height: 78.74 },
+      { number: "2", x: 170.28, y: -97.405, width: 47.244, height: 70.866 },
+      { number: "3", x: -170.28, y: -97.405, width: 47.244, height: 70.866 },
+      { number: "4", x: -170.28, y: 67.155, width: 47.244, height: 78.74 }
+    ];
+    const cn1Pads = [
+      { number: "1", x: 39.37, y: -125, width: 35.433, height: 66.929 },
+      { number: "2", x: -39.37, y: -125, width: 35.433, height: 66.929 },
+      { number: "3", x: -127.95, y: 125, width: 31.496, height: 118.11 },
+      { number: "4", x: 127.95, y: 125, width: 31.496, height: 118.11 }
+    ];
+    const spec: DesignSpec = {
+      projectName: "Dual_Edge_Conn_Test",
+      board: { widthMm: 50, heightMm: 35, layers: 2 },
+      components: [
+        {
+          ref: "USBC1",
+          value: "TYPE-C-31-M-12",
+          symbol: "TYPE-C-31-M-12",
+          footprint: "USB-C_SMD-TYPE-C-31-M-12_1",
+          lcsc: "C165948",
+          ncPins: ["A6", "A7", "B6", "B7", "A8", "B8"],
+          customPins: usbcPads.map((p, i) => ({ number: p.number, name: p.number, x: -35, y: 55 - i * 10, rotation: 180, length: 10 })),
+          customPads: usbcPads,
+          footprintBBox: { minX: -193.902, minY: -205.555, maxX: 193.902, maxY: 122.999 }
+        },
+        {
+          ref: "CN1",
+          value: "PH-2P卧贴",
+          symbol: "PH2.0-2PWB",
+          footprint: "CONN-SMD_2P-P2.00_PH2.0-SPWB",
+          lcsc: "C47647",
+          ncPins: ["3", "4"],
+          customPins: [
+            { number: "1", name: "1", x: -15, y: 5, rotation: 180, length: 10 },
+            { number: "2", name: "2", x: -15, y: -5, rotation: 180, length: 10 },
+            { number: "3", name: "3", x: 10, y: -25, rotation: 270, length: 10 },
+            { number: "4", name: "4", x: 10, y: 25, rotation: 90, length: 10 }
+          ],
+          customPads: cn1Pads,
+          footprintBBox: { minX: -162.502, minY: -158.4645, maxX: 162.492, maxY: 184.055 }
+        },
+        { ref: "R1", value: "5.1k", symbol: "RES", footprint: "R0603" },
+        { ref: "R2", value: "5.1k", symbol: "RES", footprint: "R0603" },
+        { ref: "R3", value: "10k", symbol: "RES", footprint: "R0603" }
+      ],
+      nets: {
+        VBUS: ["USBC1.A4B9", "USBC1.B4A9", "R3.1"],
+        BAT_P: ["CN1.1", "R3.2"],
+        CC1: ["USBC1.A5", "R1.1"],
+        CC2: ["USBC1.B5", "R2.1"],
+        GND: ["USBC1.A1B12", "USBC1.B1A12", "USBC1.1", "USBC1.2", "USBC1.3", "USBC1.4", "CN1.2", "R1.2", "R2.2"]
+      },
+      sch: { place: [], wires: [], autoWire: true, autoPlaceGroups: [["USBC1", "CN1", "R1", "R2", "R3"]] },
+      pcb: { autoPlace: true, place: [] }
+    };
+
+    const placed = autoPlacePcb(spec);
+    const usbcPlace = placed.pcb?.place.find((p) => p.ref === "USBC1");
+    const cn1Place = placed.pcb?.place.find((p) => p.ref === "CN1");
+    assert.ok(usbcPlace && cn1Place, "USBC1 与 CN1 均应完成布局");
+    assert.ok(usbcPlace.xMil < 300, `USBC1 应紧贴左板边而非掉入板内，实际 xMil=${usbcPlace.xMil}`);
+    assert.ok(cn1Place.xMil < 300, `CN1 应紧贴左板边，实际 xMil=${cn1Place.xMil}`);
+    assert.ok(Math.abs(usbcPlace.yMil - cn1Place.yMil) > 350, "同边双连接器应上下错开排布");
+    const planOk = planDesignSpec(spec);
+    assert.equal(planOk.ok, true, JSON.stringify(planOk.errors));
+    assert.equal(planOk.errors.some((e) => e.code === "PRE016"), false);
+
+    // 复现 USBC1 被塞进板内且正前方被 CN1 阻挡：PRE016 必须作为 error 阻断
+    const blockedSpec: DesignSpec = {
+      ...spec,
+      pcb: {
+        autoPlace: false,
+        place: [
+          { ref: "CN1", xMil: 200, yMil: 690, angle: 90, locked: true },
+          { ref: "USBC1", xMil: 660, yMil: 690, angle: 270, locked: true },
+          { ref: "R1", xMil: 1100, yMil: 500 },
+          { ref: "R2", xMil: 1100, yMil: 700 },
+          { ref: "R3", xMil: 1100, yMil: 900 }
+        ]
+      }
+    };
+    const blockedPlan = planDesignSpec(blockedSpec);
+    assert.equal(blockedPlan.ok, false);
+    assert.ok(
+      blockedPlan.errors.some((e) => e.code === "PRE016" && e.ref === "USBC1" && e.message.includes("CN1")),
+      `应阻断被 CN1 遮挡的 USBC1，实际 errors=${JSON.stringify(blockedPlan.errors)}`
+    );
+  });
+
+  it("PRE019 拦截两端无源器件单脚 NC，PRE021 拦截 555 定时节点仅接电容无充电电阻", () => {
+    const spec: DesignSpec = {
+      projectName: "Timer_Passive_Gate_Test",
+      board: { widthMm: 40, heightMm: 30, layers: 2 },
+      components: [
+        {
+          ref: "U2",
+          value: "TLC556",
+          symbol: "TLC556",
+          footprint: "SOIC-14",
+          customPins: [
+            { number: "2", name: "1 THRES", x: -60, y: 20, rotation: 180, length: 10 },
+            { number: "3", name: "1 CONT", x: -60, y: 10, rotation: 180, length: 10 },
+            { number: "5", name: "1 OUT", x: -60, y: -10, rotation: 180, length: 10 },
+            { number: "6", name: "1 TRIG", x: -60, y: -20, rotation: 180, length: 10 },
+            { number: "7", name: "GND", x: -60, y: -30, rotation: 180, length: 10 },
+            { number: "14", name: "VDD", x: 60, y: 30, rotation: 0, length: 10 }
+          ],
+          customPads: [
+            { number: "2", x: -100, y: -100, width: 24, height: 60 },
+            { number: "3", x: -50, y: -100, width: 24, height: 60 },
+            { number: "5", x: 50, y: -100, width: 24, height: 60 },
+            { number: "6", x: 100, y: -100, width: 24, height: 60 },
+            { number: "7", x: 150, y: -100, width: 24, height: 60 },
+            { number: "14", x: -150, y: 100, width: 24, height: 60 }
+          ]
+        },
+        { ref: "C3", value: "10uF", symbol: "CAP", footprint: "C0603" },
+        { ref: "C7", value: "100nF", symbol: "CAP", footprint: "C0603", ncPins: ["1"] },
+        { ref: "R1", value: "10k", symbol: "RES", footprint: "R0603" },
+        { ref: "R9", value: "100k", symbol: "RES", footprint: "R0603" }
+      ],
+      nets: {
+        V_LOAD: ["U2.14", "R1.1"],
+        GND: ["U2.7", "C3.2", "C7.2", "R1.2"],
+        U1_THRES: ["U2.2", "U2.6", "C3.1"],
+        U1_OUT: ["U2.5", "R9.1"],
+        ENV: ["U2.3", "R9.2"]
+      },
+      sch: { place: [], wires: [], autoWire: true, autoPlaceGroups: [["U2", "C3", "C7", "R1", "R9"]] },
+      pcb: { autoPlace: true, place: [] }
+    };
+
+    const plan = planDesignSpec(spec);
+    assert.equal(plan.ok, false);
+    assert.ok(
+      plan.errors.some((e) => e.code === "PRE019" && e.ref === "C7"),
+      `应拦截单脚标 NC 的电容 C7，实际 errors=${JSON.stringify(plan.errors)}`
+    );
+    assert.ok(
+      plan.errors.some((e) => e.code === "PRE021" && e.ref === "U2" && e.net === "U1_THRES"),
+      `应拦截仅接电容到地、缺少充电电阻的 555 定时节点，实际 errors=${JSON.stringify(plan.errors)}`
+    );
+    assert.ok(
+      plan.errors.some((e) => e.code === "PRE021" && e.ref === "U2" && e.net === "ENV"),
+      `应拦截同通道 1 OUT 经电阻连回自身 1 CONT 的自调制接反，实际 errors=${JSON.stringify(plan.errors)}`
+    );
+
+    // 拥挤导线障碍下，同器件 Designator 与 Name 仍不得互相重叠
+    const denseObstacles = new Map([
+      [
+        "P1",
+        [
+          { minX: 890, minY: 365, maxX: 930, maxY: 390 },
+          { minX: 890, minY: 350, maxX: 930, maxY: 375 },
+          { minX: 890, minY: 380, maxX: 930, maxY: 405 }
+        ]
+      ]
+    ]);
+    const resolved = resolveNonOverlappingSchAttrs(
+      [
+        { pageName: "P1", designator: "R10", key: "Designator", value: "R10", x: 901, y: 375, align: "LEFT_MIDDLE" },
+        { pageName: "P1", designator: "R10", key: "Name", value: "10kΩ", x: 901, y: 364, align: "LEFT_MIDDLE" }
+      ],
+      denseObstacles
+    );
+    assert.equal(resolved.length, 2);
+    const [des, val] = resolved;
+    assert.ok(des && val);
+    const ox = Math.min(des.x + 15.6, val.x + 20.8) - Math.max(des.x, val.x);
+    const oy = Math.min(des.y + 5, val.y + 5) - Math.max(des.y - 5, val.y - 5);
+    assert.ok(!(ox > 0 && oy > 0), `R10 位号与阻值不应重叠: des=(${des.x},${des.y}), val=(${val.x},${val.y})`);
   });
 });

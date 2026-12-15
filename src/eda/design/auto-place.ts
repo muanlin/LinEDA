@@ -98,6 +98,37 @@ export function connectorMouth(part: {
   return contacts.length === (usb ? 12 : 2) && contacts.every((p) => p.y > 0) && pads.some((p) => p.y < 0) ? 270 : undefined;
 }
 
+/** 计算已知侧插口连接器从插口面延伸至对应板边的插拔通道矩形。 */
+export function connectorMouthCorridor(
+  mouth: 90 | 270,
+  angle: number,
+  rect: BoundingBox2D,
+  board: BoundingBox2D
+): BoundingBox2D | undefined {
+  const heading = normalizeAngleDeg(mouth + angle);
+  if (heading === 180) {
+    return rect.minX > board.minX + 0.5
+      ? { minX: board.minX, minY: rect.minY, maxX: rect.minX, maxY: rect.maxY }
+      : undefined;
+  }
+  if (heading === 0) {
+    return board.maxX > rect.maxX + 0.5
+      ? { minX: rect.maxX, minY: rect.minY, maxX: board.maxX, maxY: rect.maxY }
+      : undefined;
+  }
+  if (heading === 270) {
+    return rect.minY > board.minY + 0.5
+      ? { minX: rect.minX, minY: board.minY, maxX: rect.maxX, maxY: rect.minY }
+      : undefined;
+  }
+  if (heading === 90) {
+    return board.maxY > rect.maxY + 0.5
+      ? { minX: rect.minX, minY: rect.maxY, maxX: rect.maxX, maxY: board.maxY }
+      : undefined;
+  }
+  return undefined;
+}
+
 /** 用插口方向所指板边与对边的距离判断是否反插，角落允许任一相邻板边。 */
 export function reversedMouth(mouth: number, angle: number, x: number, y: number, board: BoundingBox2D): boolean {
   const heading = normalizeAngleDeg(mouth + angle);
@@ -451,12 +482,16 @@ export function autoPlacePcb(
   const pairs = Object.values(spec.nets).filter((pins) => pins.length === 2)
     .map((pins) => pins.map((pin) => pin.split(".")[0]!));
   for (const c of spec.components) {
-    if (!/LED/i.test(c.footprint + " " + c.symbol) || !/^(D|LED)\d/i.test(c.ref)) continue;
+    const ledMarker = [c.footprint, c.symbol, c.value, c.device ?? ""].join(" ");
+    if (!/LED|白光|发光/i.test(ledMarker) || !/^(D|LED)\d/i.test(c.ref)) continue;
     for (const pair of pairs) {
       if (!pair.includes(c.ref)) continue;
       const resistor = pair.find((ref) => /^R\d/i.test(ref));
       if (!resistor) continue;
-      const driver = pairs.find((p) => p.includes(resistor) && p.some((ref) => /^Q\d/i.test(ref)))?.find((ref) => /^Q\d/i.test(ref));
+      // 同时支持 VLOAD-R-LED-Q 与 VLOAD-LED-R-Q 两种串联顺序
+      const driver =
+        pairs.find((p) => p.includes(c.ref) && p.some((ref) => /^Q\d/i.test(ref)))?.find((ref) => /^Q\d/i.test(ref)) ??
+        pairs.find((p) => p.includes(resistor) && p.some((ref) => /^Q\d/i.test(ref)))?.find((ref) => /^Q\d/i.test(ref));
       if (!driver) continue;
       emitters.add(c.ref);
       for (const ref of [c.ref, resistor, driver]) {
@@ -487,6 +522,21 @@ export function autoPlacePcb(
       fixedRefs.add(p.ref);
     }
   }
+  const mainIcRefs = spec.components
+    .filter((c) => roleByRef.get(c.ref) === "main_ic")
+    .map((c) => c.ref)
+    .sort((a, b) => (groupOf.get(a) ?? 99) - (groupOf.get(b) ?? 99) || a.localeCompare(b));
+  const mainIcRank = new Map(mainIcRefs.map((ref, idx) => [ref, idx] as const));
+  const inputConnRefs = spec.components
+    .filter((c) => !fixedRefs.has(c.ref) && roleByRef.get(c.ref) === "input_conn")
+    .map((c) => c.ref)
+    .sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
+  const inputConnRank = new Map(inputConnRefs.map((ref, idx) => [ref, idx] as const));
+  const outputConnRefs = spec.components
+    .filter((c) => !fixedRefs.has(c.ref) && roleByRef.get(c.ref) === "output_conn")
+    .map((c) => c.ref)
+    .sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
+  const outputConnRank = new Map(outputConnRefs.map((ref, idx) => [ref, idx] as const));
 
   const unplacedAll = spec.components.filter((c) => !fixedRefs.has(c.ref));
   if (unplacedAll.length === 0 && !trialRoute) {
@@ -637,16 +687,34 @@ export function autoPlacePcb(
       let zonePull = 0.25;
       if (role === "input_conn") {
         zoneX = usableMinX + usableW * 0.1;
-        zoneY = midY;
+        const idx = inputConnRank.get(comp.ref);
+        zoneY =
+          idx !== undefined && inputConnRefs.length >= 2
+            ? roundCoord(usableMinY + usableH * ((idx + 0.5) / inputConnRefs.length), 2)
+            : midY;
         zonePull = 8;
       } else if (role === "output_conn") {
         zoneX = usableMaxX - usableW * 0.1;
-        zoneY = midY;
+        const idx = outputConnRank.get(comp.ref);
+        zoneY =
+          idx !== undefined && outputConnRefs.length >= 2
+            ? roundCoord(usableMinY + usableH * ((idx + 0.5) / outputConnRefs.length), 2)
+            : midY;
         zonePull = 8;
       } else if (role === "main_ic") {
-        zoneX = usableMinX + usableW * 0.36;
-        zoneY = midY + usableH * 0.06;
-        zonePull = 4;
+        const icIdx = mainIcRank.get(comp.ref) ?? 0;
+        if (mainIcRefs.length >= 2) {
+          // 多 IC 设计按功能分区序号沿板宽展开（避免全部 IC 挤在左侧 1/3 浪费右侧板面并导致走线拥堵）
+          const spanEnd = emitters.size > 0 ? 0.62 : 0.72;
+          const t = mainIcRefs.length === 1 ? 0 : icIdx / (mainIcRefs.length - 1);
+          zoneX = usableMinX + usableW * (0.30 + t * (spanEnd - 0.30));
+          zoneY = midY + usableH * (icIdx % 2 === 0 ? -0.08 : 0.08);
+          zonePull = 9;
+        } else {
+          zoneX = usableMinX + usableW * 0.36;
+          zoneY = midY + usableH * 0.06;
+          zonePull = 4;
+        }
       } else if (role === "input_cap") {
         zoneX = usableMinX + usableW * 0.24;
         zoneY = midY;
@@ -713,9 +781,13 @@ export function autoPlacePcb(
       }
 
       if (lightStage.has(comp.ref)) {
-        // 预留输出侧观察区。限流与驱动器件靠内，灯靠外，已锁定位置优先。
+        // 预留输出侧独立发光区。限流与驱动器件靠内，灯靠右外侧，充分利用整块板面，已锁定位置优先。
         const led = emitters.has(comp.ref);
-        return { tx: usableMinX + usableW * (led ? 0.82 : 0.69), ty: usableMinY + usableH * 0.25, swPads };
+        return {
+          tx: usableMinX + usableW * (led ? 0.87 : 0.75),
+          ty: usableMinY + usableH * (mainIcRefs.length >= 2 ? 0.45 : 0.25),
+          swPads
+        };
       }
       return {
         tx: roundCoord(Math.max(usableMinX, Math.min(usableMaxX, sumX / sumW)), 2),
@@ -875,23 +947,49 @@ export function autoPlacePcb(
               )
             : [0, 90, 180, 270];
 
+      const boardBBox: BoundingBox2D = {
+        minX: boardMinX,
+        minY: boardMinY,
+        maxX: boardMaxX,
+        maxY: boardMaxY
+      };
       const otherRects: PlacedRect[] = [];
+      const existingCorridors: BoundingBox2D[] = [];
       for (const [oRef, st] of placedMap.entries()) {
         if (oRef === excludeRef || oRef === comp.ref) continue;
-        if (st.layer === "top") otherRects.push(st.rect);
+        if (st.layer === "top") {
+          otherRects.push(st.rect);
+          const otherMouth = connectorMouth(st.comp);
+          if (otherMouth !== undefined) {
+            const c = connectorMouthCorridor(otherMouth, st.angle, st.rect, boardBBox);
+            if (c) existingCorridors.push(c);
+          }
+        }
       }
 
-      // 构造候选中心点集合：板边连接器严格沿左/右板边采样；普通器件采用目标质心 + 邻居贴边 + 螺旋网格
+      const violatesCorridors = (rect: PlacedRect, angle: number): boolean => {
+        if (existingCorridors.some((c) => rectsOverlapWithGap(rect, c, 0))) return true;
+        if (mouth !== undefined) {
+          const ownCorridor = connectorMouthCorridor(mouth, angle, rect, boardBBox);
+          if (ownCorridor && otherRects.some((or) => rectsOverlapWithGap(ownCorridor, or, 0))) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      // 构造候选中心点集合：板边连接器严格沿目标板边采样；普通器件采用目标质心 + 邻居贴边 + 螺旋网格
       const isEdgeConn = role === "input_conn" || role === "output_conn";
       const anchorPoints: [number, number][] = [];
       if (isEdgeConn) {
         const edgeX = role === "input_conn" ? boardMinX : boardMaxX;
-        const midY = (usableMinY + usableMaxY) / 2;
-        anchorPoints.push([edgeX, roundCoord(midY, 2)]);
-        for (let dy = 35; dy <= usableH / 2; dy += 35) {
-          anchorPoints.push([edgeX, roundCoord(midY + dy, 2)]);
-          anchorPoints.push([edgeX, roundCoord(midY - dy, 2)]);
+        const centerY = target.ty;
+        anchorPoints.push([edgeX, roundCoord(centerY, 2)]);
+        for (let dy = 20; dy <= usableH; dy += 20) {
+          if (centerY + dy <= usableMaxY) anchorPoints.push([edgeX, roundCoord(centerY + dy, 2)]);
+          if (centerY - dy >= usableMinY) anchorPoints.push([edgeX, roundCoord(centerY - dy, 2)]);
         }
+        anchorPoints.push([edgeX, usableMinY], [edgeX, usableMaxY]);
       } else {
         anchorPoints.push([target.tx, target.ty]);
         const myNets = netsByRef.get(comp.ref) ?? new Set<string>();
@@ -983,7 +1081,7 @@ export function autoPlacePcb(
               break;
             }
           }
-          if (collides) continue;
+          if (collides || violatesCorridors(rect, angle)) continue;
 
           const candPads = computePlacedPads(comp, pads, padNetMap, xMil, yMil, angle, 1);
           const sc = scoreCandidate(comp, candPads, rect, { xMil, yMil }, angle, target, excludeRef);
@@ -1009,8 +1107,74 @@ export function autoPlacePcb(
         }
       }
 
-      // 极端密集板框兜底：全板扫描找任意合法空位
-      if (!bestState) {
+      // 板边连接器首选板边放不下时，依次尝试其余板边并保持插口朝板外，绝不塞入板内被其他器件遮挡。
+      if (!bestState && isEdgeConn) {
+        const altEdges: readonly ("bottom" | "top" | "right" | "left")[] =
+          role === "input_conn" ? ["bottom", "top", "right"] : ["bottom", "top", "left"];
+        const headingOf = { left: 180, right: 0, bottom: 270, top: 90 } as const;
+        for (const edge of altEdges) {
+          const edgeAngles =
+            mouth !== undefined
+              ? [normalizeAngleDeg(headingOf[edge] - mouth)]
+              : candidateAngles;
+          for (const angle of edgeAngles) {
+            const box = computeLocalFootprintBox(comp, pads, angle, 1);
+            const halfW = box.width / 2;
+            const halfH = box.height / 2;
+            const offX = (box.minX + box.maxX) / 2;
+            const offY = (box.minY + box.maxY) / 2;
+            const eLeft = mouth !== undefined && edge === "left" ? boardMinX + minMargin : usableMinX;
+            const eRight = mouth !== undefined && edge === "right" ? boardMaxX - minMargin : usableMaxX;
+            const eBottom = mouth !== undefined && edge === "bottom" ? boardMinY + minMargin : usableMinY;
+            const eTop = mouth !== undefined && edge === "top" ? boardMaxY - minMargin : usableMaxY;
+            const horizontalEdge = edge === "bottom" || edge === "top";
+            const start = horizontalEdge ? eLeft + halfW : eBottom + halfH;
+            const end = horizontalEdge ? eRight - halfW : eTop - halfH;
+            if (start > end + 0.05) continue;
+            const fixedCoord =
+              edge === "left"
+                ? eLeft + halfW
+                : edge === "right"
+                  ? eRight - halfW
+                  : edge === "bottom"
+                    ? eBottom + halfH
+                    : eTop - halfH;
+            const samples: number[] = [];
+            for (let pos = start; pos <= end + 0.05; pos += 20) samples.push(roundCoord(Math.min(end, pos), 2));
+            if (samples[samples.length - 1] !== roundCoord(end, 2)) samples.push(roundCoord(end, 2));
+            for (const pos of samples) {
+              const cx = horizontalEdge ? pos : fixedCoord;
+              const cy = horizontalEdge ? fixedCoord : pos;
+              const xMil = roundCoord(cx - offX, 2);
+              const yMil = roundCoord(cy - offY, 2);
+              const rect = rectFor(xMil, yMil, box);
+              if (!rectInsideUsable(rect, eLeft, eBottom, eRight, eTop)) continue;
+              if (otherRects.some((or) => rectsOverlapWithGap(rect, or, gap))) continue;
+              if (violatesCorridors(rect, angle)) continue;
+              const candPads = computePlacedPads(comp, pads, padNetMap, xMil, yMil, angle, 1);
+              const sc = scoreCandidate(comp, candPads, rect, { xMil, yMil }, angle, target, excludeRef);
+              if (sc < bestScore) {
+                bestScore = sc;
+                bestState = {
+                  comp,
+                  xMil,
+                  yMil,
+                  angle,
+                  layer: "top",
+                  locked: false,
+                  box,
+                  rect,
+                  pads: candPads
+                };
+              }
+            }
+          }
+          if (bestState) break;
+        }
+      }
+
+      // 极端密集板框兜底：仅对非板边普通器件全板扫描找任意合法空位
+      if (!bestState && !isEdgeConn) {
         const fineStep = Math.max(12, Math.floor(gap / 2));
         for (const angle of candidateAngles) {
           const box = computeLocalFootprintBox(comp, pads, angle, 1);
@@ -1021,6 +1185,7 @@ export function autoPlacePcb(
               const rect = rectFor(rx, ry, box);
               if (!rectInsideUsable(rect, usableMinX, usableMinY, usableMaxX, usableMaxY)) continue;
               if (otherRects.some((or) => rectsOverlapWithGap(rect, or, gap))) continue;
+              if (violatesCorridors(rect, angle)) continue;
               const candPads = computePlacedPads(comp, pads, padNetMap, rx, ry, angle, 1);
               const sc = scoreCandidate(comp, candPads, rect, { xMil: rx, yMil: ry }, angle, target, excludeRef);
               if (sc < bestScore) {

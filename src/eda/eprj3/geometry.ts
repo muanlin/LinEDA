@@ -39,6 +39,8 @@ import {
   buildAttrIndex,
   classifySchComponent,
   getAttrString,
+  resolveComponentFootprintUuid,
+  resolveComponentSymbolUuid,
   type LoadedEprj3Project,
   type LoadedPcbFile,
   type LoadedSheetFile
@@ -63,21 +65,6 @@ function parseDeviceNameFromAttrs(attrs: unknown): string {
     }
   } catch {
     return raw;
-  }
-  return "";
-}
-
-function parseUuidFromAttrsJson(attrsRaw: unknown, field: string): string {
-  if (!isPlainRecord(attrsRaw)) return "";
-  const raw = attrsRaw[field];
-  if (typeof raw !== "string" || raw.trim() === "") return "";
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (isPlainRecord(parsed) && typeof parsed["uuid"] === "string") {
-      return parsed["uuid"];
-    }
-  } catch {
-    return "";
   }
   return "";
 }
@@ -247,7 +234,7 @@ function extractSheetGeometry(sheet: LoadedSheetFile): Eprj3SheetGeometry {
     const origin = sheetPoint(asFiniteNumber(rec.body["x"]), asFiniteNumber(rec.body["y"]));
     const rotation = asFiniteNumber(rec.body["rotation"]);
     const isMirror = rec.body["isMirror"] === true;
-    const symbolUuid = getAttrString(attrIndex, rec.id, "Symbol") ?? "";
+    const symbolUuid = resolveComponentSymbolUuid(rec, attrIndex, sheet.embeddedDocsByUuid);
     const kind = classifySchComponent(rec, attrIndex, sheet.embeddedDocsByUuid);
     const designator = getAttrString(attrIndex, rec.id, "Designator") ?? "";
     const deviceName = parseDeviceNameFromAttrs(rec.body["attrs"]);
@@ -575,9 +562,7 @@ function extractPcbGeometry(pcb: LoadedPcbFile): Eprj3PcbGeometry {
         getAttrString(attrIndex, rec.id, "Name") ??
         getAttrString(attrIndex, rec.id, "Value") ??
         parseDeviceNameFromAttrs(rec.body["attrs"]);
-      const footprintUuid =
-        getAttrString(attrIndex, rec.id, "Footprint") ??
-        parseUuidFromAttrsJson(rec.body["attrs"], "FootprintName");
+      const footprintUuid = resolveComponentFootprintUuid(rec, attrIndex, pcb.embeddedDocsByUuid);
       const fpDoc = footprintUuid !== "" ? pcb.embeddedDocsByUuid.get(footprintUuid) : undefined;
       if (fpDoc) slots.push(...extractSlots(fpDoc,
         (x, y) => footprintPadToPcb(origin, pcbPoint(x, y), angle, layerId), rec.id));

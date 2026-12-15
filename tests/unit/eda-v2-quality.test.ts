@@ -528,10 +528,10 @@ describe("V2 工程品质全链路回归测试 (Phase 1–4)", () => {
         "PLACE_SYMBOLS",
         "ADD_FLAGS",
         "DRAW_WIRES",
+        "UPDATE_ATTRS",
         "IMPORT_PCB",
         "MOVE_FOOTPRINTS",
-        "ADD_PCB_GEOM",
-        "UPDATE_ATTRS"
+        "ADD_PCB_GEOM"
       ]);
 
       savePcbFails = true;

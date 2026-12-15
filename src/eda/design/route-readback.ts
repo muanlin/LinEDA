@@ -1,7 +1,7 @@
 import { asPcbMil, pcbPoint } from "../eprj3/units.ts";
 import type { EdaPcbTransactionOp, Eprj3PcbGeometry, Eprj3PcbViaGeometry } from "../contracts/eda.ts";
 import type { AutoRoutePcbResult, RoutedTrackSegment, RoutedVia } from "./auto-route.ts";
-import { segmentToSlotDist } from "../shared/pcb-geometry.ts";
+import { layersInteract, segmentToSlotDist } from "../shared/pcb-geometry.ts";
 import { checkPcbCopperConnectivity } from "../verify/local-drc.ts";
 
 /** 只恢复已核对批次的缺口。客户端可能改写转角，重画同一焊盘的整条路径会产生锐角和重叠。 */
@@ -44,6 +44,10 @@ export function prepareRouteTracks(
   const holes = Map.groupBy([...vias, ...board.vias.map((v) => ({
     net: v.netName, xMil: v.center.x, yMil: v.center.y
   }))], (v) => v.net);
+  const padsByNet = Map.groupBy(
+    board.components.flatMap((c) => c.pads.filter((p) => Boolean(p.netName))),
+    (p) => p.netName!
+  );
   const split = tracks.flatMap((t) => {
     const dx = t.endX - t.startX;
     const dy = t.endY - t.startY;
@@ -82,6 +86,10 @@ export function prepareRouteTracks(
     }
     for (const via of holes.get(t.net) ?? []) {
       cutByPoint(via.xMil, via.yMil);
+    }
+    for (const pad of padsByNet.get(t.net) ?? []) {
+      if (!layersInteract(pad.layerId, t.layerId)) continue;
+      cutByPoint(pad.pcbAt.x, pad.pcbAt.y);
     }
     if (!rawCuts.length) return [t];
     rawCuts.sort((a, b) => a - b);

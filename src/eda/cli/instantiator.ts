@@ -50,25 +50,61 @@ export function planPcbDesignators(project: LoadedEprj3Project, spec: DesignSpec
         minY: c.origin.y + box.minY, maxY: c.origin.y + box.maxY });
     } else if (c.bbox) bodies.set(c.recordId, c.bbox);
   }
-  const occupied = [...bodies.values(), ...(board.slots ?? []).map((s) => s.bbox)];
+  const occupied: BoundingBox2D[] = [...bodies.values(), ...(board.slots ?? []).map((s) => s.bbox)];
+  // 把全部顶层焊盘扩张框纳入避让区，杜绝丝印压焊盘
+  for (const c of board.components) {
+    if (c.isBottomLayer) continue;
+    for (const pad of c.pads) {
+      if (pad.layerId !== 1 && pad.layerId !== 11 && pad.layerId !== 12) continue;
+      const hw = pad.width / 2 + 6;
+      const hh = pad.height / 2 + 6;
+      occupied.push({
+        minX: pad.pcbAt.x - hw,
+        minY: pad.pcbAt.y - hh,
+        maxX: pad.pcbAt.x + hw,
+        maxY: pad.pcbAt.y + hh
+      });
+    }
+  }
   const edits = [];
   const attrs = pcb.mainDoc.activeList.filter((r) => r.type === "ATTR" && r.body["key"] === "Designator" &&
     r.body["layerId"] === 3 && r.body["valueVisible"] === true);
-  // 长位号先占位。宽度按字符数保守估算，优先上下，再尝试两侧。
+  // 长位号先占位。宽度按字符数保守估算；贴边器件优先放板内侧，支持 38/32/26/22 mil 字号阶梯避免保留掉出板边的默认位号。
   attrs.sort((a, b) => String(b.body["value"]).length - String(a.body["value"]).length);
+  const edgeMargin = 15;
   for (const { id, body } of attrs) {
     const box = bodies.get(String(body["parentId"]));
     if (!box || body["locked"] || body["mirror"]) continue;
     const cx = (box.minX + box.maxX) / 2, cy = (box.minY + box.maxY) / 2;
-    search: for (const h of [40, 34]) {
+    const nearLeft = box.minX - edge.minX < 90;
+    const nearRight = edge.maxX - box.maxX < 90;
+    search: for (const h of [38, 32, 26, 22]) {
       const w = Math.ceil(String(body["value"]).length * h * 0.85);
-      for (const offset of [0, -20, 20, -40, 40]) {
-        for (const [x, y] of [
-          [cx - w / 2 + offset, box.maxY + 9], [cx - w / 2 + offset, box.minY - h - 9],
-          [box.maxX + 9, cy - h / 2 + offset], [box.minX - w - 9, cy - h / 2 + offset]
-        ] as const) {
-          if (x < edge.minX + 10 || y < edge.minY + 10 || x + w > edge.maxX - 10 || y + h > edge.maxY - 10 ||
-              occupied.some((o) => x < o.maxX + 7 && x + w > o.minX - 7 && y < o.maxY + 7 && y + h > o.minY - 7)) continue;
+      for (const offset of [0, -20, 20, -40, 40, -65, 65]) {
+        const candidates: readonly (readonly [number, number])[] = nearLeft
+          ? [
+              [box.maxX + 10, cy - h / 2 + offset],
+              [cx - w / 2 + offset, box.maxY + 10],
+              [cx - w / 2 + offset, box.minY - h - 10],
+              [box.minX - w - 10, cy - h / 2 + offset]
+            ]
+          : nearRight
+            ? [
+                [box.minX - w - 10, cy - h / 2 + offset],
+                [cx - w / 2 + offset, box.maxY + 10],
+                [cx - w / 2 + offset, box.minY - h - 10],
+                [box.maxX + 10, cy - h / 2 + offset]
+              ]
+            : [
+                [cx - w / 2 + offset, box.maxY + 9],
+                [cx - w / 2 + offset, box.minY - h - 9],
+                [box.maxX + 9, cy - h / 2 + offset],
+                [box.minX - w - 9, cy - h / 2 + offset]
+              ];
+        for (const [x, y] of candidates) {
+          if (x < edge.minX + edgeMargin || y < edge.minY + edgeMargin ||
+              x + w > edge.maxX - edgeMargin || y + h > edge.maxY - edgeMargin ||
+              occupied.some((o) => x < o.maxX + 6 && x + w > o.minX - 6 && y < o.maxY + 6 && y + h > o.minY - 6)) continue;
           occupied.push({ minX: x, minY: y, maxX: x + w, maxY: y + h });
           edits.push({ type: "ATTR", id, body: { ...body, x: roundCoord(x, 2), y: roundCoord(y, 2),
             origin: "LEFT_BOTTOM", angle: 0, fontSize: h } });
@@ -1396,9 +1432,12 @@ async function instantiateInStagedProject(
     const root = findWire(i);
     if (compHasFlag.has(root)) continue;
     const prevIdx = bestLabelWireByComp.get(root);
-    const horizontal = wi.points[0]![1] === wi.points[1]![1];
+    // 严格要求纯水平单段（杜绝多点折线的竖直首段被贴上竖直标签压住电阻本体）
+    const horizontal = wi.points.length === 2 && Math.abs(wi.points[0]![1] - wi.points[1]![1]) < 0.5;
     const previous = prevIdx === undefined ? undefined : validWires[prevIdx];
-    const prevHorizontal = previous && previous.points[0]![1] === previous.points[1]![1];
+    const prevHorizontal = Boolean(
+      previous && previous.points.length === 2 && Math.abs(previous.points[0]![1] - previous.points[1]![1]) < 0.5
+    );
     if (!previous || (horizontal === prevHorizontal ? wi.totalLen > previous.totalLen : horizontal)) {
       bestLabelWireByComp.set(root, i);
     }
@@ -1435,6 +1474,7 @@ async function instantiateInStagedProject(
   // 预计算无重叠位号/简洁标称值位置（供 Session 1 落盘后原生修正 ATTR，消除 ={Value}/超长料号与重复导线标签）
   const rawAttrPlan: SchAttrItemForAvoidance[] = [];
   const obstaclesByPage = new Map<string, BoundingBox2D[]>();
+  const compBoxesByPage = new Map<string, BoundingBox2D[]>();
   for (const p of spec.sch.place) {
     const comp = compByRef.get(p.ref);
     if (!comp) continue;
@@ -1449,6 +1489,9 @@ async function instantiateInStagedProject(
     const obsList = obstaclesByPage.get(pageName) ?? [];
     obsList.push(compBox);
     obstaclesByPage.set(pageName, obsList);
+    const compList = compBoxesByPage.get(pageName) ?? [];
+    compList.push(compBox);
+    compBoxesByPage.set(pageName, compList);
 
     const pos = computeSchAttrPositions(p.x, p.y, pins, p.rotation ?? 0, geom?.symbolBBox);
     const cleanName = formatCleanDisplayName(comp.value, geom?.device.name, comp.ref);
@@ -1500,13 +1543,17 @@ async function instantiateInStagedProject(
     obstaclesByPage.set(pageName, obsList);
   }
 
-  // 为每条需要保留可见 NET 标签的导线计算远离两端引脚与元件本体的干净中点坐标
+  // 为每条需要保留可见 NET 标签的导线计算远离两端引脚与元件本体的干净坐标
   const pickCleanWireLabelPos = (
     pageName: string,
-    pts: readonly (readonly [number, number])[]
+    pts: readonly (readonly [number, number])[],
+    netName?: string
   ): { readonly x: number; readonly y: number } | undefined => {
     if (pts.length < 2) return undefined;
     const pagePins = pinPtsByPage.get(pageName) ?? [];
+    const pageComps = compBoxesByPage.get(pageName) ?? [];
+    const halfW = Math.max(5, Math.min(90, (netName?.length ?? 4) * 2.4));
+    const halfH = 4.5;
     let bestPt: { readonly x: number; readonly y: number } | undefined;
     let bestScore = Number.NEGATIVE_INFINITY;
     for (let i = 0; i + 1 < pts.length; i += 1) {
@@ -1515,20 +1562,40 @@ async function instantiateInStagedProject(
       const segLen = Math.hypot(x2 - x1, y2 - y1);
       if (segLen < 8) continue;
       const isHoriz = Math.abs(y1 - y2) <= 0.5;
-      for (const frac of [0.5, 0.38, 0.62]) {
-        const mx = roundCoord(x1 + (x2 - x1) * frac, 2);
-        const my = roundCoord(y1 + (y2 - y1) * frac + (isHoriz ? 6 : 0), 2);
-        const lx = roundCoord(isHoriz ? mx : mx + 6, 2);
-        let minPinDist = Number.POSITIVE_INFINITY;
-        for (const [px, py] of pagePins) {
-          const d = Math.hypot(lx - px, my - py);
-          if (d < minPinDist) minPinDist = d;
-        }
-        // 偏好水平中段、线段较长、且远离任何引脚的空旷位置
-        const score = Math.min(minPinDist, 45) * 2 + Math.min(segLen, 120) * 0.4 + (isHoriz ? 12 : 0);
-        if (score > bestScore) {
-          bestScore = score;
-          bestPt = { x: lx, y: my };
+      const lateralOffsets = isHoriz ? [6, -6] : [halfW + 3, -(halfW + 3)];
+      for (const frac of [0.5, 0.35, 0.65, 0.2, 0.8, 0.08, 0.92]) {
+        const mx = x1 + (x2 - x1) * frac;
+        const myBase = y1 + (y2 - y1) * frac;
+        for (const offset of lateralOffsets) {
+          const lx = roundCoord(isHoriz ? mx : mx + offset, 2);
+          const ly = roundCoord(isHoriz ? myBase + offset : myBase, 2);
+          const lMinX = lx - halfW;
+          const lMaxX = lx + halfW;
+          const lMinY = ly - halfH;
+          const lMaxY = ly + halfH;
+          let compHits = 0;
+          for (const cb of pageComps) {
+            const ox = Math.min(lMaxX, cb.maxX) - Math.max(lMinX, cb.minX);
+            const oy = Math.min(lMaxY, cb.maxY) - Math.max(lMinY, cb.minY);
+            if (ox > 1.5 && oy > 1.5) compHits += 1;
+          }
+          let minPinDist = Number.POSITIVE_INFINITY;
+          for (const [px, py] of pagePins) {
+            const d = Math.hypot(lx - px, ly - py);
+            if (d < minPinDist) minPinDist = d;
+          }
+          // 强避开元件本体，其次偏好水平中段、线段较长、远离引脚的空旷位置
+          const score =
+            -compHits * 200 +
+            Math.min(minPinDist, 45) * 2 +
+            Math.min(segLen, 120) * 0.4 +
+            (isHoriz ? 12 : 0) -
+            Math.abs(frac - 0.5) * 10 +
+            (offset > 0 ? 1 : 0);
+          if (score > bestScore) {
+            bestScore = score;
+            bestPt = { x: lx, y: ly };
+          }
         }
       }
     }
@@ -1538,7 +1605,7 @@ async function instantiateInStagedProject(
   // 先为保留的主干名称留白，再排位号与标称值。端口文字另按实际朝向留白。
   for (const w of wireItems) {
     if (w.hideLabel || !w.net) continue;
-    const pos = pickCleanWireLabelPos(w.pageName, w.points);
+    const pos = pickCleanWireLabelPos(w.pageName, w.points, w.net);
     if (!pos) continue;
     const half = Math.max(8, w.net.length * 2.6 + 2);
     obstaclesByPage.get(w.pageName)?.push({ minX: pos.x - half, maxX: pos.x + half, minY: pos.y - 5, maxY: pos.y + 5 });
@@ -1627,7 +1694,7 @@ async function instantiateInStagedProject(
           set.add(wr["id"]);
           hiddenWireIdsByPage.set(src.pageName, set);
         } else {
-          const cleanPos = pickCleanWireLabelPos(src.pageName, src.points);
+          const cleanPos = pickCleanWireLabelPos(src.pageName, src.points, src.net);
           if (cleanPos) {
             const posMap =
               visibleWireLabelPosByPage.get(src.pageName) ??

@@ -212,6 +212,8 @@ for (const expectation of EXPECTATIONS) {
         ? "BAILIAN_API_KEY"
         : undefined;
     const prevApiKey = apiKeyEnvName === undefined ? undefined : process.env[apiKeyEnvName];
+    const prevModelPref = process.env["LINEDA_MODEL_PREF_PATH"];
+    process.env["LINEDA_MODEL_PREF_PATH"] = "off";
     if (apiKeyEnvName !== undefined) {
       process.env[apiKeyEnvName] = prevApiKey ?? "offline-assembly-placeholder";
     }
@@ -263,14 +265,17 @@ for (const expectation of EXPECTATIONS) {
 
       if (isBailianConfig) {
         const provider = runtime.getService(ModelProviderKey);
-        assert.equal(provider.name, `阿里云百炼:${expectation.file.includes("bailian-pro") ? "deepseek-v4-pro-0813" : "deepseek-v4.1-flash-1017"}`);
+        assert.equal(provider.name, `阿里云百炼:${expectation.file.includes("bailian-pro") ? "deepseek-v4-pro-0813" : "deepseek-v4.1-flash-1214"}`);
         assert.equal(provider.thinkingLevel, expectation.file.includes("bailian-pro") ? "disabled" : "enabled");
         assert.equal(provider.contextWindow, 1_000_000);
         assert.equal(provider.maxOutputTokens, 384_000);
         const switcher = runtime.getService(ModelSwitcherKey);
         assert.equal(switcher.getCurrentModel(), provider);
         assert.deepEqual(new Set(switcher.listEntries().map((entry) => entry.id)), new Set([
-          "bailian/deepseek-v4-pro", "bailian/deepseek-v4-pro-0813", "bailian/deepseek-v4.1-flash-1017"
+          "bailian/deepseek-v4-pro",
+          "bailian/deepseek-v4-pro-0813",
+          "bailian/deepseek-v4.1-flash-1017",
+          "bailian/deepseek-v4.1-flash-1214"
         ]));
         assert.equal(switcher.switchModel("bailian/deepseek-v4-pro-0813").entry.active, true);
         assert.equal(switcher.switchModel("deepseek-v4-pro").provider.name, "阿里云百炼:deepseek-v4-pro");
@@ -521,6 +526,8 @@ for (const expectation of EXPECTATIONS) {
       await runtime?.shutdown();
       process.chdir(originalCwd);
       await rm(ws, { recursive: true, force: true });
+      if (prevModelPref === undefined) delete process.env["LINEDA_MODEL_PREF_PATH"];
+      else process.env["LINEDA_MODEL_PREF_PATH"] = prevModelPref;
       if (apiKeyEnvName !== undefined) {
         if (prevApiKey === undefined) delete process.env[apiKeyEnvName];
         else process.env[apiKeyEnvName] = prevApiKey;

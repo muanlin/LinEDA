@@ -2,7 +2,7 @@
 
 基于 **LinCode**「牢固的基础框架 + 可插拔的业务插件」理念构建的本地 TypeScript **AI EDA Agent**，面向 **嘉立创EDA专业版 CLI（`lceda-pro` / `easyeda-pro`）** 与 **`.eprj3` 文件夹工程格式**，覆盖原理图设计、PCB 布局布线、多级电气与规则校验、多模态视觉自检与制造文件导出全流程。
 
-> **当前版本：1.2.6**。LinEDA 以「应用包 + LinCode 运行时依赖」形态发布：唯一运行时依赖为 `lincode`，八个 EDA 插件经 `lineda/eda/plugins/*` 公开子路径由 LinCode 宿主装配。两套 TUI 配置通过 [LinEDA Logo 插件](src/tui/plugins/logo.ts) 加载欢迎页标志。已提供 `.eprj3` 离线引擎、嘉立创EDA CLI 桥接、六项离线校验、制造导出与 Web EDA 面板。可用样板见 [基准目录](docs/benchmarks/README.md) 与 [Type-C LDO 基准](examples/08-typec-ldo-benchmark/design.spec.json)，客户端和制造交付结果按每次运行的证据验收。
+> **当前版本：1.2.7**。LinEDA 以「应用包 + LinCode 运行时依赖」形态发布：唯一运行时依赖为 `lincode`，八个 EDA 插件经 `lineda/eda/plugins/*` 公开子路径由 LinCode 宿主装配。两套 TUI 配置通过 [LinEDA Logo 插件](src/tui/plugins/logo.ts) 加载欢迎页标志。已提供 `.eprj3` 离线引擎、嘉立创EDA CLI 桥接、六项离线校验、制造导出与 Web EDA 面板。可用样板见 [基准目录](docs/benchmarks/README.md) 与 [Type-C LDO 基准](examples/08-typec-ldo-benchmark/design.spec.json)，客户端和制造交付结果按每次运行的证据验收。
 
 ## 核心设计理念
 
@@ -55,7 +55,7 @@ node --conditions=lineda-source bin/lineda.ts --config configs/eda-bailian-pro-t
 node --conditions=lineda-source bin/lineda.ts --config configs/eda-bailian-pro-web.yaml
 ```
 
-百炼 Flash 配置默认使用 `deepseek-v4.1-flash-1017`，Pro 配置默认使用 `deepseek-v4-pro-0813`。模型清单与默认值由共享配置供启动器和 `model-bailian` 适配器共同读取；Pro 的 TUI 和 Web 配置默认关闭思考，Flash 配置保持开启。将对应 YAML 的 enableThinking 设为 true 可恢复 Pro 低强度思考。模型选择与思考设置独立，可在 `/models` 或 Web 模型列表中切换。适配器按 [DeepSeek 官方模型规格](https://api-docs.deepseek.com/quick_start/pricing) 声明 1M 上下文与 384K 最大输出，并支持 `contextWindow`、`maxOutputTokens` 配置覆盖，以匹配百炼业务空间实际限制；当前 Pro 配置将应用侧压缩预算保守设为 262,144 tokens、15% 触发（约 39K），保留最近 3 个完整交互组以控制长上下文延迟。Pro EDA 提示保留本轮工程路径、布线待核对状态和 100 万 token 用量提醒（非硬上限）；阶段规则通过 `eda_workflow_stage`、`eda_design_rules` 和 `eda_skill_guide` 按需读取。设置用户环境变量 `BAILIAN_API_KEY` 可让全局 `lineda`（包括 `lineda --web`）自动使用百炼 Pro；没有凭据时继续使用 Mock。百炼只读取 `BAILIAN_API_KEY`。以前将百炼密钥填在 `DEEPSEEK_API_KEY` 的安装需要更正变量名。可用 `LINEDA_DEFAULT_PROFILE=mock|bailian-flash|bailian-pro` 显式覆盖默认选择，也可用 `BAILIAN_BASE_URL` 指定业务空间地址；显式 `--config` 仍可为单次启动选择其他配置。
+百炼 Flash 配置默认使用 `deepseek-v4.1-flash-1214`，Pro 配置默认使用 `deepseek-v4-pro-0813`。模型清单与默认值由共享配置供启动器和 `model-bailian` 适配器共同读取；Pro 的 TUI 和 Web 配置默认关闭思考，Flash 配置保持开启。将对应 YAML 的 enableThinking 设为 true 可恢复 Pro 低强度思考。模型选择与思考设置独立，可在 `/models` 或 Web 模型列表中切换，切换后自动持久化至 `~/.lineda/model-preference.json`（下次启动继续生效，`/models initial` 可重置，亦可用 `LINEDA_MODEL_PREF_PATH` 覆写或设为 `off` 关闭）。适配器按 [DeepSeek 官方模型规格](https://api-docs.deepseek.com/quick_start/pricing) 声明 1M 上下文与 384K 最大输出，并支持 `contextWindow`、`maxOutputTokens` 配置覆盖，以匹配百炼业务空间实际限制；当前 Pro 配置将应用侧压缩预算保守设为 262,144 tokens、15% 触发（约 39K），保留最近 3 个完整交互组以控制长上下文延迟。Pro EDA 提示保留本轮工程路径、布线待核对状态和 100 万 token 用量提醒（非硬上限）；阶段规则通过 `eda_workflow_stage`、`eda_design_rules` 和 `eda_skill_guide` 按需读取。设置用户环境变量 `BAILIAN_API_KEY` 可让全局 `lineda`（包括 `lineda --web`）自动使用百炼 Flash；没有凭据时继续使用 Mock。百炼只读取 `BAILIAN_API_KEY`。以前将百炼密钥填在 `DEEPSEEK_API_KEY` 的安装需要更正变量名。可用 `LINEDA_DEFAULT_PROFILE=mock|bailian-flash|bailian-pro` 显式覆盖默认选择，也可用 `BAILIAN_BASE_URL` 指定业务空间地址；显式 `--config` 仍可为单次启动选择其他配置。
 
 ### 按需启用 LinCode 能力
 

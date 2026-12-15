@@ -96,6 +96,72 @@ export function getAttrString(
   return undefined;
 }
 
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed !== "" ? trimmed : undefined;
+}
+
+function parseUuidFromJsonField(record: unknown, field: string): string | undefined {
+  if (!isPlainRecord(record)) return undefined;
+  const raw = nonEmptyString(record[field]);
+  if (!raw) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (isPlainRecord(parsed)) {
+      return nonEmptyString(parsed["uuid"]);
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function resolveComponentLinkedDocUuid(
+  comp: V3MaterializedRecord,
+  attrIndex: ReadonlyMap<string, ReadonlyMap<string, V3MaterializedRecord>>,
+  embeddedDocsByUuid: ReadonlyMap<string, V3DocumentBlock>,
+  attrKey: "Symbol" | "Footprint",
+  jsonKey: "SymbolName" | "FootprintName"
+): string {
+  const direct =
+    nonEmptyString(getAttrString(attrIndex, comp.id, attrKey)) ??
+    parseUuidFromJsonField(comp.body["attrs"], jsonKey);
+  if (direct !== undefined) return direct;
+
+  // 嘉立创EDA V3 格式中，部分官方库器件（如 AO3401A_P / C15127）在 COMPONENT 上仅挂 Device UUID，
+  // 其 Symbol/Footprint UUID 继承自嵌入式 DEVICE 文档的 META.attributes。
+  const deviceUuid =
+    nonEmptyString(getAttrString(attrIndex, comp.id, "Device")) ??
+    parseUuidFromJsonField(comp.body["attrs"], "DeviceName");
+  if (deviceUuid === undefined) return "";
+
+  const deviceDoc = embeddedDocsByUuid.get(deviceUuid);
+  const metaBody = deviceDoc?.activeRecords.get("META")?.body;
+  const metaAttrs = isPlainRecord(metaBody?.["attributes"]) ? metaBody["attributes"] : undefined;
+  if (!metaAttrs) return "";
+
+  return nonEmptyString(metaAttrs[attrKey]) ?? parseUuidFromJsonField(metaAttrs, jsonKey) ?? "";
+}
+
+/** 解析原理图 COMPONENT 的嵌入式符号 UUID（支持直接 ATTR、SymbolName JSON 与 DEVICE 文档继承） */
+export function resolveComponentSymbolUuid(
+  comp: V3MaterializedRecord,
+  attrIndex: ReadonlyMap<string, ReadonlyMap<string, V3MaterializedRecord>>,
+  embeddedDocsByUuid: ReadonlyMap<string, V3DocumentBlock>
+): string {
+  return resolveComponentLinkedDocUuid(comp, attrIndex, embeddedDocsByUuid, "Symbol", "SymbolName");
+}
+
+/** 解析 PCB COMPONENT 的嵌入式封装 UUID（支持直接 ATTR、FootprintName JSON 与 DEVICE 文档继承） */
+export function resolveComponentFootprintUuid(
+  comp: V3MaterializedRecord,
+  attrIndex: ReadonlyMap<string, ReadonlyMap<string, V3MaterializedRecord>>,
+  embeddedDocsByUuid: ReadonlyMap<string, V3DocumentBlock>
+): string {
+  return resolveComponentLinkedDocUuid(comp, attrIndex, embeddedDocsByUuid, "Footprint", "FootprintName");
+}
+
 /** 判断原理图 COMPONENT 的角色（普通器件 / 电源符号 docType=18 / 网络端口 docType=19 / 图框） */
 export function classifySchComponent(
   comp: V3MaterializedRecord,
@@ -104,8 +170,8 @@ export function classifySchComponent(
 ): "component" | "power" | "port" | "frame" {
   const attrs = isPlainRecord(comp.body["attrs"]) ? comp.body["attrs"] : undefined;
   const deviceNameRaw = attrs?.["DeviceName"];
-  const symbolUuid = getAttrString(attrIndex, comp.id, "Symbol");
-  const symbolDoc = symbolUuid ? embeddedDocsByUuid.get(symbolUuid) : undefined;
+  const symbolUuid = resolveComponentSymbolUuid(comp, attrIndex, embeddedDocsByUuid);
+  const symbolDoc = symbolUuid !== "" ? embeddedDocsByUuid.get(symbolUuid) : undefined;
   const symbolMeta = symbolDoc?.activeRecords.get("META")?.body;
   const symbolDocType = symbolMeta?.["docType"];
 

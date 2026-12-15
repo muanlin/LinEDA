@@ -14,6 +14,9 @@ import {
 } from "../../src/sdk.ts";
 import { parseEngineeringValue } from "../../src/eda/design/spec-validator.ts";
 import { loadEprj3Project } from "../../src/eda/eprj3/project-loader.ts";
+import { extractProjectGeometry } from "../../src/eda/eprj3/geometry.ts";
+import { runFormatGate } from "../../src/eda/verify/format-gate.ts";
+import { runLocalDrcGate } from "../../src/eda/verify/local-drc.ts";
 import { readDesignSnapshot, saveDesignSnapshot } from "../../src/eda/eprj3/project-metadata.ts";
 import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
 import { startEdaTestRuntime } from "../helpers/eda-runtime.ts";
@@ -528,6 +531,128 @@ test("Phase 2: DesignSpec 校验、写盘前连通性预检、构建、几何提
         await runtime.shutdown();
       }
     });
+  } finally {
+    rmSync(workspaceRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("eprj3 geometry & verify: COMPONENT 缺少直接 Footprint/Symbol ATTR 时可沿嵌入式 DEVICE 文档继承解析焊盘与网络", async () => {
+  const workspaceRoot = mkdtempSync(join(tmpdir(), "lineda-device-inherit-"));
+  try {
+    const projectDir = join(workspaceRoot, "DeviceInheritProj");
+    mkdirSync(join(projectDir, "sch", "Main"), { recursive: true });
+    mkdirSync(join(projectDir, "pcb"), { recursive: true });
+
+    const manifest = {
+      name: "DeviceInheritProj",
+      version: "1.0",
+      schematics: {
+        sch1: {
+          name: "Main",
+          sheets: [{ name: "P1", id: 1, uuid: "sheet-uuid-1" }]
+        }
+      },
+      pcbs: {
+        pcb1: { name: "Board" }
+      }
+    };
+    writeFileSync(join(projectDir, "DeviceInheritProj.eprj3"), JSON.stringify(manifest), "utf-8");
+
+    // 原理图：Q1 仅有 ATTR Device=dev-uuid，ATTR Symbol 缺失（模拟官方库通过 DEVICE 继承符号）
+    const schLines = [
+      JSON.stringify({ type: "DOCHEAD", ticket: 1 }) + "||" + JSON.stringify({ docType: "SYMBOL", uuid: "sym-uuid-1" }) + "|",
+      JSON.stringify({ type: "META", ticket: 1, id: "META" }) + "||" + JSON.stringify({ title: "P_MOS" }) + "|",
+      JSON.stringify({ type: "PIN", ticket: 2, id: "p1" }) + "||" + JSON.stringify({ dotX: -20, dotY: 0, rotation: 180, length: 10 }) + "|",
+      JSON.stringify({ type: "ATTR", ticket: 3, id: "pa1" }) + "||" + JSON.stringify({ parentId: "p1", key: "Pin Number", value: "1" }) + "|",
+      JSON.stringify({ type: "PIN", ticket: 4, id: "p2" }) + "||" + JSON.stringify({ dotX: 20, dotY: 10, rotation: 0, length: 10 }) + "|",
+      JSON.stringify({ type: "ATTR", ticket: 5, id: "pa2" }) + "||" + JSON.stringify({ parentId: "p2", key: "Pin Number", value: "2" }) + "|",
+      JSON.stringify({ type: "PIN", ticket: 6, id: "p3" }) + "||" + JSON.stringify({ dotX: 20, dotY: -10, rotation: 0, length: 10 }) + "|",
+      JSON.stringify({ type: "ATTR", ticket: 7, id: "pa3" }) + "||" + JSON.stringify({ parentId: "p3", key: "Pin Number", value: "3" }) + "|",
+      JSON.stringify({ type: "DOCHEAD", ticket: 8 }) + "||" + JSON.stringify({ docType: "DEVICE", uuid: "dev-uuid-1" }) + "|",
+      JSON.stringify({ type: "META", ticket: 8, id: "META" }) + "||" + JSON.stringify({
+        title: "AO3401A_P",
+        attributes: { Symbol: "sym-uuid-1", Footprint: "fp-uuid-1" }
+      }) + "|",
+      JSON.stringify({ type: "DOCHEAD", ticket: 9 }) + "||" + JSON.stringify({ docType: "SCH_PAGE", uuid: "sheet-uuid-1" }) + "|",
+      JSON.stringify({ type: "COMPONENT", ticket: 10, id: "sch-q1" }) + "||" + JSON.stringify({
+        x: 200,
+        y: 200,
+        rotation: 0,
+        isMirror: false,
+        attrs: { DeviceName: JSON.stringify({ name: "AO3401A_P", uuid: "dev-uuid-1", source: "" }) }
+      }) + "|",
+      JSON.stringify({ type: "ATTR", ticket: 11, id: "sch-q1-d" }) + "||" + JSON.stringify({ parentId: "sch-q1", key: "Designator", value: "Q1" }) + "|",
+      JSON.stringify({ type: "ATTR", ticket: 12, id: "sch-q1-dev" }) + "||" + JSON.stringify({ parentId: "sch-q1", key: "Device", value: "dev-uuid-1" }) + "|"
+    ];
+    writeFileSync(join(projectDir, "sch", "Main", "P1.esch2"), schLines.join("\n") + "\n", "utf-8");
+
+    // PCB：Q1 仅有 ATTR Device=dev-uuid 与 DeviceName JSON，无直接 ATTR Footprint 或 FootprintName（与 C15127 客户端输出一致）
+    const pcbLines = [
+      JSON.stringify({ type: "DOCHEAD", ticket: 1 }) + "||" + JSON.stringify({ docType: "FOOTPRINT", uuid: "fp-uuid-1" }) + "|",
+      JSON.stringify({ type: "META", ticket: 1, id: "META" }) + "||" + JSON.stringify({ title: "AO3401A_SOT-23-3" }) + "|",
+      JSON.stringify({ type: "PAD", ticket: 2, id: "e1" }) + "||" + JSON.stringify({
+        layerId: 1, num: "2", centerX: 45, centerY: 37, defaultPad: { padType: "RECT", width: 39, height: 31 }
+      }) + "|",
+      JSON.stringify({ type: "PAD", ticket: 3, id: "e2" }) + "||" + JSON.stringify({
+        layerId: 1, num: "3", centerX: -45, centerY: 0, defaultPad: { padType: "RECT", width: 39, height: 31 }
+      }) + "|",
+      JSON.stringify({ type: "PAD", ticket: 4, id: "e3" }) + "||" + JSON.stringify({
+        layerId: 1, num: "1", centerX: 45, centerY: -37, defaultPad: { padType: "RECT", width: 39, height: 31 }
+      }) + "|",
+      JSON.stringify({ type: "LINE", ticket: 5, id: "silk1" }) + "||" + JSON.stringify({
+        layerId: 3, startX: -50, startY: -50, endX: 50, endY: -50, width: 6
+      }) + "|",
+      JSON.stringify({ type: "DOCHEAD", ticket: 6 }) + "||" + JSON.stringify({ docType: "DEVICE", uuid: "dev-uuid-1" }) + "|",
+      JSON.stringify({ type: "META", ticket: 6, id: "META" }) + "||" + JSON.stringify({
+        title: "AO3401A_P",
+        attributes: {
+          Symbol: "sym-uuid-1",
+          Footprint: "fp-uuid-1",
+          FootprintName: JSON.stringify({ name: "AO3401A_SOT-23-3", uuid: "fp-uuid-1", source: "" })
+        }
+      }) + "|",
+      JSON.stringify({ type: "DOCHEAD", ticket: 7 }) + "||" + JSON.stringify({ docType: "PCB", uuid: "pcb-uuid-1" }) + "|",
+      JSON.stringify({ type: "POLY", ticket: 8, id: "outline1" }) + "||" + JSON.stringify({
+        polyType: "BOARD_OUTLINE", layerId: 11, path: ["R", 0, 1000, 1000, 1000, 0, 0]
+      }) + "|",
+      JSON.stringify({ type: "PAD_NET", ticket: 9, id: JSON.stringify(["PAD_NET", "pcb-q1", "2", "e1"]) }) + "||" + JSON.stringify({ padNet: "BAT" }) + "|",
+      JSON.stringify({ type: "PAD_NET", ticket: 10, id: JSON.stringify(["PAD_NET", "pcb-q1", "3", "e2"]) }) + "||" + JSON.stringify({ padNet: "VLOAD" }) + "|",
+      JSON.stringify({ type: "PAD_NET", ticket: 11, id: JSON.stringify(["PAD_NET", "pcb-q1", "1", "e3"]) }) + "||" + JSON.stringify({ padNet: "PGATE" }) + "|",
+      JSON.stringify({ type: "COMPONENT", ticket: 12, id: "pcb-q1" }) + "||" + JSON.stringify({
+        layerId: 1,
+        x: 500,
+        y: 500,
+        angle: 180,
+        attrs: { DeviceName: JSON.stringify({ name: "AO3401A_P", uuid: "dev-uuid-1", source: "" }) }
+      }) + "|",
+      JSON.stringify({ type: "ATTR", ticket: 13, id: "pcb-q1-d" }) + "||" + JSON.stringify({ parentId: "pcb-q1", key: "Designator", value: "Q1" }) + "|",
+      JSON.stringify({ type: "ATTR", ticket: 14, id: "pcb-q1-dev" }) + "||" + JSON.stringify({ parentId: "pcb-q1", key: "Device", value: "dev-uuid-1" }) + "|"
+    ];
+    writeFileSync(join(projectDir, "pcb", "Board.epcb2"), pcbLines.join("\n") + "\n", "utf-8");
+
+    const loaded = await loadEprj3Project(workspaceRoot, projectDir);
+    const geometry = extractProjectGeometry(loaded);
+
+    const schQ1 = geometry.sheets[0]?.components.find((c) => c.designator === "Q1");
+    assert.ok(schQ1, "原理图应解析出 Q1");
+    assert.equal(schQ1.symbolUuid, "sym-uuid-1");
+    assert.equal(schQ1.pins.length, 3);
+
+    const pcbQ1 = geometry.pcbs[0]?.components.find((c) => c.designator === "Q1");
+    assert.ok(pcbQ1, "PCB 应解析出 Q1");
+    assert.equal(pcbQ1.footprintUuid, "fp-uuid-1");
+    assert.equal(pcbQ1.footprintName, "AO3401A_SOT-23-3");
+    assert.equal(pcbQ1.pads.length, 3);
+    const netsByPad = new Map(pcbQ1.pads.map((p) => [p.number, p.netName]));
+    assert.equal(netsByPad.get("1"), "PGATE");
+    assert.equal(netsByPad.get("2"), "BAT");
+    assert.equal(netsByPad.get("3"), "VLOAD");
+
+    const formatFindings = runFormatGate(loaded, geometry);
+    assert.equal(formatFindings.filter((f) => f.severity === "error").length, 0, JSON.stringify(formatFindings));
+
+    const drcFindings = runLocalDrcGate(geometry, { checkRouted: false }, loaded);
+    assert.equal(drcFindings.filter((f) => f.code === "D015").length, 0, JSON.stringify(drcFindings));
   } finally {
     rmSync(workspaceRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

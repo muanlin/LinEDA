@@ -92,7 +92,7 @@ try {
   // 工作区没有 .env 时，从独立凭证名装配百炼；退出交互，不发送模型请求。
   const credentialsPath = join(parent, "test-credentials.json");
   writeFileSync(credentialsPath, JSON.stringify({ BAILIAN_API_KEY: "offline-pack-test" }));
-  const bailianEnv = { ...process.env, LINCODE_CREDENTIALS_PATH: credentialsPath };
+  const bailianEnv = { ...process.env, LINCODE_CREDENTIALS_PATH: credentialsPath, LINEDA_MODEL_PREF_PATH: "off" };
   delete bailianEnv.DEEPSEEK_API_KEY;
   delete bailianEnv.BAILIAN_API_KEY;
   const bailian = spawnSync(
@@ -101,7 +101,7 @@ try {
     { cwd: projectDir, env: bailianEnv, input: "/exit\n", encoding: "utf-8", timeout: 15_000 }
   );
   assert.equal(bailian.status, 0, `百炼凭证装配失败: ${bailian.stderr}`);
-  assert.match(bailian.stdout, /阿里云百炼.*deepseek-v4\.1-flash-1017/i);
+  assert.match(bailian.stdout, /阿里云百炼.*deepseek-v4\.1-flash-1214/i);
 
   // 4. 装配 + LDO 离线链路（脚本置于应用目录，cwd 为工程目录）
   copyFileSync(join(repoRoot, "examples/08-typec-ldo-benchmark/design.spec.json"), join(projectDir, "design.spec.json"));

@@ -34,7 +34,7 @@ import {
   symbolPinToSheet
 } from "../eprj3/units.ts";
 import { resolveFootprintPads, resolveSymbolPins } from "./presets.ts";
-import { computeLocalFootprintBox, connectorMouth, reversedMouth, isConnectorComponent } from "./auto-place.ts";
+import { computeLocalFootprintBox, connectorMouth, connectorMouthCorridor, reversedMouth, isConnectorComponent } from "./auto-place.ts";
 import { checkDesignPolarity } from "./polarity-gate.ts";
 import { checkDesignBatteryCharging, TP4056X_DATASHEET } from "./battery-charging.ts";
 import { getLastAutoWireUnresolvedPins } from "./auto-wire.ts";
@@ -211,10 +211,13 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
       allPins.push(entry);
       const endpoint = `${comp.ref}.${p.number}`;
       if (requirePinDeclarations && !pinByKey.has(endpoint) && !entry.isNc && !declaredPins.has(endpoint)) {
+        const isTwoPinPassive = /^[RCL]\d/i.test(comp.ref) && symPins.length === 2;
         errors.push({
           code: "PRE010", severity: "error", sheet, ref: comp.ref, pin: p.number,
           message: `引脚 '${endpoint}'（${p.name}）未出现在设计网表中，也未声明为 NC`,
-          fixHint: `补充该引脚的目标网络，或核对器件资料后将有意悬空的脚按引脚编号加入该器件 ncPins（如 components[].ncPins: ["${p.number}"]，也支持顶层 ncPins: {"${comp.ref}":["${p.number}"]}；必须用编号，不能用引脚名）`
+          fixHint: isTwoPinPassive
+            ? `补充两端无源器件 '${comp.ref}' 引脚 '${endpoint}' 的目标网络（两端阻容/电感不得单脚标 NC 悬空；若电路不需要该器件请从 components 中移除）`
+            : `补充该引脚的目标网络，或核对器件资料后将有意悬空的脚按引脚编号加入该器件 ncPins（如 components[].ncPins: ["${p.number}"]，也支持顶层 ncPins: {"${comp.ref}":["${p.number}"]}；必须用编号，不能用引脚名）`
         });
       }
       pinByKey.set(endpoint, entry);
@@ -303,9 +306,21 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
       }
     }
   }
-  // 仅检查两端功能不同的常规阻容；不能把屏蔽脚、并联引脚或连接器误判为短接。
+  // 仅检查两端功能不同的常规阻容/电感；不能把屏蔽脚、并联引脚或连接器误判为短接或非法 NC。
   for (const [ref, pins] of pinsByRef) {
-    if (!/^[RC]\d/i.test(ref) || pins.length !== 2 || pins[0]!.number === pins[1]!.number) continue;
+    if (!/^[RCL]\d/i.test(ref) || pins.length !== 2 || pins[0]!.number === pins[1]!.number) continue;
+    const comp = compByRef.get(ref);
+    const ncPins = comp?.ncPins ?? [];
+    for (const pin of pins) {
+      if (ncPins.includes(pin.number)) {
+        errors.push({
+          code: "PRE019", severity: "error", ref, pin: pin.number, fieldPath: "ncPins",
+          message: `两端无源器件 '${ref}' 的引脚 '${ref}.${pin.number}' 被声明为 NC 悬空`,
+          fixHint: `两端阻容/电感不应单脚悬空：请从 '${ref}.ncPins' 移除 '${pin.number}' 并补全其目标网络；若电路不需要 '${ref}' 请直接从 components 中移除。`
+        });
+      }
+    }
+    if (!/^[RC]\d/i.test(ref)) continue;
     const [a, b] = pins.map((pin) => `${ref}.${pin.number}`);
     const net = netByRefPin.get(a!);
     if (net && net === netByRefPin.get(b!)) {
@@ -315,18 +330,18 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
     }
   }
 
-  // 同一通道的触发、阈值输入共用 RC 时，若全部外接支路只通地，节点无法自行充电。
+  // 同一通道的触发、阈值输入共用定时电容时，若全部外接支路只通地（含漏接充电电阻），节点无法自行充电。
   for (const [ref, pins] of pinsByRef) {
     for (const pin of pins) {
-      const trigger = /^(\d*)[\/_-]?TRIG(?:GER)?$/i.exec(pin.name.trim());
+      const trigger = /^(\d*)[\/_\s-]*TRIG(?:GER)?$/i.exec(pin.name.trim());
       if (!trigger) continue;
       const threshold = pins.find((p) =>
-        /^(\d*)[\/_-]?THR(?:ES(?:H(?:OLD)?)?)?$/i.exec(p.name.trim())?.[1] === trigger[1]);
+        /^(\d*)[\/_\s-]*THR(?:ES(?:H(?:OLD)?)?)?$/i.exec(p.name.trim())?.[1] === trigger[1]);
       const net = netByRefPin.get(`${ref}.${pin.number}`);
       if (!threshold || !net || netByRefPin.get(`${ref}.${threshold.number}`) !== net) continue;
       const branches = spec.nets[net]!.filter((id) =>
         id !== `${ref}.${pin.number}` && id !== `${ref}.${threshold.number}`);
-      if (!branches.some((id) => /^R\d/i.test(id)) || !branches.some((id) => /^C\d/i.test(id))) continue;
+      if (!branches.some((id) => /^C\d/i.test(id))) continue;
       if (!branches.every((id) => {
         const [part, number] = id.split(".");
         if (!part || !/^[RC]\d/i.test(part)) return false;
@@ -338,6 +353,34 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
       errors.push({ code: "PRE021", severity: "error", ref, net, fieldPath: "nets",
         message: `${ref} 的 ${pin.name} 与 ${threshold.name} 共用 '${net}'，外接阻容仅通地，未找到充电路径`,
         fixHint: "核对同通道放电端、定时电阻与电源的连接，按实际拓扑用 patch.nets 同步修正各网络完整引脚列表，勿直接短接电源。" });
+    }
+    // 双 555 同通道 OUT 经单个电阻回接到自身 CONT（如 1 OUT -> R_env -> 1 CONT）属于调制通道接反
+    for (const pin of pins) {
+      const outMatch = /^(\d+)[\/_\s-]*OUT(?:PUT)?$/i.exec(pin.name.trim());
+      if (!outMatch) continue;
+      const ch = outMatch[1]!;
+      const ownCont = pins.find((p) => {
+        const m = /^(\d+)[\/_\s-]*CONT(?:ROL)?$/i.exec(p.name.trim());
+        return m?.[1] === ch;
+      });
+      if (!ownCont) continue;
+      const outNet = netByRefPin.get(`${ref}.${pin.number}`);
+      const contNet = netByRefPin.get(`${ref}.${ownCont.number}`);
+      if (!outNet || !contNet || outNet === contNet) continue;
+      const bridgedByR = (spec.nets[outNet] ?? []).some((id) => {
+        const [part, num] = id.split(".");
+        if (!part || !/^R\d/i.test(part)) return false;
+        const ends = pinsByRef.get(part);
+        const other = ends?.length === 2 ? ends.find((p) => p.number !== num) : undefined;
+        return other !== undefined && netByRefPin.get(`${part}.${other.number}`) === contNet;
+      });
+      if (bridgedByR) {
+        errors.push({
+          code: "PRE021", severity: "error", ref, net: contNet, fieldPath: "nets",
+          message: `${ref} 通道 ${ch} 的输出 '${pin.name}' 经电阻连回同通道控制端 '${ownCont.name}'（'${contNet}'），疑似与另一通道 CONT 接反`,
+          fixHint: `双 555 呼吸灯应将慢速通道输出生成的包络 '${contNet}' 接到另一通道（快速 PWM 通道）的 CONT，本通道 '${ownCont.name}' 仅接 100nF 滤波电容到 GND。`
+        });
+      }
     }
   }
 
@@ -525,30 +568,84 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
     }
   }
 
-  // PRE016: 连接器应靠板边放置、插口朝板外；远离板边时预警（复现本轮 J2 电池座居中、插口朝内）
+  // PRE016: 连接器应靠板边放置、插口朝板外且插拔通道无遮挡；侧插口远离板边或被前方器件阻挡直接阻断
   const CONNECTOR_EDGE_MAX_MIL = 150;
+  const boardBBox = { minX: boardMinX, minY: boardMinY, maxX: boardMaxX, maxY: boardMaxY };
+  const bodyBoxByRef = new Map<string, { readonly layerId: number; readonly minX: number; readonly minY: number; readonly maxX: number; readonly maxY: number; readonly hasThroughHole: boolean }>();
+  for (const pPlace of spec.pcb?.place ?? []) {
+    const comp = compByRef.get(pPlace.ref);
+    if (!comp) continue;
+    const layerId = pPlace.layer === "bottom" ? 2 : 1;
+    const angle = pPlace.angle ?? 0;
+    const fpPads = resolveFootprintPads(comp.footprint, comp.customPads);
+    const local = computeLocalFootprintBox(comp, fpPads, angle, layerId, false);
+    bodyBoxByRef.set(comp.ref, {
+      layerId,
+      minX: roundCoord(pPlace.xMil + local.minX, 2),
+      minY: roundCoord(pPlace.yMil + local.minY, 2),
+      maxX: roundCoord(pPlace.xMil + local.maxX, 2),
+      maxY: roundCoord(pPlace.yMil + local.maxY, 2),
+      hasThroughHole: fpPads.some((pad) => Boolean(pad.holeDiameter) || pad.layerId === 11)
+    });
+  }
   for (const box of allPcbCompBoxes) {
     const comp = compByRef.get(box.ref);
     if (!comp || !isConnectorComponent(comp)) continue;
     const mouth = connectorMouth(comp);
     const pos = spec.pcb?.place.find((p) => p.ref === box.ref);
+    const body = bodyBoxByRef.get(box.ref) ?? { ...box, hasThroughHole: false };
     if (pos && pos.layer !== "bottom" && mouth !== undefined && !spec.pcb?.edgeAccess?.some((a) => a.ref === box.ref) &&
-        reversedMouth(mouth, pos.angle ?? 0, pos.xMil, pos.yMil, { minX: boardMinX, minY: boardMinY, maxX: boardMaxX, maxY: boardMaxY })) {
+        reversedMouth(mouth, pos.angle ?? 0, pos.xMil, pos.yMil, boardBBox)) {
       errors.push({ code: "PRE009", severity: "error", ref: box.ref, message: box.ref + " 插口朝向板内",
         fixHint: "核对机械图，本地开口角为 " + mouth + "°，旋转器件后重新计算板边位置" });
     }
-    const distToEdge = Math.min(
-      box.minX - boardMinX, boardMaxX - box.maxX,
-      box.minY - boardMinY, boardMaxY - box.maxY
+    if (pos && pos.layer !== "bottom" && mouth !== undefined) {
+      const corridor = connectorMouthCorridor(mouth, pos.angle ?? 0, body, boardBBox);
+      if (corridor) {
+        const blockers: string[] = [];
+        for (const [otherRef, otherBody] of bodyBoxByRef.entries()) {
+          if (otherRef === box.ref) continue;
+          if (otherBody.layerId !== body.layerId && !otherBody.hasThroughHole) continue;
+          const ox = Math.min(corridor.maxX, otherBody.maxX) - Math.max(corridor.minX, otherBody.minX);
+          const oy = Math.min(corridor.maxY, otherBody.maxY) - Math.max(corridor.minY, otherBody.minY);
+          if (ox > 0.5 && oy > 0.5) blockers.push(otherRef);
+        }
+        if (blockers.length > 0) {
+          errors.push({
+            code: "PRE016",
+            severity: "error",
+            ref: box.ref,
+            fieldPath: "pcb.place",
+            coord: { x: box.xMil, y: box.yMil, unit: "pcb_mil" },
+            message: `连接器 '${box.ref}' 插口前方通向板边的插拔通道被 ${blockers.join("、")} 阻挡，无法插拔`,
+            fixHint: `将 '${box.ref}' 移至对应板边并确保插口朝外且正前方无任何器件遮挡（或移除/移开阻挡器件 ${blockers.join("、")}）`
+          });
+        }
+      }
+    }
+    let distToEdge = Math.min(
+      body.minX - boardMinX, boardMaxX - body.maxX,
+      body.minY - boardMinY, boardMaxY - body.maxY
     );
+    if (pos && pos.layer !== "bottom" && mouth !== undefined) {
+      const heading = normalizeAngleDeg(mouth + (pos.angle ?? 0));
+      if (heading === 180) distToEdge = body.minX - boardMinX;
+      else if (heading === 0) distToEdge = boardMaxX - body.maxX;
+      else if (heading === 270) distToEdge = body.minY - boardMinY;
+      else if (heading === 90) distToEdge = boardMaxY - body.maxY;
+    }
     if (distToEdge > CONNECTOR_EDGE_MAX_MIL) {
-      warnings.push({
+      const blocking = mouth !== undefined;
+      (blocking ? errors : warnings).push({
         code: "PRE016",
-        severity: "warning",
+        severity: blocking ? "error" : "warning",
         ref: box.ref,
+        ...(blocking ? { fieldPath: "pcb.place" } : {}),
         coord: { x: box.xMil, y: box.yMil, unit: "pcb_mil" },
-        message: `连接器 '${box.ref}' 距最近板边 ${roundCoord(distToEdge, 1)} mil（> ${CONNECTOR_EDGE_MAX_MIL} mil），插口可能朝板内，不利于插拔与外壳开口`,
-        fixHint: `将 '${box.ref}' 移至板边并使插口朝板外（pcb.autoPlace 会自动把接口锚定到左/右板边），并用 pcb.edgeAccess 锁定插口面中心与出线朝向`
+        message: blocking
+          ? `连接器 '${box.ref}' 距目标板边 ${roundCoord(distToEdge, 1)} mil（> ${CONNECTOR_EDGE_MAX_MIL} mil），插口未贴近板边，不利于插拔与外壳开口`
+          : `连接器 '${box.ref}' 距最近板边 ${roundCoord(distToEdge, 1)} mil（> ${CONNECTOR_EDGE_MAX_MIL} mil），插口可能朝板内，不利于插拔与外壳开口`,
+        fixHint: `将 '${box.ref}' 移至板边并使插口朝板外（pcb.autoPlace 会自动把接口锚定到板边），并用 pcb.edgeAccess 锁定插口面中心与出线朝向`
       });
     }
   }

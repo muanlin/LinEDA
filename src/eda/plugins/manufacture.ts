@@ -893,7 +893,10 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
                 detail: "high" as const
               })));
               return {
-                output: JSON.stringify({ ...res, hint: "eda-shot-* 是 PNG 图片标识，不是 read_tool_output 引用。不要用 read_file 读取图片或猜测引用。" }),
+                output: JSON.stringify({
+                  ...res,
+                  hint: "上述 PNG 截图已作为多模态图像直接随本结果呈现，请直接基于图像内容检查接口朝向、丝印、走线与发光区。eda-shot-* 仅为图像附件标识，严禁对其调用 read_tool_output 或 read_file。"
+                }),
                 artifacts,
                 contentParts
               };

@@ -6,8 +6,8 @@
 
 ## 非标准命令与项目约束
 
-- **命令与入口**：Windows PowerShell 下使用 `npm.cmd run typecheck`、`npm.cmd run build`、`npm.cmd test`、`npm.cmd run dev:tui`、`npm.cmd run dev:web` 及 `lineda` 全局入口（`bin/lineda.ts`，`lincode/host` 薄启动器；无百炼凭据时默认 Mock，有凭据时默认百炼 Pro，可用 `LINEDA_DEFAULT_PROFILE` 覆盖）。打包安装验收：`node scripts/verify-pack.mjs`（可加 `--lincode-tgz` 做跨运行时版本验证）；应用包插件清单校验：`npm.cmd run plugin:check`。
-- **版本号单一来源**：当前包版本为 `1.2.6`，[src/version.ts](src/version.ts) 从 [package.json](package.json) 读取。同步 `package-lock.json` 和受影响文档。
+- **命令与入口**：Windows PowerShell 下使用 `npm.cmd run typecheck`、`npm.cmd run build`、`npm.cmd test`、`npm.cmd run dev:tui`、`npm.cmd run dev:web` 及 `lineda` 全局入口（`bin/lineda.ts`，`lincode/host` 薄启动器；无百炼凭据时默认 Mock，有凭据时默认百炼 Flash，可用 `LINEDA_DEFAULT_PROFILE` 覆盖）。打包安装验收：`node scripts/verify-pack.mjs`（可加 `--lincode-tgz` 做跨运行时版本验证）；应用包插件清单校验：`npm.cmd run plugin:check`。
+- **版本号单一来源**：当前包版本为 `1.2.7`，[src/version.ts](src/version.ts) 从 [package.json](package.json) 读取。同步 `package-lock.json` 和受影响文档。
 - **产品默认与品牌化**：交互六套配置（Mock TUI/Web、百炼 Flash TUI/Web、百炼 Pro TUI/Web）默认 `defaultMode: build`、`defaultPermission: auto-safe`（自动审批；高危命令、保护路径与 Plan 门禁仍拦截），基准配置 `build + allow-all`。百炼两个模型均使用应用包 `model-bailian` 插件，启用 `enable_thinking`，并通过 OpenAI 兼容协议传递图像附件与工具定义。两套 TUI 配置经应用子路径 `lineda/tui/plugins/logo` 装配旧版半块字形 Logo，由 LinCode 的公开 `TuiLogoKey` 服务加载。`cli-tui` 配置保留 `productName: LinEDA` 与同步到包版本的 `productVersion`。Logo 源码随应用维护，框架依赖更新无需改动字模。[tests/integration/eda-configs.test.ts](tests/integration/eda-configs.test.ts) 断言品牌版本同步防漂移。
 - **预设维护**：七个运行配置由 [scripts/sync-configs.mjs](scripts/sync-configs.mjs) 统一维护；执行 `npm.cmd run configs:sync` 同步 YAML，构建会检查有无漂移。PCB 布线、回读与本地 DRC 共用 `src/eda/shared/pcb-geometry.ts`；`.eprj3` 草稿标记和设计快照集中于 `src/eda/eprj3/project-metadata.ts`。
 - **百炼共享设置**：模型清单、Flash/Pro 默认模型、API 地址与环境变量名集中于 `src/eda/shared/bailian-config.ts`，启动器和模型适配器共同读取。百炼使用 `BAILIAN_API_KEY`，原厂搜索使用独立的 `DEEPSEEK_API_KEY`。LinCode `tool-web` 提供通用搜索，`eda_research` 用于原厂资料。会话存入 `.lineda/sessions`，导出到 `.lineda/exports`。

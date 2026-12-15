@@ -978,7 +978,7 @@ function routeOnGrid(
           moveCost += haloCost[nIdx] === 2 ? 7.5 : 3.5;
         }
         if (prevDir !== 0 && prevDir !== 3 && prevDir !== dir) {
-          moveCost += fine ? 0.6 : 1.8;
+          moveCost += fine ? 0.6 : 3.5;
         }
         const candG = curG + moveCost;
         if (candG < gScore[nIdx]!) {
@@ -1094,7 +1094,88 @@ function routeOnGrid(
         endY: gs.startY
       });
     }
-    const cleanedSegs = cleanCollinearSegments(segs);
+    let cleanedSegs = cleanCollinearSegments(segs);
+    // 确定性同层正交路径拉直：把无意义的 U 形回折与 Z 字碎台阶化简为 1 段直线或 2 段简洁 L 形（100% 经过异网与孔槽净距复核）
+    if (!fine && cleanedSegs.length >= 3) {
+      const viaSet = [...allCurrentVias(), ...vias].filter((v) => v.net === net);
+      const existingSameNetTracks = allCurrentTracks().filter((t) => t.net === net);
+      const isOrtho = (s: RoutedTrackSegment): boolean => s.startX === s.endX || s.startY === s.endY;
+      const hasViaAt = (vx: number, vy: number): boolean =>
+        viaSet.some((v) => Math.hypot(v.xMil - vx, v.yMil - vy) <= 0.5);
+      const grazesSameNetVia = (s: RoutedTrackSegment): boolean =>
+        viaSet.some((v) => {
+          if (Math.hypot(v.xMil - s.startX, v.yMil - s.startY) <= 0.5 ||
+              Math.hypot(v.xMil - s.endX, v.yMil - s.endY) <= 0.5) return false;
+          const d = pointToSegmentDist(v.xMil, v.yMil, s.startX, s.startY, s.endX, s.endY);
+          return d > 0.5 && d < v.diameterMil / 2;
+        });
+      const crowdsParallelSameNet = (s: RoutedTrackSegment): boolean =>
+        existingSameNetTracks.some((t) => {
+          if (t.layerId !== s.layerId) return false;
+          const bothH = s.startY === s.endY && t.startY === t.endY;
+          const bothV = s.startX === s.endX && t.startX === t.endX;
+          if (!bothH && !bothV) return false;
+          const perp = bothH ? Math.abs(s.startY - t.startY) : Math.abs(s.startX - t.startX);
+          if (perp <= 0.5 || perp >= Math.max(s.widthMil, t.widthMil) * 0.75) return false;
+          const sLo = bothH ? Math.min(s.startX, s.endX) : Math.min(s.startY, s.endY);
+          const sHi = bothH ? Math.max(s.startX, s.endX) : Math.max(s.startY, s.endY);
+          const tLo = bothH ? Math.min(t.startX, t.endX) : Math.min(t.startY, t.endY);
+          const tHi = bothH ? Math.max(t.startX, t.endX) : Math.max(t.startY, t.endY);
+          return Math.min(sHi, tHi) - Math.max(sLo, tLo) > 1;
+        });
+      for (let pass = 0; pass < 3; pass += 1) {
+        let improved = false;
+        for (let i = 0; i + 2 < cleanedSegs.length; i += 1) {
+          const a = cleanedSegs[i]!, b = cleanedSegs[i + 1]!, c = cleanedSegs[i + 2]!;
+          if (a.layerId !== b.layerId || b.layerId !== c.layerId) continue;
+          if (!isOrtho(a) || !isOrtho(b) || !isOrtho(c)) continue;
+          if (a.endX !== b.startX || a.endY !== b.startY || b.endX !== c.startX || b.endY !== c.startY) continue;
+          if (hasViaAt(b.startX, b.startY) || hasViaAt(b.endX, b.endY)) continue;
+          const x0 = a.startX, y0 = a.startY, x3 = c.endX, y3 = c.endY;
+          const candPlans: RoutedTrackSegment[][] = [];
+          if (x0 === x3 || y0 === y3) {
+            candPlans.push([{ net, layerId: a.layerId, widthMil, startX: x0, startY: y0, endX: x3, endY: y3 }]);
+          } else {
+            candPlans.push(
+              [
+                { net, layerId: a.layerId, widthMil, startX: x0, startY: y0, endX: x3, endY: y0 },
+                { net, layerId: a.layerId, widthMil, startX: x3, startY: y0, endX: x3, endY: y3 }
+              ],
+              [
+                { net, layerId: a.layerId, widthMil, startX: x0, startY: y0, endX: x0, endY: y3 },
+                { net, layerId: a.layerId, widthMil, startX: x0, startY: y3, endX: x3, endY: y3 }
+              ]
+            );
+          }
+          const origLen =
+            Math.hypot(a.endX - a.startX, a.endY - a.startY) +
+            Math.hypot(b.endX - b.startX, b.endY - b.startY) +
+            Math.hypot(c.endX - c.startX, c.endY - c.startY);
+          for (const plan of candPlans) {
+            const nonZero = plan.filter((s) => Math.hypot(s.endX - s.startX, s.endY - s.startY) > 0.05);
+            const planLen = nonZero.reduce((sum, s) => sum + Math.hypot(s.endX - s.startX, s.endY - s.startY), 0);
+            if (planLen > origLen + 0.5) continue;
+            if (!nonZero.every((s) => isSegmentClear(net, s.layerId, s.widthMil, s.startX, s.startY, s.endX, s.endY))) continue;
+            if (nonZero.some((s) => grazesSameNetVia(s) || crowdsParallelSameNet(s))) continue;
+            // 确保不与本路径非相邻段自交
+            const selfHit = nonZero.some((s) =>
+              cleanedSegs.some((other, k) => {
+                if (k >= i - 1 && k <= i + 3) return false;
+                if (other.layerId !== s.layerId) return false;
+                return segmentToSegmentDist(s.startX, s.startY, s.endX, s.endY, other.startX, other.startY, other.endX, other.endY) <= 0.5;
+              })
+            );
+            if (selfHit) continue;
+            cleanedSegs.splice(i, 3, ...nonZero);
+            cleanedSegs = cleanCollinearSegments(cleanedSegs);
+            improved = true;
+            break;
+          }
+          if (improved) break;
+        }
+        if (!improved) break;
+      }
+    }
     // 在分支接入前只修饰连续路径内部的长直角，保留焊盘扇出和换层点；且不切掉已有同网分支拐点，也不横穿同层同网走线/过孔。
     if (!fine) {
       const sameNetTracks = allCurrentTracks().filter((t) => t.net === net);
@@ -1116,7 +1197,11 @@ function routeOnGrid(
         const canChamfer = (x1: number, y1: number, x2: number, y2: number): boolean => {
           if (!isSegmentClear(net, a.layerId, widthMil, x1, y1, x2, y2)) return false;
           for (const t of layerTracks) {
-            if (segmentToSegmentDist(x1, y1, x2, y2, t.startX, t.startY, t.endX, t.endY) <= 0.5) return false;
+            const dist = segmentToSegmentDist(x1, y1, x2, y2, t.startX, t.startY, t.endX, t.endY);
+            if (dist <= 0.5) return false;
+            // 禁止在同一拐角附近生成与既有同网斜线铜宽重叠的平行双倒角（易触发客户端命令组自动去环丢段）
+            const isDiag = t.startX !== t.endX && t.startY !== t.endY;
+            if (isDiag && dist < Math.max(widthMil, t.widthMil)) return false;
           }
           for (let k = 0; k < cleanedSegs.length; k += 1) {
             if (k === i - 1 || k === i) continue;
@@ -1128,24 +1213,51 @@ function routeOnGrid(
           }
           for (const v of sameNetVias) {
             if (Math.hypot(v.xMil - x1, v.yMil - y1) <= 0.5 || Math.hypot(v.xMil - x2, v.yMil - y2) <= 0.5) continue;
-            if (pointToSegmentDist(v.xMil, v.yMil, x1, y1, x2, y2) <= 0.5) return false;
+            if (pointToSegmentDist(v.xMil, v.yMil, x1, y1, x2, y2) < v.diameterMil / 2) return false;
           }
           return true;
         };
+        // 若同层同网已有 45° 斜线恰好切掉当前拐角 (x, y) 且两端分别落在段 a、b 上，直接复用该斜线避免产生平行双倒角与残余直角环
+        const ptOnInterior = (px: number, py: number, s: RoutedTrackSegment): boolean => {
+          if (Math.hypot(px - s.startX, py - s.startY) <= 0.2 || Math.hypot(px - s.endX, py - s.endY) <= 0.2) {
+            return true;
+          }
+          return pointToSegmentDist(px, py, s.startX, s.startY, s.endX, s.endY) <= 0.2;
+        };
         let chosen: readonly [number, number, number, number] | undefined;
-        for (const cut of [...new Set([maxCut, Math.floor(maxCut / 2), minCut])].filter((c) => c >= minCut)) {
-          const x1 = roundCoord(x + Math.sign(ax) * cut, 2), y1 = roundCoord(y + Math.sign(ay) * cut, 2);
-          const x2 = roundCoord(x + Math.sign(bx) * cut, 2), y2 = roundCoord(y + Math.sign(by) * cut, 2);
-          if (canChamfer(x1, y1, x2, y2)) {
-            chosen = [x1, y1, x2, y2];
+        for (const t of layerTracks) {
+          if (t.startX === t.endX || t.startY === t.endY) continue;
+          const sOnA = ptOnInterior(t.startX, t.startY, a) && Math.hypot(t.startX - x, t.startY - y) > 0.5;
+          const eOnB = ptOnInterior(t.endX, t.endY, b) && Math.hypot(t.endX - x, t.endY - y) > 0.5;
+          if (sOnA && eOnB) {
+            chosen = [t.startX, t.startY, t.endX, t.endY];
             break;
+          }
+          const eOnA = ptOnInterior(t.endX, t.endY, a) && Math.hypot(t.endX - x, t.endY - y) > 0.5;
+          const sOnB = ptOnInterior(t.startX, t.startY, b) && Math.hypot(t.startX - x, t.startY - y) > 0.5;
+          if (eOnA && sOnB) {
+            chosen = [t.endX, t.endY, t.startX, t.startY];
+            break;
+          }
+        }
+        if (!chosen) {
+          for (const cut of [...new Set([maxCut, Math.floor(maxCut / 2), minCut])].filter((c) => c >= minCut)) {
+            const x1 = roundCoord(x + Math.sign(ax) * cut, 2), y1 = roundCoord(y + Math.sign(ay) * cut, 2);
+            const x2 = roundCoord(x + Math.sign(bx) * cut, 2), y2 = roundCoord(y + Math.sign(by) * cut, 2);
+            if (canChamfer(x1, y1, x2, y2)) {
+              chosen = [x1, y1, x2, y2];
+              break;
+            }
           }
         }
         if (!chosen) continue;
         const [x1, y1, x2, y2] = chosen;
-        cleanedSegs.splice(i - 1, 2, { ...a, endX: x1, endY: y1 },
-          { ...a, startX: x1, startY: y1, endX: x2, endY: y2 }, { ...b, startX: x2, startY: y2 });
-        i++;
+        const replacements: RoutedTrackSegment[] = [];
+        if (Math.hypot(x1 - a.startX, y1 - a.startY) > 0.05) replacements.push({ ...a, endX: x1, endY: y1 });
+        replacements.push({ ...a, startX: x1, startY: y1, endX: x2, endY: y2 });
+        if (Math.hypot(b.endX - x2, b.endY - y2) > 0.05) replacements.push({ ...b, startX: x2, startY: y2 });
+        cleanedSegs.splice(i - 1, 2, ...replacements);
+        i += replacements.length - 2;
       }
     }
 

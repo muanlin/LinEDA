@@ -19,7 +19,13 @@ import {
   type PluginContext,
   type ToolCall
 } from "lincode/sdk";
-import { BAILIAN_SHARED_DEFAULTS, type BailianProfile } from "../eda/shared/bailian-config.ts";
+import {
+  BAILIAN_SHARED_DEFAULTS,
+  clearPersistedBailianModel,
+  readPersistedBailianModel,
+  writePersistedBailianModel,
+  type BailianProfile
+} from "../eda/shared/bailian-config.ts";
 
 type BailianWebSearchMode = "off" | "bailian" | "deepseek";
 type BailianReasoningEffort = "low" | "high" | "max";
@@ -43,6 +49,7 @@ interface BailianModelConfig {
   readonly defaultMaxTokens: number;
   readonly temperature?: number | undefined;
   readonly compactTools?: boolean | undefined;
+  readonly hasExplicitModel?: boolean | undefined;
 }
 
 interface BailianProviderOptions extends BailianModelConfig {
@@ -169,7 +176,8 @@ function readConfig(raw: unknown): BailianModelConfig {
     defaultMaxTokens:
       typeof defaultMaxTokens === "number" && defaultMaxTokens > 0
         ? defaultMaxTokens
-        : BAILIAN_SHARED_DEFAULTS.defaultMaxTokens
+        : BAILIAN_SHARED_DEFAULTS.defaultMaxTokens,
+    hasExplicitModel: typeof raw["model"] === "string" && raw["model"].trim() !== ""
   };
 }
 
@@ -475,6 +483,55 @@ function parseToolCalls(raw: unknown): ToolCall[] | undefined {
       rawArguments: fn["arguments"]
     };
   });
+}
+
+const DSML_MARKER_RE = /<\s*\/?\s*[｜|]\s*DSML\s*[｜|]/i;
+
+function hasLeakedDsml(text: string): boolean {
+  return DSML_MARKER_RE.test(text);
+}
+
+function stripLeakedDsml(text: string): string {
+  return text
+    .replace(/<\s*[｜|]\s*DSML\s*[｜|]\s*calls\s*>[\s\S]*?(?:<\s*\/\s*[｜|]\s*DSML\s*[｜|]\s*calls\s*>|$)/gi, "")
+    .replace(/<\s*[｜|]\s*DSML\s*[｜|]\s*invoke[\s\S]*?(?:<\s*\/\s*[｜|]\s*DSML\s*[｜|]\s*invoke\s*>|$)/gi, "")
+    .trim();
+}
+
+function parseLeakedDsmlToolCalls(
+  text: string,
+  allowedTools: readonly ModelToolSpec[] | undefined
+): ToolCall[] | undefined {
+  if (!allowedTools?.length || !hasLeakedDsml(text)) return undefined;
+  const allowedNames = new Set(allowedTools.map((t) => t.name));
+  const calls: ToolCall[] = [];
+  const invokeRe =
+    /<\s*[｜|]\s*DSML\s*[｜|]\s*invoke\s+name="([^"]+)"[^>]*>([\s\S]*?)<\s*\/\s*[｜|]\s*DSML\s*[｜|]\s*invoke\s*>/gi;
+  const paramRe =
+    /<\s*[｜|]\s*DSML\s*[｜|]\s*parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?[^>]*>([\s\S]*?)<\s*\/\s*[｜|]\s*DSML\s*[｜|]\s*parameter\s*>/gi;
+  for (const match of text.matchAll(invokeRe)) {
+    const name = match[1]?.trim();
+    if (!name || !allowedNames.has(name)) return undefined;
+    const body = match[2] ?? "";
+    const args: Record<string, unknown> = {};
+    for (const param of body.matchAll(paramRe)) {
+      const key = param[1]?.trim();
+      if (!key) continue;
+      const isString = param[2] !== "false";
+      const rawVal = param[3] ?? "";
+      if (isString) {
+        args[key] = rawVal;
+      } else {
+        try {
+          args[key] = JSON.parse(rawVal.trim());
+        } catch {
+          return undefined;
+        }
+      }
+    }
+    calls.push({ id: "", name, rawArguments: JSON.stringify(args) });
+  }
+  return calls.length > 0 ? calls : undefined;
 }
 
 function parseFinishReason(raw: unknown): ModelResponse["finishReason"] {
@@ -814,17 +871,34 @@ export class BailianModelProvider implements ModelProvider {
       throw new Error("阿里云百炼响应格式异常：缺少 message");
     }
     const message = choice["message"];
-    // 部分模型在未提供 tools 时仍返回工具调用。终态不能把这些调用送进执行器。
+    // 部分模型在未提供 tools 时仍返回工具调用或将 DSML 工具标记泄漏到正文。终态不能把这些调用送进执行器或裸露给用户。
     const stopped = routeStopped(messages);
+    const content = message["content"];
     if (stopped && (choice["finish_reason"] === "tool_calls" ||
-        (Array.isArray(message["tool_calls"]) && message["tool_calls"].length))) {
+        (Array.isArray(message["tool_calls"]) && message["tool_calls"].length) ||
+        typeof content !== "string" || !content.trim() || hasLeakedDsml(content))) {
       return { content: stopped, finishReason: "stop", usage: parseUsage(parsed["usage"]) };
     }
-    const content = message["content"];
     const reasoning = message["reasoning_content"];
     const rawToolCalls = parseToolCalls(message["tool_calls"]);
     const priorIds = readHistoryToolCallIds(messages);
-    const toolCalls = rawToolCalls ? this.normalizeResponseToolCalls(rawToolCalls, priorIds) : undefined;
+    let toolCalls = rawToolCalls ? this.normalizeResponseToolCalls(rawToolCalls, priorIds) : undefined;
+    let finalContent = typeof content === "string" ? content : "";
+    let finalFinishReason = parseFinishReason(choice["finish_reason"]);
+    if (!stopped && (!toolCalls || toolCalls.length === 0) && hasLeakedDsml(finalContent)) {
+      const recovered = parseLeakedDsmlToolCalls(finalContent, request.tools);
+      const cleaned = stripLeakedDsml(finalContent);
+      if (recovered) {
+        toolCalls = this.normalizeResponseToolCalls(recovered, priorIds);
+        finalContent = cleaned;
+        finalFinishReason = "tool_calls";
+      } else {
+        finalContent = cleaned
+          ? `${cleaned}\n模型输出了未执行的原始 DSML 工具标记，已拦截，未执行该调用。`
+          : "模型输出了未执行的原始 DSML 工具标记，已拦截，未执行该调用。";
+        finalFinishReason = "stop";
+      }
+    }
     if (
       typeof content !== "string" &&
       typeof reasoning !== "string" &&
@@ -834,8 +908,8 @@ export class BailianModelProvider implements ModelProvider {
     }
 
     const result: ModelResponse = {
-      content: typeof content === "string" ? content : "",
-      finishReason: parseFinishReason(choice["finish_reason"])
+      content: finalContent,
+      finishReason: finalFinishReason
     };
     if (typeof reasoning === "string" && reasoning.length > 0) {
       result.reasoningContent = reasoning;
@@ -861,7 +935,7 @@ export class BailianModelProvider implements ModelProvider {
     const { response, deadline } = await this.send({ ...request, messages }, true);
     try {
       // 流式读取阶段的超时与取消同样归类为可读错误，不再透出底层 AbortError 文本
-      for await (const event of this.readStreamEvents(response, deadline, messages)) {
+      for await (const event of this.readStreamEvents(response, deadline, messages, request.tools)) {
         if (event.type !== "done") {
           yield event;
           continue;
@@ -881,7 +955,8 @@ export class BailianModelProvider implements ModelProvider {
   private async *readStreamEvents(
     response: Response,
     deadline: RequestDeadline,
-    messages: readonly ChatMessage[]
+    messages: readonly ChatMessage[],
+    allowedTools?: readonly ModelToolSpec[]
   ): AsyncGenerator<ModelStreamEvent> {
     if (!response.body) {
       throw new Error("阿里云百炼流式响应缺少 body");
@@ -893,6 +968,7 @@ export class BailianModelProvider implements ModelProvider {
     let usage: ModelUsage | undefined;
     const toolCalls = new Map<number, StreamToolCall>();
     const stopped = routeStopped(messages);
+    let suppressTextDelta = false;
 
     for await (const data of readSseData(response.body, deadline.touch)) {
       if (data === "[DONE]") {
@@ -934,7 +1010,8 @@ export class BailianModelProvider implements ModelProvider {
       const textDelta = delta["content"];
       if (typeof textDelta === "string" && textDelta.length > 0) {
         content += textDelta;
-        if (!stopped) yield { type: "text_delta", delta: textDelta };
+        if (!suppressTextDelta && hasLeakedDsml(content)) suppressTextDelta = true;
+        if (!stopped && !suppressTextDelta) yield { type: "text_delta", delta: textDelta };
         // 27a7：同一轮反复预告查询同一工具，却没有发出调用。仅检查正文，不截断工具参数。
         if (!stopped && !toolCalls.size && messages.at(-1)?.role === "tool" &&
             content.length >= 300 && /[。！？\n]/.test(textDelta) && !delta["tool_calls"]) {
@@ -980,7 +1057,9 @@ export class BailianModelProvider implements ModelProvider {
       throw new Error(`百炼流提前结束，未收到结束标记（文本 ${content.length} 字符，推理 ${reasoningContent.length} 字符，工具片段 ${toolCalls.size} 组）。不执行残缺调用，请从上次确认的工具结果继续。`);
     }
     if (stopped) {
-      if (toolCalls.size || finishReason === "tool_calls" || !content.trim()) content = stopped;
+      if (toolCalls.size || finishReason === "tool_calls" || !content.trim() || hasLeakedDsml(content)) {
+        content = stopped;
+      }
       yield { type: "text_delta", delta: content };
       yield { type: "done", response: { content, finishReason: "stop", usage } };
       return;
@@ -995,6 +1074,20 @@ export class BailianModelProvider implements ModelProvider {
         .map(([, call]) => ({ ...call }));
       const priorIds = readHistoryToolCallIds(messages);
       responseBody.toolCalls = this.normalizeResponseToolCalls(responseBody.toolCalls, priorIds);
+    } else if (hasLeakedDsml(content)) {
+      const recovered = parseLeakedDsmlToolCalls(content, allowedTools);
+      const cleaned = stripLeakedDsml(content);
+      if (recovered) {
+        const priorIds = readHistoryToolCallIds(messages);
+        responseBody.toolCalls = this.normalizeResponseToolCalls(recovered, priorIds);
+        responseBody.content = cleaned;
+        responseBody.finishReason = "tool_calls";
+      } else {
+        const notice = "模型输出了未执行的原始 DSML 工具标记，已拦截，未执行该调用。";
+        responseBody.content = cleaned ? `${cleaned}\n${notice}` : notice;
+        responseBody.finishReason = "stop";
+        yield { type: "text_delta", delta: cleaned ? `\n${notice}` : notice };
+      }
     }
     if (usage !== undefined) {
       responseBody.usage = usage;
@@ -1016,10 +1109,12 @@ export default definePlugin({
     const apiKey = process.env[config.apiKeyEnvName] ?? "";
     const endpoint = process.env["BAILIAN_BASE_URL"]?.trim();
     const providerConfig = endpoint ? readConfig({ ...config, baseUrl: endpoint }) : config;
-    const initialProvider = new BailianModelProvider({ ...providerConfig, apiKey });
-    let activeModel = config.model;
+    const persistedModel = config.hasExplicitModel ? undefined : readPersistedBailianModel();
+    const initialModel = persistedModel ?? config.model;
+    const initialProvider = new BailianModelProvider({ ...providerConfig, model: initialModel, apiKey });
+    let activeModel = initialModel;
     let provider = initialProvider;
-    const models = [...new Set([config.model, ...BAILIAN_SHARED_DEFAULTS.models])];
+    const models = [...new Set([initialModel, config.model, ...BAILIAN_SHARED_DEFAULTS.models])];
     const listeners = new Set<(current: ModelProvider) => void>();
     const entryFor = (model: string): ModelCatalogEntry => ({
       id: `bailian/${model}`,
@@ -1041,7 +1136,8 @@ export default definePlugin({
       listEntries: () => models.map(entryFor),
       switchModel(target) {
         const query = target.trim().toLowerCase();
-        const model = query === "initial" ? config.model : models.find((name) => {
+        const isReset = query === "initial";
+        const model = isReset ? config.model : models.find((name) => {
           const entry = entryFor(name);
           return [entry.id, entry.model, entry.displayName].some((value) => value.toLowerCase() === query);
         });
@@ -1056,6 +1152,11 @@ export default definePlugin({
           void ctx.emit("model:switched", {
             provider, name: provider.name, presetId: entryFor(model).id, thinkingLevel: provider.thinkingLevel
           }).catch(() => {});
+        }
+        if (isReset) {
+          clearPersistedBailianModel();
+        } else {
+          writePersistedBailianModel(model);
         }
         return { provider, entry: entryFor(model) };
       },
@@ -1073,14 +1174,17 @@ export default definePlugin({
     if (commands) ctx.onDispose(commands.register({
       name: "/models",
       aliases: ["/model"],
-      description: "查看或切换阿里云百炼模型",
+      description: "查看或切换阿里云百炼模型（切换后持久化生效）",
       usage: "/models [模型ID]",
       execute({ rawArgs, io }) {
         const select = (target: string) => {
           try {
             const result = switcher.switchModel(target);
             dialog?.closeModal();
-            io.info(`已切换模型为 '${result.provider.name}'。`);
+            const isReset = target.trim().toLowerCase() === "initial";
+            io.info(isReset
+              ? `已重置模型为 '${result.provider.name}'。`
+              : `已切换模型为 '${result.provider.name}'（已保存，下次启动继续生效）。`);
           } catch (error) {
             io.error(error instanceof Error ? error.message : String(error));
           }

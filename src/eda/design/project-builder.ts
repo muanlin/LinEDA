@@ -398,8 +398,8 @@ export function resolveNonOverlappingSchAttrs(
   obstaclesByPage: ReadonlyMap<string, readonly BoundingBox2D[]>
 ): readonly SchAttrItemForAvoidance[] {
   const estimateBox = (x: number, y: number, text: string, align: string): BoundingBox2D => {
-    const w = Math.max(14, Math.min(130, text.length * 5.2));
-    const h = 9;
+    const w = Math.max(12, Math.min(180, text.length * 5.2));
+    const h = 10;
     if (align.startsWith("LEFT")) {
       return { minX: x, maxX: x + w, minY: y - h / 2, maxY: y + h / 2 };
     }
@@ -432,8 +432,18 @@ export function resolveNonOverlappingSchAttrs(
     [-30, 14],
     [30, -14],
     [-30, -14],
+    [42, 0],
+    [-42, 0],
+    [42, 14],
+    [-42, 14],
+    [42, -14],
+    [-42, -14],
     [0, 36],
-    [0, -36]
+    [0, -36],
+    [18, 26],
+    [-18, 26],
+    [18, -26],
+    [-18, -26]
   ];
 
   for (const item of items) {
@@ -450,7 +460,7 @@ export function resolveNonOverlappingSchAttrs(
       const box = estimateBox(cx, cy, item.value, item.align);
       let hits = 0;
       for (const p of placed) {
-        if (overlaps(box, p)) hits += 2;
+        if (overlaps(box, p)) hits += 100;
       }
       for (const o of obs) {
         if (overlaps(box, o)) hits += 1;

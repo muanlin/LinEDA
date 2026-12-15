@@ -166,4 +166,4 @@ plugins:
   - id: cli-tui
     config:
       productName: "LinEDA"
-      productVersion: "1.2.6"
+      productVersion: "1.2.7"
