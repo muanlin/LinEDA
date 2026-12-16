@@ -10,6 +10,7 @@ import {
   type ChatMessage,
   type ModelCatalogEntry,
   type ModelProvider,
+  type ModelProviderConfig,
   type ModelRequest,
   type ModelResponse,
   type ModelStreamEvent,
@@ -17,6 +18,8 @@ import {
   type ModelToolSpec,
   type ModelUsage,
   type PluginContext,
+  type ProviderModelConfig,
+  type ProviderSummary,
   type ToolCall
 } from "lincode/sdk";
 import {
@@ -383,7 +386,27 @@ function routeStopped(messages: ModelRequest["messages"]): string | undefined {
       if (isRecord(result) && isRecord(result["outcome"]) &&
           result["outcome"]["code"] === "convergence-stop" && result["ok"] === false) {
         if (message.toolName === "eda_design_plan" || result["stage"] === "netlist") {
-          return [result["outcome"]["summary"], result["outcome"]["nextStep"]].filter(Boolean).join("\n") || "预检未收敛，停止自动操作。";
+          const reason = isRecord(result["convergence"]) && typeof result["convergence"]["reason"] === "string"
+            ? result["convergence"]["reason"]
+            : "";
+          const rawErrors = Array.isArray(result["errors"]) ? result["errors"] : [];
+          const details = rawErrors
+            .filter((item): item is Record<string, unknown> => isRecord(item))
+            .slice(0, 5)
+            .map((issue, idx) => {
+              const code = typeof issue["code"] === "string" ? `[${issue["code"]}] ` : "";
+              const msg = typeof issue["message"] === "string" ? issue["message"] : "";
+              const hint = typeof issue["fixHint"] === "string" ? `（建议：${issue["fixHint"]}）` : "";
+              return `${idx + 1}. ${code}${msg}${hint}`;
+            })
+            .filter(Boolean);
+          const summary = typeof result["outcome"]["summary"] === "string" ? result["outcome"]["summary"] : "";
+          const lines = [
+            `预检未收敛，已暂停自动重试${reason ? `（${reason}）` : ""}。`,
+            ...(details.length ? ["当前剩余问题：", ...details] : summary ? [summary] : []),
+            "你可以直接回复「继续修复」或给出具体修改要求，模型将基于当前草稿继续调用工具修正。"
+          ];
+          return lines.join("\n");
         }
         const route = isRecord(result["route"]) ? result["route"] : result;
         const nets = route["unroutedNets"];
@@ -399,7 +422,7 @@ function routeStopped(messages: ModelRequest["messages"]): string | undefined {
           detail,
           ...(Array.isArray(route["warnings"]) ? route["warnings"].filter((w) => typeof w === "string").slice(0, 3) : []),
           typeof result["next"] === "string" ? result["next"] : "",
-          "请在客户端复核保存状态、飞线和 DRC，当前不能确认制造交付。"
+          "你可以直接回复「手动调整布局/补线」让模型读取精确坐标后通过 eda_pcb_transaction 手动移动器件或补全剩余走线；也可在客户端复核保存状态、飞线和 DRC，当前不能确认制造交付。"
         ].filter(Boolean))].join("\n");
       }
     } catch {
@@ -409,11 +432,33 @@ function routeStopped(messages: ModelRequest["messages"]): string | undefined {
   return undefined;
 }
 
-// 仅缩减发往模型的工具定义。宿主仍负责工具注册、权限和实际执行。
+const CORE_LAZY_TOOLS = new Set<string>([
+  "eda_tool_search",
+  "discover_tools",
+  "read_tool_output",
+  "update_plan",
+  "question",
+  "read_file",
+  "list_files",
+  "eda_workflow_stage",
+  "eda_design_rules",
+  "eda_decision_log",
+  "eda_research",
+  "web_search",
+  "eda_lib_search",
+  "eda_lib_resolve",
+  "eda_design_plan",
+  "eda_project_build",
+  "eda_route_design",
+  "eda_verify_all"
+]);
+
+// 仅缩减发往模型的工具定义（按需懒加载：首轮仅注入核心工具，其余经 eda_tool_search / discover_tools 检索后再加载）。
+// 宿主仍负责工具注册、权限和实际执行。
 function toolsForRequest(request: ModelRequest, compact: boolean): readonly ModelToolSpec[] {
   const tools = request.tools ?? [];
-  if (!compact || !tools.some((t) => t.name === "discover_tools") ||
-      !tools.some((t) => t.name === "eda_design_plan")) return tools;
+  const hasSearchTool = tools.some((t) => t.name === "eda_tool_search" || t.name === "discover_tools");
+  if (!compact || !hasSearchTool || !tools.some((t) => t.name === "eda_design_plan")) return tools;
   const requested = new Set<string>();
   const turn = request.messages.slice(Math.max(0, request.messages.findLastIndex((m) => m.role === "user")));
   for (const message of turn) {
@@ -421,17 +466,21 @@ function toolsForRequest(request: ModelRequest, compact: boolean): readonly Mode
       for (const tool of tools) if (message.content.includes(tool.name)) requested.add(tool.name);
     }
     for (const call of message.toolCalls ?? []) requested.add(call.name);
-    if (message.role === "tool" && message.toolName === "discover_tools") {
+    if (message.role === "tool" && (message.toolName === "discover_tools" || message.toolName === "eda_tool_search")) {
       try {
-        const matches: unknown = JSON.parse(message.content);
-        if (Array.isArray(matches)) for (const item of matches) {
+        const parsed: unknown = JSON.parse(message.content);
+        const items = Array.isArray(parsed)
+          ? parsed
+          : isRecord(parsed) && Array.isArray(parsed["tools"])
+            ? parsed["tools"]
+            : [];
+        for (const item of items) {
           if (isRecord(item) && typeof item["name"] === "string") requested.add(item["name"]);
         }
       } catch { /* 截断时仍可用精确名称再次发现 */ }
     }
   }
-  return tools.filter(({ name }) => requested.has(name) ||
-    !/^(?:session_|eda_cli_(?!doctor$)|eda_pcb_(?:stackup|fanout|rules|autoroute|import_exchange|auto_layout)$|eda_sch_|eda_lib_cbb$|eda_skill_check$|(?:spawn|list|cancel)_subagent|run_subagents_parallel$|(?:export|convert)_document$)/.test(name));
+  return tools.filter(({ name }) => CORE_LAZY_TOOLS.has(name) || requested.has(name));
 }
 
 function serializeTools(tools: readonly ModelToolSpec[]): Array<Record<string, unknown>> {
@@ -1131,9 +1180,72 @@ export default definePlugin({
       active: model === activeModel
     });
     const providers = new Map<string, BailianModelProvider>([[activeModel, initialProvider]]);
+    const maskApiKey = (raw: string): string | undefined => {
+      const trimmed = raw.trim();
+      if (!trimmed) return undefined;
+      if (trimmed.length <= 8) return `${trimmed.slice(0, 2)}****`;
+      return `${trimmed.slice(0, 4)}****${trimmed.slice(-4)}`;
+    };
+    const providerModels = (): ProviderModelConfig[] => models.map((model) => ({
+      id: model,
+      displayName: `${config.providerLabel}:${model}`,
+      description: `百炼模型 ID ${model}`,
+      contextWindow: config.contextWindow,
+      maxOutputTokens: config.maxOutputTokens,
+      defaultMaxTokens: config.defaultMaxTokens,
+      thinking: config.enableThinking ? "enabled" : "disabled"
+    }));
+    const bailianProviderConfig = (): ModelProviderConfig => ({
+      id: "bailian",
+      displayName: config.providerLabel,
+      api: "openai-completions",
+      baseUrl: providerConfig.baseUrl,
+      apiKeyEnv: config.apiKeyEnvName,
+      thinkingStyle: "toggle",
+      builtin: true,
+      timeoutMs: config.timeoutMs,
+      temperature: config.temperature,
+      defaultMaxTokens: config.defaultMaxTokens,
+      maxCalls: config.maxCalls,
+      models: providerModels()
+    });
+    const bailianProviderSummary = (): ProviderSummary => {
+      const base = bailianProviderConfig();
+      const maskedApiKey = maskApiKey(apiKey);
+      return {
+        ...base,
+        hasApiKey: Boolean(maskedApiKey),
+        maskedApiKey,
+        apiKeySource: maskedApiKey ? "env" : "missing",
+        active: true,
+        activeModelId: activeModel
+      };
+    };
     const switcher: ModelSwitcherService = {
       getCurrentModel: () => provider,
       listEntries: () => models.map(entryFor),
+      listProviders: () => [bailianProviderSummary()],
+      getProvider: (providerId) => providerId.trim().toLowerCase() === "bailian" ? bailianProviderConfig() : undefined,
+      upsertProvider: () => {
+        throw new Error("LinEDA 百炼模型配置为固定预设，不支持动态新增或修改提供商");
+      },
+      deleteProvider: () => false,
+      resetProvider: (providerId) => providerId.trim().toLowerCase() === "bailian" ? bailianProviderSummary() : undefined,
+      discoverModels: async () => models.map((id) => ({
+        id,
+        name: `${config.providerLabel}:${id}`,
+        contextWindow: config.contextWindow,
+        maxOutputTokens: config.maxOutputTokens
+      })),
+      adoptProviderModels: (providerId) => {
+        if (providerId.trim().toLowerCase() !== "bailian") throw new Error(`未知模型提供商 '${providerId}'`);
+        return bailianProviderSummary();
+      },
+      getActiveSelection: () => ({
+        providerId: "bailian",
+        modelId: activeModel,
+        thinkingLevel: provider.thinkingLevel
+      }),
       switchModel(target) {
         const query = target.trim().toLowerCase();
         const isReset = query === "initial";

@@ -521,8 +521,8 @@ describe("autoWire 密集连接器引脚列不产生异网短路", () => {
             { number: "1", name: "S1", x: 35, y: -55 }
           ]
         },
-        { ref: "R2", value: "5.1k", symbol: "R", footprint: "R0603" },
-        { ref: "R3", value: "5.1k", symbol: "R", footprint: "R0603" }
+        { ref: "R2", value: "5.1k", symbol: "RES", footprint: "R0603" },
+        { ref: "R3", value: "5.1k", symbol: "RES", footprint: "R0603" }
       ],
       nets: {
         VBUS: ["J1.A4B9", "J1.B4A9"],

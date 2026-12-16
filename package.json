@@ -1,6 +1,6 @@
 {
   "name": "lineda",
-  "version": "1.2.7",
+  "version": "1.2.8",
   "license": "MIT",
   "author": "muanlin",
   "homepage": "https://github.com/muanlin/LinEDA#readme",
@@ -85,6 +85,11 @@
       "lineda-source": "./src/eda/plugins/jlc-skill.ts",
       "default": "./dist/src/eda/plugins/jlc-skill.js"
     },
+    "./eda/plugins/tool-search": {
+      "types": "./dist/src/eda/plugins/tool-search.d.ts",
+      "lineda-source": "./src/eda/plugins/tool-search.ts",
+      "default": "./dist/src/eda/plugins/tool-search.js"
+    },
     "./tui/plugins/logo": {
       "types": "./dist/src/tui/plugins/logo.d.ts",
       "lineda-source": "./src/tui/plugins/logo.ts",
@@ -107,7 +112,7 @@
     "permissionTier": "workspace-write"
   },
   "dependencies": {
-    "lincode": "file:deps/lincode-1.5.1-discovery-local.tgz"
+    "lincode": "file:deps/lincode-1.6.0.tgz"
   },
   "files": [
     "dist",

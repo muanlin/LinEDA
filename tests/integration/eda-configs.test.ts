@@ -57,12 +57,12 @@ interface ConfigExpectation {
 }
 
 const EXPECTATIONS: readonly ConfigExpectation[] = [
-  { file: "eda-mock-tui.yaml", edaPlugins: 7, hasWebPanel: false, mode: "build", permission: "auto-safe" },
-  { file: "eda-web.yaml", edaPlugins: 8, hasWebPanel: true, mode: "build", permission: "auto-safe", sessionDir: ".lineda/sessions" },
-  { file: "eda-deepseek-tui.yaml", edaPlugins: 7, hasWebPanel: false, mode: "build", permission: "auto-safe", sessionDir: ".lineda/sessions" },
-  { file: "eda-deepseek-web.yaml", edaPlugins: 8, hasWebPanel: true, mode: "build", permission: "auto-safe", sessionDir: ".lineda/sessions" },
-  { file: "eda-bailian-pro-tui.yaml", edaPlugins: 7, hasWebPanel: false, mode: "build", permission: "auto-safe", sessionDir: ".lineda/sessions" },
-  { file: "eda-bailian-pro-web.yaml", edaPlugins: 8, hasWebPanel: true, mode: "build", permission: "auto-safe", sessionDir: ".lineda/sessions" },
+  { file: "eda-mock-tui.yaml", edaPlugins: 8, hasWebPanel: false, mode: "build", permission: "auto-safe" },
+  { file: "eda-web.yaml", edaPlugins: 9, hasWebPanel: true, mode: "build", permission: "auto-safe", sessionDir: ".lineda/sessions" },
+  { file: "eda-deepseek-tui.yaml", edaPlugins: 8, hasWebPanel: false, mode: "build", permission: "auto-safe", sessionDir: ".lineda/sessions" },
+  { file: "eda-deepseek-web.yaml", edaPlugins: 9, hasWebPanel: true, mode: "build", permission: "auto-safe", sessionDir: ".lineda/sessions" },
+  { file: "eda-bailian-pro-tui.yaml", edaPlugins: 8, hasWebPanel: false, mode: "build", permission: "auto-safe", sessionDir: ".lineda/sessions" },
+  { file: "eda-bailian-pro-web.yaml", edaPlugins: 9, hasWebPanel: true, mode: "build", permission: "auto-safe", sessionDir: ".lineda/sessions" },
   { file: "eda-benchmark.yaml", edaPlugins: 6, hasWebPanel: false, mode: "build", permission: "allow-all", sessionDir: ".lineda/benchmark-sessions" }
 ];
 
@@ -70,7 +70,7 @@ function ensureDistBuilt(): void {
   const entries = [
     "eda/plugins/eprj3", "eda/plugins/verify", "eda/plugins/cli", "eda/plugins/library",
     "eda/plugins/manufacture", "eda/plugins/workflow", "eda/plugins/web-panel",
-    "eda/plugins/jlc-skill", "eda/contracts/eda", "tui/plugins/logo", "plugins/model-bailian"
+    "eda/plugins/jlc-skill", "eda/plugins/tool-search", "eda/contracts/eda", "tui/plugins/logo", "plugins/model-bailian"
   ];
   const stale = entries.some((rel) => {
     const distFile = resolve(APP_ROOT, "dist/src", `${rel}.js`);
@@ -232,7 +232,7 @@ for (const expectation of EXPECTATIONS) {
         assert.ok(model, "百炼配置缺少 model-bailian");
         const modelConfig = model.config as Record<string, unknown>;
         const profile = expectation.file.includes("bailian-pro") ? "pro" : "flash";
-        assert.deepEqual(modelConfig, profile === "pro" ? { profile, enableThinking: false, temperature: 0.3, compactTools: true, reasoningEffort: "low" } : { profile });
+        assert.deepEqual(modelConfig, profile === "pro" ? { profile, enableThinking: false, temperature: 0.3, compactTools: true, reasoningEffort: "low" } : { profile, compactTools: true });
         assert.equal(model.packageName, "lineda");
         assert.equal(model.subpath, "./plugins/model-bailian");
       }
@@ -476,7 +476,7 @@ for (const expectation of EXPECTATIONS) {
       const pcb = await stageTool.execute({ stage: "pcb" });
       assert.ok(typeof pcb === "string");
       assert.match((JSON.parse(pcb) as { guidance: string }).guidance, /铺铜创建成功不等于网络已连通/);
-      assert.match((JSON.parse(pcb) as { guidance: string }).guidance, /不得清空整板走线/);
+      assert.match((JSON.parse(pcb) as { guidance: string }).guidance, /不要盲目清空整板走线/);
 
       const rulesTool = runtime.getService(ToolRegistryKey).get("eda_design_rules");
       assert.ok(rulesTool);
@@ -490,19 +490,19 @@ for (const expectation of EXPECTATIONS) {
       if (expectation.file.includes("bailian-pro")) {
         assert.ok(hasDeepSeekOverlay, "Pro profile 应注入专用决策提示");
         const compaction = runtime.getService(CompactionServiceKey);
-        const history = Array.from({ length: 7 }, () => ({
+        const history = Array.from({ length: 16 }, () => ({
           role: "user" as const,
-          content: "x".repeat(68_000)
+          content: "x".repeat(120_000)
         }));
         const pressure = compaction.evaluatePressure(history, "cfg-pressure");
-        assert.equal(pressure.maxContextTokens, 262_144);
-        assert.ok(pressure.needsCompaction, "Pro profile 应在约 39K tokens 触发压缩");
+        assert.equal(pressure.maxContextTokens, 500_000);
+        assert.ok(pressure.needsCompaction, "上下文达到 500k 的 80%（400k tokens）时应触发压缩");
         const compactionConfig = appConfig.plugins.find((plugin) => plugin.id === "compaction-basic")?.config as
           | Record<string, unknown>
           | undefined;
         const loop = appConfig.plugins.find((plugin) => plugin.id === "agent-loop")?.config as Record<string, unknown>;
         assert.equal(loop["budgetRunwaySteps"], 16);
-        assert.equal(compactionConfig?.["thresholdRatio"], 0.15);
+        assert.equal(compactionConfig?.["thresholdRatio"], 0.8);
         assert.equal(compactionConfig?.["preserveRecentGroups"], 3);
       } else {
         assert.equal(hasDeepSeekOverlay, false, "其他模型 profile 不应注入 V4 Pro 专用提示");

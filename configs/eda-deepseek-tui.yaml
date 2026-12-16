@@ -5,6 +5,7 @@ plugins:
     subpath: ./plugins/model-bailian
     config:
       profile: "flash"
+      compactTools: true
   - id: storage-jsonl
     config:
       dir: ".lineda/sessions"
@@ -27,6 +28,7 @@ plugins:
       additionalReadOnlyTools:
         - "read_tool_output"
         - "discover_tools"
+        - "eda_tool_search"
         - "eda_project_inspect"
         - "eda_geometry_query"
         - "eda_project_plan"
@@ -105,6 +107,9 @@ plugins:
   - id: eda-manufacture
     packageName: lineda
     subpath: ./eda/plugins/manufacture
+  - id: eda-tool-search
+    packageName: lineda
+    subpath: ./eda/plugins/tool-search
   - id: tool-web
   - id: eda-workflow
     packageName: lineda
@@ -116,12 +121,12 @@ plugins:
     config:
       maxMessages: 1000
       maxToolOutputChars: 16000
-      maxTotalChars: 2400000
+      maxTotalChars: 2000000
   - id: compaction-basic
     config:
-      maxContextTokens: 1000000
-      thresholdRatio: 0.75
-      preserveRecentGroups: 12
+      maxContextTokens: 500000
+      thresholdRatio: 0.8
+      preserveRecentGroups: 6
       maxUncompactedMessages: 0
   - id: task-plan
   - id: trajectory
@@ -159,4 +164,4 @@ plugins:
   - id: cli-tui
     config:
       productName: "LinEDA"
-      productVersion: "1.2.7"
+      productVersion: "1.2.8"

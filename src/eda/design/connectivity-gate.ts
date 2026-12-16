@@ -216,8 +216,8 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
           code: "PRE010", severity: "error", sheet, ref: comp.ref, pin: p.number,
           message: `引脚 '${endpoint}'（${p.name}）未出现在设计网表中，也未声明为 NC`,
           fixHint: isTwoPinPassive
-            ? `补充两端无源器件 '${comp.ref}' 引脚 '${endpoint}' 的目标网络（两端阻容/电感不得单脚标 NC 悬空；若电路不需要该器件请从 components 中移除）`
-            : `补充该引脚的目标网络，或核对器件资料后将有意悬空的脚按引脚编号加入该器件 ncPins（如 components[].ncPins: ["${p.number}"]，也支持顶层 ncPins: {"${comp.ref}":["${p.number}"]}；必须用编号，不能用引脚名）`
+            ? `补充两端无源器件 '${comp.ref}' 引脚 '${endpoint}' 的目标网络（两端阻容/电感不得单脚标 NC 悬空；若电路不需要该器件请用 patch.removeComponents: ["${comp.ref}"] 移除）`
+            : `补充该引脚的目标网络，或核对器件资料后将有意悬空的脚按引脚编号加入该器件 ncPins（如 components[].ncPins: ["${p.number}"]，也支持顶层 ncPins: {"${comp.ref}":["${p.number}"]}；若电路不需要 '${comp.ref}' 请用 patch.removeComponents: ["${comp.ref}"] 移除）`
         });
       }
       pinByKey.set(endpoint, entry);
@@ -316,7 +316,7 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
         errors.push({
           code: "PRE019", severity: "error", ref, pin: pin.number, fieldPath: "ncPins",
           message: `两端无源器件 '${ref}' 的引脚 '${ref}.${pin.number}' 被声明为 NC 悬空`,
-          fixHint: `两端阻容/电感不应单脚悬空：请从 '${ref}.ncPins' 移除 '${pin.number}' 并补全其目标网络；若电路不需要 '${ref}' 请直接从 components 中移除。`
+          fixHint: `两端阻容/电感不应单脚悬空：请从 '${ref}.ncPins' 移除 '${pin.number}' 并补全其目标网络；若电路不需要 '${ref}' 请用 patch.removeComponents: ["${ref}"] 移除。`
         });
       }
     }
@@ -673,9 +673,23 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
     if (distance !== undefined && distance <= constraint.maxDistanceMil) continue;
     const label = constraint.pin ? constraint.ref + "." + constraint.pin + " → " + constraint.nearRef + "." + constraint.nearPin :
       constraint.ref + " 与 " + constraint.nearRef;
-    errors.push({ code: "PRE009", severity: "error", ref: constraint.ref,
-      message: label + " 实测 " + (distance === undefined ? "缺少落点或焊盘" : roundCoord(distance, 2) + " mil") + "，要求 ≤ " + constraint.maxDistanceMil + " mil",
-      fixHint: "调整器件落点或旋转角，再预检关键焊盘距离" });
+    const placeA = placements.get(constraint.ref);
+    const placeB = placements.get(constraint.nearRef);
+    const posSummary = [
+      placeA ? `${constraint.ref}=(${roundCoord(placeA.xMil, 1)}, ${roundCoord(placeA.yMil, 1)}, ${placeA.angle ?? 0}°)` : undefined,
+      placeB ? `${constraint.nearRef}=(${roundCoord(placeB.xMil, 1)}, ${roundCoord(placeB.yMil, 1)}, ${placeB.angle ?? 0}°)` : undefined,
+      constraint.pin && a ? `焊盘 ${constraint.ref}.${constraint.pin}=(${roundCoord(a.xMil, 1)}, ${roundCoord(a.yMil, 1)})` : undefined,
+      constraint.nearPin && b ? `焊盘 ${constraint.nearRef}.${constraint.nearPin}=(${roundCoord(b.xMil, 1)}, ${roundCoord(b.yMil, 1)})` : undefined
+    ].filter(Boolean).join("，");
+    errors.push({
+      code: "PRE009",
+      severity: "error",
+      ref: constraint.ref,
+      fieldPath: "pcb.place",
+      ...(a ? { coord: { x: roundCoord(a.xMil, 1), y: roundCoord(a.yMil, 1), unit: "pcb_mil" as const } } : {}),
+      message: label + " 实测 " + (distance === undefined ? "缺少落点或焊盘" : roundCoord(distance, 2) + " mil") + "，要求 ≤ " + constraint.maxDistanceMil + " mil" + (posSummary ? `（${posSummary}）` : ""),
+      fixHint: `可用 patch.pcb.place 局部手动锁定 '${constraint.ref}' 到 '${constraint.nearRef}' 附近（如 [{ ref: "${constraint.ref}", xMil, yMil, angle, locked: true }]，其余器件仍由 autoPlace 自动排布；或调整该项 proximity 上限）`
+    });
   }
   const accesses = spec.pcb?.edgeAccess ?? [];
   if (spec.batteryCharging) {

@@ -636,13 +636,14 @@ export function runErcAndLint(
             fixHint: "带旗标/端口的导线不应重复开启可见 NET 标签，请隐藏导线标签或省略导线 net 属性"
           });
         }
+        const align = typeof netAttr.body["align"] === "string" ? netAttr.body["align"] : "CENTER_MIDDLE";
         visibleLabels.push({
           owner: `WIRE:${rec.id}`,
           text: val,
           kind: "wire_net",
           x: ax,
           y: ay,
-          ...estimateLabelBox(ax, ay, val, "CENTER_MIDDLE")
+          ...estimateLabelBox(ax, ay, val, align)
         });
       }
 

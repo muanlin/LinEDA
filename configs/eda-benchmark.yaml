@@ -1,11 +1,10 @@
 # 由 scripts/sync-configs.mjs 生成，请编辑源文件后运行 npm run configs:sync。
 plugins:
-  - id: model-deepseek
+  - id: model-manager
     config:
-      model: "deepseek-flash"
-      thinking: "low"
-      timeoutMs: 120000
-      defaultMaxTokens: 16384
+      providerId: "deepseek"
+      modelId: "deepseek-flash"
+      thinkingLevel: "low"
   - id: storage-jsonl
     config:
       dir: ".lineda/benchmark-sessions"
@@ -18,6 +17,7 @@ plugins:
       additionalReadOnlyTools:
         - "read_tool_output"
         - "discover_tools"
+        - "eda_tool_search"
         - "eda_project_inspect"
         - "eda_geometry_query"
         - "eda_project_plan"

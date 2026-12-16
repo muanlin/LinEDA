@@ -167,16 +167,16 @@ function parseCustomPads(raw: unknown, ctx: string): readonly DesignPadSpec[] | 
 }
 
 /**
- * 解析电子元件标称值简写（如 `5.1k`、`4k7`、`100nF`、`10u`、`1M`、`470R`），返回 SI 基本单位数值。
+ * 解析电子元件标称值简写（如 `5.1k`、`4k7`、`100nF`、`10u`、`1M`、`470R`、`5.1kΩ 0603`），返回 SI 基本单位数值。
  * 无法解析时返回 `undefined`。
  */
 export function parseEngineeringValue(raw: string): number | undefined {
-  const cleaned = raw.trim().replace(/(Ω|ohm|ohms|f|h|v|a)$/i, "").trim();
   const suffixScale: Readonly<Record<string, number>> = {
     p: 1e-12,
     n: 1e-9,
     u: 1e-6,
     µ: 1e-6,
+    μ: 1e-6,
     m: 1e-3,
     r: 1,
     k: 1e3,
@@ -184,25 +184,46 @@ export function parseEngineeringValue(raw: string): number | undefined {
     G: 1e9
   };
 
-  // 欧式简写，例如 4k7 / 5R1 / 2M2 / 100n
-  const infixMatch = /^(\d+)([pnuµmRrKkMG])(\d+)$/.exec(cleaned);
-  if (infixMatch) {
-    const intPart = infixMatch[1]!;
-    const unitKey = infixMatch[2]!;
-    const fracPart = infixMatch[3]!;
-    const scale = suffixScale[unitKey] ?? suffixScale[unitKey.toLowerCase()];
-    if (scale === undefined) return undefined;
-    return Number(`${intPart}.${fracPart}`) * scale;
-  }
+  const parseToken = (token: string, requireUnitOrPrefix: boolean): number | undefined => {
+    const hasUnit = /(Ω|ohm|ohms|f|h|v|a)$/i.test(token);
+    const cleaned = token.replace(/(Ω|ohm|ohms|f|h|v|a)$/i, "").trim();
 
-  const stdMatch = /^(\d+(?:\.\d+)?)([pnuµmRrKkMG])?$/.exec(cleaned);
-  if (stdMatch) {
-    const num = Number(stdMatch[1]!);
-    const unitKey = stdMatch[2];
-    if (!unitKey) return Number.isFinite(num) ? num : undefined;
-    const scale = suffixScale[unitKey] ?? suffixScale[unitKey.toLowerCase()];
-    if (scale === undefined) return undefined;
-    return num * scale;
+    // 欧式简写，例如 4k7 / 5R1 / 2M2 / 100n
+    const infixMatch = /^(\d+)([pnuµμmRrKkMG])(\d+)$/.exec(cleaned);
+    if (infixMatch) {
+      const intPart = infixMatch[1]!;
+      const unitKey = infixMatch[2]!;
+      const fracPart = infixMatch[3]!;
+      const scale = suffixScale[unitKey] ?? suffixScale[unitKey.toLowerCase()];
+      if (scale === undefined) return undefined;
+      return Number(`${intPart}.${fracPart}`) * scale;
+    }
+
+    const stdMatch = /^(\d+(?:\.\d+)?)([pnuµμmRrKkMG])?$/.exec(cleaned);
+    if (stdMatch) {
+      const num = Number(stdMatch[1]!);
+      const unitKey = stdMatch[2];
+      if (!unitKey) {
+        if (requireUnitOrPrefix && !hasUnit) return undefined;
+        return Number.isFinite(num) ? num : undefined;
+      }
+      const scale = suffixScale[unitKey] ?? suffixScale[unitKey.toLowerCase()];
+      if (scale === undefined) return undefined;
+      return num * scale;
+    }
+    return undefined;
+  };
+
+  const trimmed = raw.trim();
+  const direct = parseToken(trimmed, false);
+  if (direct !== undefined) return direct;
+
+  // 允许标称值后附带封装/精度/耐压等附加说明（如 "5.1kΩ 0603"、"100nF 16V X7R 0603"、"100 Ω 0603"），
+  // 但首段必须带显式单位或量级前缀，避免把裸封装码（如 "0603 5.1kΩ"）误解析为阻值。
+  const normalized = trimmed.replace(/^(\d+(?:\.\d+)?)\s*(Ω|ohm|ohms|[pnuµμmRrKkMG](?:Ω|ohm|ohms|F|H|V|A)?)(?=\s|$)/i, "$1$2");
+  const firstToken = normalized.split(/\s+/)[0];
+  if (firstToken && firstToken !== trimmed) {
+    return parseToken(firstToken, true);
   }
   return undefined;
 }
@@ -422,9 +443,10 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
     }
     groupTitles = titles.map((title: string) => title.trim());
   }
-  const schPlaceInput = schRaw["place"] === undefined && autoPlaceGroups ? [] : schRaw["place"];
+  const autoWire = typeof schRaw["autoWire"] === "boolean" ? schRaw["autoWire"] : undefined;
+  const schPlaceInput = schRaw["place"] === undefined && (autoPlaceGroups || autoWire === true) ? [] : schRaw["place"];
   if (!Array.isArray(schPlaceInput)) {
-    throw new Error("design.sch.place 必须是数组");
+    throw new Error("design.sch.place 必须是数组（若需自动排版，请设置 sch.autoWire: true 或提供 sch.autoPlaceGroups）");
   }
   const schPlace: DesignSchPlaceSpec[] = schPlaceInput.map((item, idx) => {
     const ctx = `design.sch.place[${idx}]`;
@@ -441,8 +463,6 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
       ...(isMirror !== undefined ? { isMirror } : {})
     };
   });
-
-  const autoWire = typeof schRaw["autoWire"] === "boolean" ? schRaw["autoWire"] : undefined;
 
   let schWires: DesignSchWireSpec[] = [];
   if (schRaw["wires"] === undefined) {

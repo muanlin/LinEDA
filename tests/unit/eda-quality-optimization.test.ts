@@ -2064,4 +2064,505 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
     const oy = Math.min(des.y + 5, val.y + 5) - Math.max(des.y - 5, val.y - 5);
     assert.ok(!(ox > 0 && oy > 0), `R10 位号与阻值不应重叠: des=(${des.x},${des.y}), val=(${val.x},${val.y})`);
   });
+
+  it("prepareRouteTracks 吸附同层同网 0.01 mil 微错位端点为精确共点（首次写入与增量补线）", () => {
+    const emptyBoard = {
+      pcbName: "SnapTest",
+      relPath: "pcb/SnapTest.epcb2",
+      warnings: [],
+      components: [],
+      tracks: [],
+      vias: [],
+      hasBottomLayerComponents: false
+    };
+    // 复现 ENV / VLOAD / VBUS 的 0.01 mil 正交端点微错位
+    const prepared = prepareRouteTracks(emptyBoard, [
+      { net: "ENV", layerId: 1, startX: 897.87, startY: 848.03, endX: 897.87, endY: 931.55, widthMil: 8 },
+      { net: "ENV", layerId: 1, startX: 897.87, startY: 931.54, endX: 1008.97, endY: 931.54, widthMil: 8 },
+      { net: "VLOAD", layerId: 1, startX: 1007.06, startY: 374.39, endX: 1125.41, endY: 374.39, widthMil: 16 },
+      { net: "VLOAD", layerId: 1, startX: 1125.41, startY: 374.38, endX: 1125.41, endY: 493.79, widthMil: 16 },
+      { net: "VBUS", layerId: 1, startX: 874.27, startY: 190.09, endX: 874.27, endY: 280, widthMil: 20 },
+      { net: "VBUS", layerId: 1, startX: 874.26, startY: 280, endX: 1031.23, endY: 280, widthMil: 20 }
+    ], []);
+    const envVert = prepared.find((t) => t.net === "ENV" && t.startX === t.endX);
+    const vloadVert = prepared.find((t) => t.net === "VLOAD" && t.startX === t.endX);
+    const vbusHoriz = prepared.find((t) => t.net === "VBUS" && t.startY === t.endY);
+    assert.equal(envVert?.endY, 931.54, "ENV 竖直线终点应精确吸附到水平线 y=931.54");
+    assert.equal(vloadVert?.startY, 374.39, "VLOAD 竖直线起点应精确吸附到水平线 y=374.39");
+    assert.equal(vbusHoriz?.startX, 874.27, "VBUS 水平线起点应精确吸附到竖直线 x=874.27");
+
+    // 增量补线：已落盘的水平线在 board.tracks 中，新补竖直线应吸附到已落盘坐标
+    const boardWithExisting = {
+      ...emptyBoard,
+      tracks: [
+        {
+          recordId: "t1",
+          netName: "ENV",
+          layerId: 1,
+          width: asPcbMil(8),
+          start: pcbPoint(897.87, 931.54),
+          end: pcbPoint(1008.97, 931.54),
+          locked: false
+        }
+      ]
+    };
+    const gapFixed = prepareRouteTracks(boardWithExisting, [
+      { net: "ENV", layerId: 1, startX: 897.87, startY: 848.03, endX: 897.87, endY: 931.55, widthMil: 8 }
+    ], []);
+    assert.equal(gapFixed[0]?.endY, 931.54, "增量补线端点应精确吸附到已落盘走线");
+  });
+
+  it("eda_design_plan 支持 patch.removeComponents 移除未连网冗余器件并清理引用", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "lineda-patch-rm-"));
+    const runtime = await startEdaTestRuntime(workDir, [
+      { id: "mode-manager", config: { defaultMode: "build" } },
+      { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false } },
+      { id: "tools", config: {} }
+    ], [
+      { plugin: edaEprj3Plugin, config: { rootDir: workDir } }
+    ]);
+    try {
+      const executor = runtime.getService(ToolExecutorKey);
+      const firstRaw = await executor.execute({
+        id: "plan-1",
+        name: "eda_design_plan",
+        rawArguments: JSON.stringify({
+          design: {
+            projectName: "RemoveCompPatchTest",
+            board: { widthMm: 30, heightMm: 20, layers: 2 },
+            components: [
+              { ref: "R1", value: "10k", symbol: "RES", footprint: "R0603" },
+              { ref: "R2", value: "10k", symbol: "RES", footprint: "R0603" },
+              { ref: "D2", value: "1N5819WS", symbol: "DIODE", footprint: "SOD-123" },
+              { ref: "R13", value: "1k", symbol: "RES", footprint: "R0603" }
+            ],
+            nets: {
+              VBUS: ["R1.1", "R2.1"],
+              GND: ["R1.2", "R2.2"]
+            },
+            sch: { autoWire: true, autoPlaceGroups: [["R1", "R2", "D2", "R13"]] },
+            pcb: { autoPlace: true }
+          }
+        })
+      });
+      const first = JSON.parse(firstRaw.output) as { ok: boolean; draftId?: string; errors: { ref?: string; code: string }[] };
+      assert.equal(first.ok, false);
+      assert.ok(first.draftId);
+      assert.ok(first.errors.some((e) => e.code === "PRE010" && e.ref === "D2"));
+      assert.ok(first.errors.some((e) => e.code === "PRE010" && e.ref === "R13"));
+
+      const secondRaw = await executor.execute({
+        id: "plan-2",
+        name: "eda_design_plan",
+        rawArguments: JSON.stringify({
+          draftId: first.draftId,
+          patch: { removeComponents: ["D2", "R13"] }
+        })
+      });
+      const second = JSON.parse(secondRaw.output) as { ok: boolean; planId?: string; errors: unknown[] };
+      assert.equal(second.ok, true, JSON.stringify(second.errors));
+      assert.ok(second.planId);
+
+      // 连续 3 次相同错误触发 convergence-stop 后，计数应重置，用户下一轮指令再次调用不会被永久锁死
+      const conflictDesign = {
+        projectName: "ResetAttemptTest",
+        board: { widthMm: 30, heightMm: 20, layers: 2 },
+        components: [
+          { ref: "R1", value: "10k", symbol: "RES", footprint: "R0603" },
+          { ref: "R2", value: "10k", symbol: "RES", footprint: "R0603" }
+        ],
+        nets: { VBUS: ["R1.1", "R2.1"], CHRG: ["R1.1"], GND: ["R1.2", "R2.2"] },
+        sch: { autoWire: true, autoPlaceGroups: [["R1", "R2"]] },
+        pcb: { autoPlace: true }
+      };
+      let stoppedOnce = false;
+      for (let i = 0; i < 3; i += 1) {
+        const res = JSON.parse((await executor.execute({
+          id: `rep-${i}`, name: "eda_design_plan", rawArguments: JSON.stringify({ design: conflictDesign })
+        })).output) as { outcome?: { code?: string }; convergence?: { stop?: boolean } };
+        if (i === 2) stoppedOnce = res.outcome?.code === "convergence-stop" && res.convergence?.stop === true;
+      }
+      assert.equal(stoppedOnce, true, "连续 3 次相同错误应触发 convergence-stop");
+      // 下一轮用户指令触发第 4 次预检：计数已重置，不应立刻再次 convergence-stop
+      const afterReset = JSON.parse((await executor.execute({
+        id: "rep-after-reset", name: "eda_design_plan", rawArguments: JSON.stringify({ design: conflictDesign })
+      })).output) as { outcome?: { code?: string }; convergence?: { stop?: boolean } };
+      assert.notEqual(afterReset.outcome?.code, "convergence-stop", "收敛停止后计数应重置，不应锁死后续用户修复指令");
+    } finally {
+      await runtime.shutdown();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("autoPlaceSchematic 将 7 分区 27 器件原理图紧凑排入单页 P1 且所有分区框在 A4 安全区内", () => {
+    const groups = [
+      ["USBC1", "R11", "R12", "C5"],
+      ["U2", "R9", "R10", "LED2", "C6"],
+      ["CN1", "Q1", "R7", "R8", "C1"],
+      ["U1", "C2"],
+      ["R1", "R2", "C4", "R3", "C3"],
+      ["R4", "R5", "C7"],
+      ["Q2", "R6", "LED1"]
+    ];
+    const spec: DesignSpec = {
+      projectName: "SevenGroupSinglePageTest",
+      board: { widthMm: 50, heightMm: 35, layers: 2 },
+      components: groups.flat().map((ref) => ({
+        ref,
+        value: ref,
+        symbol: "RES",
+        footprint: "R0603",
+        ...(ref === "USBC1" ? { customPins: Array.from({ length: 16 }, (_, i) => ({ number: String(i + 1), name: `P${i}`, x: i < 12 ? -35 : 35, y: 55 - (i % 12) * 10, rotation: i < 12 ? 180 : 0, length: 10 })) } : {}),
+        ...(ref === "U1" ? { customPins: Array.from({ length: 14 }, (_, i) => ({ number: String(i + 1), name: `P${i}`, x: i < 7 ? -60 : 60, y: 30 - (i % 7) * 10, rotation: i < 7 ? 180 : 0, length: 10 })) } : {}),
+        ...(ref === "U2" ? { customPins: Array.from({ length: 9 }, (_, i) => ({ number: String(i + 1), name: `P${i}`, x: i < 4 ? -60 : 60, y: 10 - (i % 5) * 10, rotation: i < 4 ? 180 : 0, length: 10 })) } : {})
+      })),
+      nets: { VBUS: ["USBC1.1", "U2.1"], GND: ["USBC1.2", "U2.2", "U1.1"] },
+      sch: {
+        place: [],
+        wires: [],
+        autoWire: true,
+        autoPlaceGroups: groups,
+        groupTitles: ["USB-C输入", "TP4056充电", "电池与高边开关", "TLC556主控", "通道1慢速包络", "通道2快速PWM", "LED驱动"]
+      },
+      pcb: { autoPlace: false, place: [] }
+    };
+    const mat = materializeDesignSpec(spec);
+    assert.deepEqual(mat.sheets, ["P1"], `7 分区 27 器件应排入单页 P1，实际 sheets=${JSON.stringify(mat.sheets)}`);
+    assert.equal(mat.sch.groups?.length, 7);
+    for (const box of mat.sch.groups ?? []) {
+      assert.ok(box.x >= 40 && box.x + box.width <= 1130 && box.y >= 210 && box.y + box.height <= 790,
+        `分区框越界或截断: ${JSON.stringify(box)}`);
+    }
+  });
+
+  it("PRE009 报错附带精确坐标，且 patch.pcb.place 按 ref 增量合并不覆盖已有锁位并支持手动解决 PRE009", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "lineda-manual-place-"));
+    const runtime = await startEdaTestRuntime(workDir, [
+      { id: "mode-manager", config: { defaultMode: "build" } },
+      { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false } },
+      { id: "tools", config: {} }
+    ], [
+      { plugin: edaEprj3Plugin, config: { rootDir: workDir } }
+    ]);
+    try {
+      const executor = runtime.getService(ToolExecutorKey);
+
+      const design = {
+        projectName: "ManualPlaceTest",
+        board: { widthMm: 50, heightMm: 35, layers: 2 },
+        components: [
+          { ref: "R1", value: "10k", symbol: "RES", footprint: "R0603" },
+          { ref: "C1", value: "100nF", symbol: "CAP", footprint: "C0603" },
+          { ref: "R2", value: "10k", symbol: "RES", footprint: "R0603" }
+        ],
+        nets: {
+          VBUS: ["R1.1", "C1.1", "R2.1"],
+          GND: ["R1.2", "C1.2", "R2.2"]
+        },
+        sch: { autoWire: true, autoPlaceGroups: [["R1", "C1", "R2"]] },
+        pcb: {
+          autoPlace: {
+            proximity: [{ ref: "C1", pin: "1", nearRef: "R1", nearPin: "1", maxDistanceMil: 250 }]
+          },
+          place: [
+            { ref: "R1", xMil: 400, yMil: 600, angle: 0, locked: true },
+            { ref: "C1", xMil: 1200, yMil: 600, angle: 0, locked: true }
+          ]
+        }
+      };
+
+      const first = JSON.parse((await executor.execute({
+        id: "pre009-1",
+        name: "eda_design_plan",
+        rawArguments: JSON.stringify({ design })
+      })).output) as {
+        ok: boolean;
+        draftId?: string;
+        errors?: Array<{ code: string; message: string; fixHint?: string }>;
+        outcome?: { nextStep?: string };
+      };
+      assert.equal(first.ok, false);
+      assert.ok(first.draftId);
+      const pre009 = first.errors?.find((e) => e.code === "PRE009");
+      assert.ok(pre009, `应触发 PRE009，实际=${JSON.stringify(first.errors)}`);
+      assert.match(pre009.message, /C1=\(1200, 600, 0°\).*R1=\(400, 600, 0°\)/, "PRE009 应包含当前器件精确坐标");
+      assert.match(pre009.message, /焊盘 C1\.1=.*R1\.1=/, "PRE009 应包含目标焊盘精确坐标");
+      assert.match(pre009.fixHint ?? "", /patch\.pcb\.place.*locked:\s*true/, "PRE009 应提示局部锁定坐标的修法");
+
+      // 第 2 次提交相同未改动的 patch，应给出重复错误提醒
+      const second = JSON.parse((await executor.execute({
+        id: "pre009-repeat",
+        name: "eda_design_plan",
+        rawArguments: JSON.stringify({
+          draftId: first.draftId,
+          patch: { pcb: { place: [{ ref: "C1", xMil: 1200, yMil: 600, angle: 0, locked: true }] } }
+        })
+      })).output) as { ok: boolean; draftId?: string; outcome?: { nextStep?: string } };
+      assert.equal(second.ok, false);
+      assert.match(second.outcome?.nextStep ?? "", /无效重复提交|与上一轮完全相同/, "第 2 次重复错误应明确警告不要重复发相同 patch");
+
+      // 仅传 C1 的新坐标，验证按 ref 增量合并：保留 R1 原锁位，更新 C1 到 R1 附近，自动排布 R2，PRE009 通过
+      const fixed = JSON.parse((await executor.execute({
+        id: "pre009-fix",
+        name: "eda_design_plan",
+        rawArguments: JSON.stringify({
+          draftId: second.draftId,
+          patch: { pcb: { place: [{ ref: "C1", xMil: 400, yMil: 740, angle: 0, locked: true }] } },
+          includeGeometry: true
+        })
+      })).output) as {
+        ok: boolean;
+        planId?: string;
+        resolvedPads?: Record<string, Record<string, { xMil: number; yMil: number }>>;
+      };
+      assert.equal(fixed.ok, true, `手动局部锁位 C1 后应通过预检: ${JSON.stringify(fixed)}`);
+      assert.ok(fixed.planId);
+      // R1 原锁位未被覆盖，C1 在新位置，R2 也被自动排布
+      assert.ok(fixed.resolvedPads?.["R1"]?.["1"] && fixed.resolvedPads?.["C1"]?.["1"] && fixed.resolvedPads?.["R2"]?.["1"]);
+      assert.ok(Math.abs((fixed.resolvedPads!["R1"]!["1"]!.yMil) - 600) < 50, "R1 原锁位应保留");
+      assert.ok(Math.abs((fixed.resolvedPads!["C1"]!["1"]!.yMil) - 740) < 50, "C1 应位于手动锁定的 yMil=740 附近");
+    } finally {
+      await runtime.shutdown();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("parseEngineeringValue 兼容封装后缀，且 sch.autoWire:true 省略 autoPlaceGroups/place 或 patch.sch.place=null 仍自动排版", async () => {
+    assert.equal(parseEngineeringValue("5.1kΩ 0603"), 5100);
+    assert.equal(parseEngineeringValue("100 Ω 0603"), 100);
+    assert.ok(Math.abs((parseEngineeringValue("100nF 16V X7R 0603") ?? 0) - 1e-7) < 1e-12);
+    assert.equal(parseEngineeringValue("4k7 1%"), 4700);
+    assert.equal(parseEngineeringValue("0603 5.1kΩ"), undefined);
+
+    const workDir = await mkdtemp(join(tmpdir(), "lineda-autowire-nogroup-"));
+    const runtime = await startEdaTestRuntime(workDir, [
+      { id: "mode-manager", config: { defaultMode: "build" } },
+      { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false } },
+      { id: "tools", config: {} }
+    ], [
+      { plugin: edaEprj3Plugin, config: { rootDir: workDir } }
+    ]);
+    try {
+      const executor = runtime.getService(ToolExecutorKey);
+      const baseDesign = {
+        projectName: "AutoWireNoGroupsTest",
+        board: { widthMm: 35, heightMm: 25, layers: 2 },
+        components: [
+          { ref: "R1", value: "5.1kΩ 0603", symbol: "RES", footprint: "R0603" },
+          { ref: "R2", value: "5.1kΩ 0603", symbol: "RES", footprint: "R0603" }
+        ],
+        nets: { VBUS: ["R1.1", "R2.1"], GND: ["R1.2", "R2.2"] },
+        sch: { autoWire: true },
+        pcb: { autoPlace: true }
+      };
+      const direct = JSON.parse((await executor.execute({
+        id: "no-groups-1",
+        name: "eda_design_plan",
+        rawArguments: JSON.stringify({ design: baseDesign })
+      })).output) as { ok: boolean; resolvedComponentCount?: number; planId?: string };
+      assert.equal(direct.ok, true, `省略 autoPlaceGroups 和 sch.place 时应自动排版并通过预检: ${JSON.stringify(direct)}`);
+      assert.equal(direct.resolvedComponentCount, 2);
+      assert.ok(direct.planId);
+
+      // 先制造一个失败 draft，再用 patch.sch.place = null 重置排版并同时修复错误
+      const broken = JSON.parse((await executor.execute({
+        id: "no-groups-broken",
+        name: "eda_design_plan",
+        rawArguments: JSON.stringify({
+          design: { ...baseDesign, nets: { VBUS: ["R1.1"], GND: ["R1.2", "R2.2"] } }
+        })
+      })).output) as { ok: boolean; draftId?: string };
+      assert.equal(broken.ok, false);
+      assert.ok(broken.draftId);
+      const resetRes = JSON.parse((await executor.execute({
+        id: "no-groups-reset",
+        name: "eda_design_plan",
+        rawArguments: JSON.stringify({
+          draftId: broken.draftId,
+          patch: { nets: { VBUS: ["R1.1", "R2.1"] }, sch: { autoWire: true, place: null } }
+        })
+      })).output) as { ok: boolean; resolvedComponentCount?: number; planId?: string };
+      assert.equal(resetRes.ok, true, `patch.sch.place=null 应重置排版而非报错: ${JSON.stringify(resetRes)}`);
+      assert.equal(resetRes.resolvedComponentCount, 2);
+    } finally {
+      await runtime.shutdown();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("autoPlaceSchematic 在 31 器件 5 分区紧凑单页排版时绝不侵入 A4 标题栏禁区（x >= 460, y <= 195）", () => {
+    const groups = [
+      ["USBC1", "R1", "R2", "C1", "C2"],
+      ["U1", "R3", "R4", "LED2", "C3", "C4", "C5"],
+      ["CN1", "Q1", "R5", "R6"],
+      ["U2", "R7", "R8", "R9", "R10", "R11", "C6", "C7", "C8", "C9"],
+      ["R12", "R13", "Q2", "R14", "LED1"]
+    ];
+    const spec: DesignSpec = {
+      projectName: "ThirtyOnePartA4TitleBlockGuard",
+      board: { widthMm: 55, heightMm: 40, layers: 2 },
+      components: groups.flat().map((ref) => ({
+        ref,
+        value: ref,
+        symbol: "RES",
+        footprint: "R0603",
+        ...(ref === "USBC1" ? { customPins: Array.from({ length: 16 }, (_, i) => ({ number: String(i + 1), name: `P${i}`, x: i < 12 ? -35 : 35, y: 55 - (i % 12) * 10, rotation: i < 12 ? 180 : 0, length: 10 })) } : {}),
+        ...(ref === "U2" ? { customPins: Array.from({ length: 14 }, (_, i) => ({ number: String(i + 1), name: `P${i}`, x: i < 7 ? -60 : 60, y: 30 - (i % 7) * 10, rotation: i < 7 ? 180 : 0, length: 10 })) } : {}),
+        ...(ref === "U1" ? { customPins: Array.from({ length: 9 }, (_, i) => ({ number: String(i + 1), name: `P${i}`, x: i < 4 ? -60 : 60, y: 10 - (i % 5) * 10, rotation: i < 4 ? 180 : 0, length: 10 })) } : {})
+      })),
+      nets: { VBUS: ["USBC1.1", "U1.1"], GND: ["USBC1.2", "U1.2", "U2.1"] },
+      sch: {
+        place: [],
+        wires: [],
+        autoWire: true,
+        autoPlaceGroups: groups,
+        groupTitles: ["Type-C 输入", "TP4056 充电", "电池与高边开关", "TLC556 双通道定时", "LED 驱动"]
+      },
+      pcb: { autoPlace: false, place: [] }
+    };
+    const mat = materializeDesignSpec(spec);
+    assert.deepEqual(mat.sheets, ["P1"], "31 器件 5 分区应完整排入单页 P1");
+    for (const item of mat.sch.place) {
+      assert.ok(!(item.x >= 445 && item.y <= 205), `器件 ${item.ref} (${item.x}, ${item.y}) 不得侵入 A4 标题栏禁区`);
+      assert.ok(item.x >= 45 && item.x <= 1120 && item.y >= 50 && item.y <= 780, `器件 ${item.ref} 应在 A4 安全内框内`);
+    }
+    const boxes = mat.sch.groups ?? [];
+    assert.equal(boxes.length, 5);
+    for (const box of boxes) {
+      assert.ok(box.x >= 45 && box.x + box.width <= 1125 && box.y >= 45 && box.y + box.height <= 780,
+        `分区框 '${box.title}' 应严守 A4 安全内框不触边: ${JSON.stringify(box)}`);
+      assert.ok(!(box.x + box.width > 450 && box.y < 205), `分区框 '${box.title}' (${JSON.stringify(box)}) 不得侵入 A4 标题栏禁区`);
+    }
+    // 验证所有 GND 旗标符号均被对应分区框完整包住，绝不穿框
+    for (const flag of mat.sch.flags ?? []) {
+      if (flag.kind !== "ground") continue;
+      const host = boxes.find((b) => flag.x >= b.x && flag.x <= b.x + b.width && flag.y >= b.y && flag.y <= b.y + b.height);
+      assert.ok(host, `GND 旗标 (${flag.x}, ${flag.y}) 应位于所属分区框内`);
+      assert.ok(flag.y - 20 >= host.y, `GND 符号底部 (${flag.y - 20}) 不得穿出分区框底边 (${host.y})`);
+    }
+    // 顶行相邻主分区框应等高对齐
+    const typeCBox = boxes.find((b) => b.title === "Type-C 输入");
+    const tpBox = boxes.find((b) => b.title === "TP4056 充电");
+    assert.ok(typeCBox && tpBox);
+    assert.equal(typeCBox.height, tpBox.height, `顶行相邻分区框应等高对齐: Type-C=${typeCBox.height}, TP4056=${tpBox.height}`);
+  });
+
+  it("高 marginMil(120 mil) 下侧插电源接口(Type-C / PH-2P)仍严格贴近板边（<= 25 mil）", () => {
+    const spec: DesignSpec = {
+      projectName: "EdgeFlushPowerConnTest",
+      board: { widthMm: 50, heightMm: 35, layers: 2 },
+      components: [
+        {
+          ref: "USBC1",
+          value: "TYPE-C-31-M-12",
+          symbol: "TYPE-C-31-M-12",
+          footprint: "USB-C-SMD_TYPE-C-31-M-12",
+          footprintBBox: { minX: -180, maxX: 180, minY: -145, maxY: 145 },
+          customPads: [
+            { number: "A4B9", x: -40, y: 120, width: 20, height: 40, layerId: 1 },
+            { number: "B1A12", x: 40, y: 120, width: 20, height: 40, layerId: 1 }
+          ]
+        },
+        {
+          ref: "CN1",
+          value: "PH-2P",
+          symbol: "PH-2P",
+          footprint: "CONN-SMD_2P-P2.00_PH-2P",
+          footprintBBox: { minX: -155, maxX: 155, minY: -120, maxY: 120 },
+          customPads: [
+            { number: "1", x: -40, y: -90, width: 35, height: 50, layerId: 1 },
+            { number: "2", x: 40, y: -90, width: 35, height: 50, layerId: 1 }
+          ]
+        },
+        { ref: "R1", value: "10k", symbol: "RES", footprint: "R0603" }
+      ],
+      nets: { VBUS: ["USBC1.A4B9", "CN1.1", "R1.1"], GND: ["USBC1.B1A12", "CN1.2", "R1.2"] },
+      sch: { autoWire: true, place: [], wires: [], autoPlaceGroups: [["USBC1", "CN1", "R1"]] },
+      pcb: { autoPlace: { marginMil: 120, clearanceMil: 30 }, place: [] }
+    };
+    const placed = autoPlacePcb(spec);
+    const byRef = new Map((placed.pcb?.place ?? []).map((p) => [p.ref, p]));
+    const usbc = byRef.get("USBC1");
+    const cn1 = byRef.get("CN1");
+    assert.ok(usbc && cn1);
+    // 封装外框左沿应贴近左板边（<= 30 mil ≈ 0.75 mm），不再被 120 mil 的 SMD marginMil 推向板内
+    const usbcHalfX = ((usbc.angle ?? 0) % 180 === 0) ? 180 : 145;
+    const cn1HalfX = ((cn1.angle ?? 0) % 180 === 0) ? 155 : 120;
+    assert.ok(usbc.xMil - usbcHalfX <= 30, `USBC1 左沿应贴近板边 <= 30 mil，实际=${usbc.xMil - usbcHalfX}`);
+    assert.ok(cn1.xMil - cn1HalfX <= 30, `CN1 左沿应贴近板边 <= 30 mil，实际=${cn1.xMil - cn1HalfX}`);
+  });
+
+  it("PRE010 返回缺失引脚同器件连接与电源/地网现状，且重复无改动 patch 显式标注 noOpPatch", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "lineda-noop-pre010-"));
+    const runtime = await startEdaTestRuntime(workDir, [
+      { id: "mode-manager", config: { defaultMode: "build" } },
+      { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false } },
+      { id: "tools", config: {} }
+    ], [
+      { plugin: edaEprj3Plugin, config: { rootDir: workDir } }
+    ]);
+    try {
+      const executor = runtime.getService(ToolExecutorKey);
+      const design = {
+        projectName: "NoOpPre010Test",
+        board: { widthMm: 35, heightMm: 25, layers: 2 },
+        components: [
+          { ref: "R1", value: "10k", symbol: "RES", footprint: "R0603" },
+          { ref: "R7", value: "10k", symbol: "RES", footprint: "R0603" }
+        ],
+        nets: {
+          VLOAD: ["R1.1"],
+          ENV1: ["R1.2", "R7.1"]
+        },
+        sch: { autoWire: true, autoPlaceGroups: [["R1", "R7"]] },
+        pcb: { autoPlace: true }
+      };
+      const first = JSON.parse((await executor.execute({
+        id: "noop-1",
+        name: "eda_design_plan",
+        rawArguments: JSON.stringify({ design })
+      })).output) as {
+        ok: boolean;
+        draftId?: string;
+        pre010Context?: {
+          missingPins: string[];
+          siblingConnections: Record<string, string[]>;
+          existingPowerAndGroundNets: Record<string, string[]>;
+        };
+      };
+      assert.equal(first.ok, false);
+      assert.ok(first.draftId);
+      assert.deepEqual(first.pre010Context?.missingPins, ["R7.2"]);
+      assert.deepEqual(first.pre010Context?.siblingConnections["R7"], ["R7.1→ENV1"]);
+      assert.deepEqual(first.pre010Context?.existingPowerAndGroundNets["VLOAD"], ["R1.1"]);
+
+      // 提交与当前草稿完全一致的无改动 patch，必须标出 noOpPatch 并给出明确警告
+      const noOp = JSON.parse((await executor.execute({
+        id: "noop-2",
+        name: "eda_design_plan",
+        rawArguments: JSON.stringify({
+          draftId: first.draftId,
+          patch: { nets: { VLOAD: ["R1.1"], ENV1: ["R1.2", "R7.1"] } }
+        })
+      })).output) as { ok: boolean; draftId?: string; noOpPatch?: boolean; outcome?: { nextStep?: string } };
+      assert.equal(noOp.ok, false);
+      assert.equal(noOp.noOpPatch, true);
+      assert.match(noOp.outcome?.nextStep ?? "", /无效重复提交.*R7\.2/);
+
+      // 把 R7.2 加入 VLOAD 后一次通过
+      const fixed = JSON.parse((await executor.execute({
+        id: "noop-3",
+        name: "eda_design_plan",
+        rawArguments: JSON.stringify({
+          draftId: noOp.draftId,
+          patch: { nets: { VLOAD: ["R1.1", "R7.2"] } }
+        })
+      })).output) as { ok: boolean; planId?: string };
+      assert.equal(fixed.ok, true, JSON.stringify(fixed));
+      assert.ok(fixed.planId);
+    } finally {
+      await runtime.shutdown();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1045,17 +1045,24 @@ export function autoPlacePcb(
         const boxCenterOffsetX = (box.minX + box.maxX) / 2;
         const boxCenterOffsetY = (box.minY + box.maxY) / 2;
 
-        // 已识别的侧插口沿插拔轴靠近板边，仍保留显式边距及封装安全余量。
-        const left = mouth && role === "input_conn" ? boardMinX + minMargin : usableMinX;
-        const right = mouth && role === "output_conn" ? boardMaxX - minMargin : usableMaxX;
-        const edgeBand = Math.min(40, usableW * 0.08);
+        // 侧插电源/通信接口（Type-C / PH / XH / JST 等）严格贴近目标板边（16 mil ≈ 0.4 mm），
+        // 其余通用板边端子最多缩进 40 mil，不受高 SMD marginMil（如 120 mil）向内推离影响，同时兼顾通孔焊盘出线空间。
+        const isFlushSideConn =
+          mouth !== undefined ||
+          /usb|type[-_ ]?c|\bph[-_ ]?\d|\bxh[-_ ]?\d|jst|wafer/i.test(
+            [comp.device, comp.symbol, comp.footprint, comp.value].join(" ")
+          );
+        const connEdgeMargin = 16;
+        const left = isFlushSideConn && role === "input_conn" ? boardMinX + connEdgeMargin : usableMinX;
+        const right = isFlushSideConn && role === "output_conn" ? boardMaxX - connEdgeMargin : usableMaxX;
+        const edgeBand = isFlushSideConn ? 12 : Math.min(40, usableW * 0.08);
         const minCx =
           role === "output_conn"
-            ? Math.max(usableMinX + halfW, usableMaxX - halfW - edgeBand)
+            ? Math.max(left + halfW, right - halfW - edgeBand)
             : left + halfW;
         const maxCx =
           role === "input_conn"
-            ? Math.min(usableMaxX - halfW, usableMinX + halfW + edgeBand)
+            ? Math.min(right - halfW, left + halfW + edgeBand)
             : right - halfW;
         const minCy = usableMinY + halfH;
         const maxCy = usableMaxY - halfH;
@@ -1123,10 +1130,15 @@ export function autoPlacePcb(
             const halfH = box.height / 2;
             const offX = (box.minX + box.maxX) / 2;
             const offY = (box.minY + box.maxY) / 2;
-            const eLeft = mouth !== undefined && edge === "left" ? boardMinX + minMargin : usableMinX;
-            const eRight = mouth !== undefined && edge === "right" ? boardMaxX - minMargin : usableMaxX;
-            const eBottom = mouth !== undefined && edge === "bottom" ? boardMinY + minMargin : usableMinY;
-            const eTop = mouth !== undefined && edge === "top" ? boardMaxY - minMargin : usableMaxY;
+            const altFlushSide =
+              mouth !== undefined ||
+              /usb|type[-_ ]?c|\bph[-_ ]?\d|\bxh[-_ ]?\d|jst|wafer/i.test(
+                [comp.device, comp.symbol, comp.footprint, comp.value].join(" ")
+              );
+            const eLeft = altFlushSide && edge === "left" ? boardMinX + 16 : usableMinX;
+            const eRight = altFlushSide && edge === "right" ? boardMaxX - 16 : usableMaxX;
+            const eBottom = altFlushSide && edge === "bottom" ? boardMinY + 16 : usableMinY;
+            const eTop = altFlushSide && edge === "top" ? boardMaxY - 16 : usableMaxY;
             const horizontalEdge = edge === "bottom" || edge === "top";
             const start = horizontalEdge ? eLeft + halfW : eBottom + halfH;
             const end = horizontalEdge ? eRight - halfW : eTop - halfH;

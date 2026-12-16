@@ -30,7 +30,7 @@ const CONTROL_PULL_NET_RE = /^(fb|en|rt|ss|comp|pg|p_?good|rst|reset|cc1|cc2|sda
 const SNAP_EPS = 0.5;
 // 原理图单位为 10 mil。超过约两列元件时用同名标签，按实际折线路径计长。
 const MAX_SIGNAL_DIRECT_SPAN = 240;
-const MAX_POWER_LOCAL_BUS_SPAN = 110;
+const MAX_POWER_LOCAL_BUS_SPAN = 260;
 const MAX_POWER_LOCAL_BUS_Y_DIFF = 25;
 /** 水平引脚正前方需要保持畅通的出线走廊长度（240 mil） */
 const PIN_CORRIDOR_AHEAD = 24;
@@ -1432,13 +1432,134 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
   }
 
   lastAutoWireUnresolvedPins = unresolved;
+
+  // 布线与放旗标完成后，按实际元件/导线/电源地旗标联合包围盒微调分区框，杜绝 GND 符号或导线穿框，
+  // 同时严格守卫 A4 内框安全边距（45..1125 × 45..780）与右下角标题栏禁区（x >= 450, y <= 200）。
+  let fittedGroups = spec.sch.groups;
+  if (spec.sch.groups?.length && spec.sch.autoPlaceGroups?.length) {
+    const placeByRef = new Map(orientedPlaces.map((p) => [p.ref, p]));
+    const compByRefLocal = new Map(spec.components.map((c) => [c.ref, c]));
+    const pad = 10;
+    const boxes = spec.sch.groups.map((b) => ({ ...b }));
+    const groupRefsByBox = boxes.map((box) => {
+      const matched = new Set<string>();
+      for (const p of orientedPlaces) {
+        if ((p.sheet ?? defaultSheet) !== box.sheet) continue;
+        if (p.x >= box.x - 5 && p.x <= box.x + box.width + 5 && p.y >= box.y - 5 && p.y <= box.y + box.height + 5) {
+          matched.add(p.ref);
+        }
+      }
+      return matched;
+    });
+
+    for (let bi = 0; bi < boxes.length; bi += 1) {
+      const box = boxes[bi]!;
+      const refs = groupRefsByBox[bi]!;
+      if (!refs.size) continue;
+      let reqMinX = box.x;
+      let reqMaxX = box.x + box.width;
+      let reqMinY = box.y;
+      let reqMaxY = box.y + box.height;
+
+      // 1) 元件引脚包围盒
+      const pinPoints = new Set<string>();
+      for (const ref of refs) {
+        const p = placeByRef.get(ref);
+        const c = compByRefLocal.get(ref);
+        if (!p || !c) continue;
+        const origin = sheetPoint(p.x, p.y);
+        for (const pin of resolveSymbolPins(c.symbol, c.customPins)) {
+          const pt = symbolPinToSheet(origin, sheetPoint(pin.x, pin.y), p.rotation ?? 0, p.isMirror === true);
+          pinPoints.add(`${Math.round(pt.x)},${Math.round(pt.y)}`);
+          reqMinX = Math.min(reqMinX, pt.x - pad);
+          reqMaxX = Math.max(reqMaxX, pt.x + pad);
+          reqMinY = Math.min(reqMinY, pt.y - pad);
+          reqMaxY = Math.max(reqMaxY, pt.y + pad);
+        }
+      }
+
+      // 2) 归属该分区的导线与电源/地旗标（含 GND 符号向下 22 单位、Power 旗标向上 22 单位）
+      const groupWireEndpoints = new Set<string>(pinPoints);
+      for (let pass = 0; pass < 2; pass += 1) {
+        for (const w of wires) {
+          if ((w.sheet ?? defaultSheet) !== box.sheet || w.points.length < 2) continue;
+          const touches = w.points.some(([wx, wy]) => groupWireEndpoints.has(`${Math.round(wx)},${Math.round(wy)}`));
+          if (!touches) continue;
+          // 跳过跨分区长导线
+          const allNear = w.points.every(
+            ([wx, wy]) => wx >= box.x - 60 && wx <= box.x + box.width + 60 && wy >= box.y - 60 && wy <= box.y + box.height + 60
+          );
+          if (!allNear) continue;
+          for (const [wx, wy] of w.points) {
+            groupWireEndpoints.add(`${Math.round(wx)},${Math.round(wy)}`);
+            reqMinX = Math.min(reqMinX, wx - 8);
+            reqMaxX = Math.max(reqMaxX, wx + 8);
+            reqMinY = Math.min(reqMinY, wy - 8);
+            reqMaxY = Math.max(reqMaxY, wy + 8);
+          }
+        }
+      }
+      for (const f of flags) {
+        if ((f.sheet ?? defaultSheet) !== box.sheet) continue;
+        if (!groupWireEndpoints.has(`${Math.round(f.x)},${Math.round(f.y)}`)) continue;
+        if (f.kind === "ground") {
+          reqMinX = Math.min(reqMinX, f.x - 16);
+          reqMaxX = Math.max(reqMaxX, f.x + 16);
+          reqMinY = Math.min(reqMinY, f.y - 28);
+        } else if (f.kind === "power") {
+          reqMinX = Math.min(reqMinX, f.x - 18);
+          reqMaxX = Math.max(reqMaxX, f.x + 18);
+          reqMaxY = Math.max(reqMaxY, f.y + 26);
+        } else if (f.kind === "port") {
+          const textW = Math.min(80, Math.max(24, f.net.length * 5.0 + 10));
+          if (f.rotation === 180) reqMinX = Math.min(reqMinX, f.x - textW);
+          else reqMaxX = Math.max(reqMaxX, f.x + textW);
+          reqMinY = Math.min(reqMinY, f.y - 12);
+          reqMaxY = Math.max(reqMaxY, f.y + 14);
+        }
+      }
+
+      // 3) 限制在 A4 安全内框内，且绝不侵入右下角标题栏（x >= 450, y <= 200）或压到相邻分区框
+      let minX = Math.max(40, Math.floor(reqMinX / 5) * 5);
+      let maxX = Math.min(1125, Math.ceil(reqMaxX / 5) * 5);
+      let minY = Math.max(40, Math.floor(reqMinY / 5) * 5);
+      let maxY = Math.min(782, Math.ceil(reqMaxY / 5) * 5);
+      if (maxX > 450) minY = Math.max(minY, 205);
+      if (minY < 205) maxX = Math.min(maxX, 445);
+
+      for (let oi = 0; oi < boxes.length; oi += 1) {
+        if (oi === bi) continue;
+        const other = boxes[oi]!;
+        if (other.sheet !== box.sheet) continue;
+        const oMaxX = other.x + other.width;
+        const oMaxY = other.y + other.height;
+        const overlapY = Math.min(maxY, oMaxY) - Math.max(minY, other.y) > 0;
+        const overlapX = Math.min(maxX, oMaxX) - Math.max(minX, other.x) > 0;
+        if (overlapY && oMaxX <= box.x && minX < oMaxX + 5) minX = Math.min(box.x, oMaxX + 5);
+        if (overlapY && other.x >= box.x + box.width && maxX > other.x - 5) maxX = Math.max(box.x + box.width, other.x - 5);
+        if (overlapX && oMaxY <= box.y && minY < oMaxY + 5) minY = Math.min(box.y, oMaxY + 5);
+        if (overlapX && other.y >= box.y + box.height && maxY > other.y - 5) maxY = Math.max(box.y + box.height, other.y - 5);
+      }
+
+      boxes[bi] = {
+        ...box,
+        x: minX,
+        y: minY,
+        width: Math.max(box.width, maxX - minX),
+        height: Math.max(box.height, maxY - minY)
+      };
+    }
+    fittedGroups = boxes;
+  }
+
   return {
     ...spec,
     sch: {
       ...spec.sch,
       place: orientedPlaces,
       wires,
-      flags
+      flags,
+      ...(fittedGroups ? { groups: fittedGroups } : {})
     }
   };
 }
@@ -1450,8 +1571,10 @@ export function getLastAutoWireUnresolvedPins(): readonly string[] {
 
 /** 以真实引脚范围预留引线空间。优先整组排版，仅超出空白页容量的组才拆分。单位为 10 mil。 */
 export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
-  if (!spec.sch.autoPlaceGroups) return spec;
-  const groups = spec.sch.autoPlaceGroups.map((refs) => [...refs]);
+  const placedInit = new Set(spec.sch.place.map((item) => item.ref));
+  const hasUnplaced = spec.components.some((c) => !placedInit.has(c.ref));
+  if (!spec.sch.autoPlaceGroups && !(spec.sch.autoWire === true && hasUnplaced)) return spec;
+  const groups = (spec.sch.autoPlaceGroups ?? []).map((refs) => [...refs]);
   const place = [...spec.sch.place];
   const placed = new Set(place.map((item) => item.ref));
   const grouped = new Set(groups.flat());
@@ -1484,7 +1607,7 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
     const width = 25 + 45 + Math.min(92, net.length * 6.5 + 5);
     for (const ref of refs) portSpace.set(ref, Math.max(width, portSpace.get(ref) ?? 0));
   }
-  const runLayout = (singlePageCompact: boolean) => {
+  const runLayout = (singlePageCompact: boolean, allowLeftLower = false) => {
     const sheets = [...(spec.sheets?.length ? spec.sheets : ["P1"])];
     const boxes: DesignSchGroupBoxSpec[] = [];
     const nextPlace = [...place];
@@ -1493,11 +1616,11 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
       const dx = Math.max(0, ...pins.map((pin) => Math.abs(pin.x)));
       const dy = Math.max(0, ...pins.map((pin) => Math.abs(pin.y)));
       if (singlePageCompact) {
-        // 单页内无跨页菱形端口，按真实引脚尺寸紧凑留白，使 20~30 颗元件的中小板完整排入 P1 单页
-        const lead = pins.length >= 6 ? 72 : pins.length >= 3 ? 42 : 34;
-        const minW = pins.length >= 6 ? 140 : pins.length >= 3 ? 110 : 100;
-        const minH = pins.length >= 6 ? 100 : pins.length >= 3 ? 90 : 80;
-        const vPad = pins.length >= 6 ? 28 : 24;
+        // 单页内无跨页菱形端口，按真实引脚尺寸紧凑留白，使 20~32 颗元件的中小板完整排入 P1 单页
+        const lead = pins.length >= 6 ? 70 : pins.length >= 3 ? 40 : 32;
+        const minW = pins.length >= 6 ? 135 : pins.length >= 3 ? 105 : 90;
+        const minH = pins.length >= 6 ? 110 : pins.length >= 3 ? 90 : 80;
+        const vPad = pins.length >= 6 ? 34 : 26;
         return [part.ref, {
           w: Math.max(minW, Math.ceil((dx + lead) / 5) * 10),
           h: Math.max(minH, Math.ceil((dy + vPad) / 5) * 10)
@@ -1519,19 +1642,31 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
       const h = rotated ? size.w : size.h;
       return { sheet: item.sheet ?? sheets[0]!, x: item.x - w / 2, top: item.y + h / 2, w, h };
     });
+    const FRAME_LEFT = 45;
+    const FRAME_RIGHT = 1120;
+    const FRAME_TOP = 780;
+    const UPPER_MIN_Y = 210;
+    const LOWER_LEFT_MAX_X = 445;
+    const LOWER_LEFT_MIN_Y = 50;
+    const BOX_GAP = 10;
+
     const fitIn = (usedAll: readonly Rect[], sheet: string, w: number, h: number): Rect | undefined => {
       const used = usedAll.filter((rect) => rect.sheet === sheet);
-      const xs = [...new Set([40, ...used.map((rect) => rect.x + rect.w + 10)])].sort((a, b) => a - b);
-      const tops = [...new Set([790, ...used.map((rect) => rect.top - rect.h - 10)])].sort((a, b) => b - a);
+      const xs = [...new Set([FRAME_LEFT, ...used.map((rect) => rect.x + rect.w + BOX_GAP)])].sort((a, b) => a - b);
+      const tops = [...new Set([FRAME_TOP, ...used.map((rect) => rect.top - rect.h - BOX_GAP)])].sort((a, b) => b - a);
       for (const top of tops) for (const x of xs) {
-        if (x < 40 || x + w > 1130 || top > 790 || top - h < 210) continue;
-        if (used.every((rect) => x + w + 10 <= rect.x || rect.x + rect.w + 10 <= x ||
-            top - h >= rect.top + 10 || top <= rect.top - rect.h - 10)) return { sheet, x, top, w, h };
+        // A4 右下角标题栏实际禁区为 x >= 460, y <= 195；仅在标准区放不下时允许纯左侧区（x + w <= 445）下探至 y >= 55
+        const minBottom = allowLeftLower && x + w <= LOWER_LEFT_MAX_X ? LOWER_LEFT_MIN_Y : UPPER_MIN_Y;
+        if (x < FRAME_LEFT || x + w > FRAME_RIGHT || top > FRAME_TOP || top - h < minBottom) continue;
+        if (used.every((rect) => x + w + BOX_GAP <= rect.x || rect.x + rect.w + BOX_GAP <= x ||
+            top - h >= rect.top + BOX_GAP || top <= rect.top - rect.h - BOX_GAP)) return { sheet, x, top, w, h };
       }
       return undefined;
     };
     const buildShapes = (refs: readonly string[], header: number): Shape[] => {
       const shapes: Shape[] = [];
+      const maxUsableW = FRAME_RIGHT - FRAME_LEFT;
+      const maxUsableH = allowLeftLower ? FRAME_TOP - LOWER_LEFT_MIN_Y : FRAME_TOP - UPPER_MIN_Y;
       for (let columns = 1; columns <= Math.min(8, refs.length); columns++) {
         const widths: number[] = [];
         const heights: number[] = [];
@@ -1542,8 +1677,8 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
           const size = sizes.get(ref)!;
           const nextW = Math.max(widths[col] ?? 0, size.w);
           const nextH = Math.max(heights[row] ?? 0, size.h);
-          if (widths.reduce((a, b) => a + b, 0) + nextW - (widths[col] ?? 0) > 1090 ||
-              heights.reduce((a, b) => a + b, header) + nextH - (heights[row] ?? 0) > 580) break;
+          if (widths.reduce((a, b) => a + b, 0) + nextW - (widths[col] ?? 0) > maxUsableW ||
+              heights.reduce((a, b) => a + b, header) + nextH - (heights[row] ?? 0) > maxUsableH) break;
           widths[col] = nextW;
           heights[row] = nextH;
           count++;
@@ -1558,7 +1693,7 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
     };
 
     const sequence = [...groups, spec.components.filter((part) => !grouped.has(part.ref)).map((part) => part.ref)];
-    // 单页紧凑模式：对少量功能分区做轻量回溯组合（允许窄高/扁宽灵活拼装），尽量让整板无损排入 P1 单页
+    // 单页紧凑模式：对功能分区做轻量回溯组合（最多 10 组，带搜索上限剪枝），尽量让中小板完整排入 P1 单页
     if (singlePageCompact) {
       const activeGroups = sequence
         .map((group, index) => {
@@ -1569,11 +1704,15 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
           return { refs, title, header, shapes };
         })
         .filter((g) => g.refs.length > 0);
-      if (activeGroups.length <= 6 && activeGroups.every((g) => g.shapes.length > 0)) {
+      if (activeGroups.length <= 10 && activeGroups.every((g) => g.shapes.length > 0)) {
         type Choice = { region: Rect; shape: Shape };
         let bestChoices: Choice[] | undefined;
         let bestMetric = Number.POSITIVE_INFINITY;
+        let visits = 0;
+        const MAX_VISITS = 6000;
         const search = (idx: number, occ: Rect[], chosen: Choice[], areaSum: number) => {
+          if (visits >= MAX_VISITS) return;
+          visits += 1;
           if (idx === activeGroups.length) {
             const maxX = Math.max(...chosen.map((c) => c.region.x + c.region.w));
             const minY = Math.min(...chosen.map((c) => c.region.top - c.region.h));
@@ -1586,6 +1725,7 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
           }
           const g = activeGroups[idx]!;
           for (const shape of g.shapes) {
+            if (visits >= MAX_VISITS) return;
             const region = fitIn(occ, sheets[0]!, shape.w, shape.h);
             if (!region) continue;
             occ.push(region);
@@ -1597,18 +1737,126 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
         };
         search(0, [...baseOccupied], [], 0);
         if (bestChoices) {
+          // Bento-Grid 规整化：同行分区框拉齐高度、满宽/贴齐标题栏右边界按比例分配余量，并将器件在框内居中
+          const polished = bestChoices.map((c) => ({ region: { ...c.region }, shape: c.shape }));
+          const rowBuckets: number[][] = [];
+          const order = polished
+            .map((_, idx) => idx)
+            .sort((a, b) => polished[b]!.region.top - polished[a]!.region.top || polished[a]!.region.x - polished[b]!.region.x);
+          for (const idx of order) {
+            const top = polished[idx]!.region.top;
+            const bucket = rowBuckets.find((b) => Math.abs(polished[b[0]!]!.region.top - top) <= 25);
+            if (bucket) bucket.push(idx);
+            else rowBuckets.push([idx]);
+          }
+          for (const bucket of rowBuckets) {
+            bucket.sort((a, b) => polished[a]!.region.x - polished[b]!.region.x);
+            const rowTop = Math.max(...bucket.map((i) => polished[i]!.region.top));
+            const peerBottoms = [...new Set(bucket.map((i) => polished[i]!.region.top - polished[i]!.region.h))].sort((a, b) => a - b);
+            // 1) 同行等高：向同行更低底边（最大不碰撞高度）拉齐；若下方紧贴的框有向下余量，先轻推下移对齐整行水平分割线
+            for (const i of bucket) {
+              const r = polished[i]!.region;
+              const minBot = r.x + r.w <= LOWER_LEFT_MAX_X ? LOWER_LEFT_MIN_Y : UPPER_MIN_Y;
+              for (const candBottom of peerBottoms) {
+                if (candBottom < minBot || candBottom > r.top - r.h) continue;
+                const blockers = polished
+                  .map((other, oi) => ({ other, oi }))
+                  .filter(({ other, oi }) => {
+                    if (oi === i || bucket.includes(oi)) return false;
+                    const o = other.region;
+                    return !(r.x + r.w + BOX_GAP <= o.x || o.x + o.w + BOX_GAP <= r.x ||
+                      candBottom >= o.top + BOX_GAP || rowTop <= o.top - o.h - BOX_GAP);
+                  });
+                if (blockers.length === 0) {
+                  r.top = rowTop;
+                  r.h = rowTop - candBottom;
+                  break;
+                }
+                // 仅当全部阻挡框均严格在当前框下方、且均可安全下移到 candBottom - BOX_GAP 时，协同下移并拉齐整行底边
+                const canShiftAll = blockers.every(({ other, oi }) => {
+                  const o = other.region;
+                  if (o.top > r.top - r.h) return false;
+                  const nextTop = candBottom - BOX_GAP;
+                  const oMinBot = o.x + o.w <= LOWER_LEFT_MAX_X ? LOWER_LEFT_MIN_Y : UPPER_MIN_Y;
+                  if (nextTop - o.h < oMinBot) return false;
+                  return !polished.some((third, ti) => {
+                    if (ti === oi || ti === i || blockers.some((b) => b.oi === ti)) return false;
+                    const t = third.region;
+                    return !(o.x + o.w + BOX_GAP <= t.x || t.x + t.w + BOX_GAP <= o.x ||
+                      nextTop - o.h >= t.top + BOX_GAP || nextTop <= t.top - t.h - BOX_GAP);
+                  });
+                });
+                if (canShiftAll) {
+                  for (const { other } of blockers) other.region.top = candBottom - BOX_GAP;
+                  r.top = rowTop;
+                  r.h = rowTop - candBottom;
+                  break;
+                }
+              }
+            }
+            // 2) 同行水平齐边（满宽到 FRAME_RIGHT，或在标题栏左侧齐边到 LOWER_LEFT_MAX_X）
+            const firstR = polished[bucket[0]!]!.region;
+            const lastR = polished[bucket[bucket.length - 1]!]!.region;
+            const rowMinY = Math.min(...bucket.map((i) => polished[i]!.region.top - polished[i]!.region.h));
+            const targetRight = rowMinY < UPPER_MIN_Y ? LOWER_LEFT_MAX_X : FRAME_RIGHT;
+            const slack = targetRight - (lastR.x + lastR.w);
+            if (firstR.x === FRAME_LEFT && slack >= 10) {
+              const totalW = bucket.reduce((sum, i) => sum + polished[i]!.region.w, 0);
+              const plannedXs: { x: number; w: number }[] = [];
+              let cursorX = FRAME_LEFT;
+              let remainingSlack = slack;
+              for (let k = 0; k < bucket.length; k += 1) {
+                const origW = polished[bucket[k]!]!.region.w;
+                const extra = k === bucket.length - 1
+                  ? remainingSlack
+                  : Math.floor((slack * origW) / totalW / 5) * 5;
+                remainingSlack -= extra;
+                const newW = origW + extra;
+                plannedXs.push({ x: cursorX, w: newW });
+                cursorX += newW + BOX_GAP;
+              }
+              const rowOk = plannedXs.every((p, k) => {
+                const r = polished[bucket[k]!]!.region;
+                const minBot = p.x + p.w <= LOWER_LEFT_MAX_X ? LOWER_LEFT_MIN_Y : UPPER_MIN_Y;
+                if (r.top - r.h < minBot || p.x + p.w > targetRight) return false;
+                return !polished.some((other, oi) => {
+                  if (bucket.includes(oi)) return false;
+                  const o = other.region;
+                  return !(p.x + p.w + BOX_GAP <= o.x || o.x + o.w + BOX_GAP <= p.x ||
+                    r.top - r.h >= o.top + BOX_GAP || r.top <= o.top - o.h - BOX_GAP);
+                });
+              });
+              if (rowOk) {
+                for (let k = 0; k < bucket.length; k += 1) {
+                  polished[bucket[k]!]!.region.x = plannedXs[k]!.x;
+                  polished[bucket[k]!]!.region.w = plannedXs[k]!.w;
+                }
+              }
+            }
+          }
+
           for (let idx = 0; idx < activeGroups.length; idx += 1) {
             const g = activeGroups[idx]!;
-            const { region, shape } = bestChoices[idx]!;
+            const { region, shape } = polished[idx]!;
             const { sheet, x, top, w, h } = region;
             if (g.title) boxes.push({ sheet, title: g.title, x, y: top - h, width: w, height: h });
-            let left = x;
-            let y = top - g.header;
+            // 将原 shape 器件网格在规整化后的框内居中并略向上/向右偏置，为底排 GND 符号与左侧网络标签预留框内安全边距
+            const slackX = Math.max(0, w - shape.w);
+            const slackY = Math.max(0, h - shape.h);
+            const padX = Math.round(((slackX / 2) + Math.min(10, slackX * 0.15)) / 5) * 5;
+            const padY = Math.round((Math.max(0, (slackY / 2) - Math.min(15, slackY * 0.25))) / 5) * 5;
+            let left = x + padX;
+            let y = top - g.header - padY;
             for (const [i, ref] of g.refs.entries()) {
               const col = i % shape.columns;
               const row = Math.floor(i / shape.columns);
-              if (!col && row) { left = x; y -= shape.heights[row - 1]!; }
-              nextPlace.push({ ref, sheet, x: left + shape.widths[col]! / 2, y: y - shape.heights[row]! / 2 });
+              if (!col && row) { left = x + padX; y -= shape.heights[row - 1]!; }
+              nextPlace.push({
+                ref,
+                sheet,
+                x: Math.round((left + shape.widths[col]! / 2) / 5) * 5,
+                y: Math.round((y - shape.heights[row]! / 2) / 5) * 5
+              });
               left += shape.widths[col]!;
             }
           }
@@ -1660,10 +1908,13 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
     return { sheets, place: nextPlace, boxes };
   };
 
-  // 32 颗及以下器件的中小板优先尝试单页紧凑排版（无跨页端口膨胀）；更大规模电路自动分页保持 A4 可读性
+  // 32 颗及以下器件的中小板优先尝试单页紧凑排版（无跨页端口膨胀）；标准区放不下时允许左侧非标题栏区下探再试一次
   const initialSheets = spec.sheets?.length ? spec.sheets.length : 1;
-  const compactResult = initialSheets === 1 && spec.components.length <= 32 ? runLayout(true) : undefined;
-  const chosen = compactResult ?? runLayout(false)!;
+  const compactResult =
+    initialSheets === 1 && spec.components.length <= 32
+      ? (runLayout(true, false) ?? runLayout(true, true))
+      : undefined;
+  const chosen = compactResult ?? runLayout(false, false)!;
   return {
     ...spec,
     sheets: chosen.sheets,

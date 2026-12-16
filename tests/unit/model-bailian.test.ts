@@ -98,6 +98,34 @@ test("Pro 精简首轮工具，发现后恢复完整定义，不能超出本轮�
     ["discover_tools", "eda_design_plan", "eda_pcb_rules"], ["discover_tools", "eda_design_plan", "eda_cli_invoke"]]);
 });
 
+test("eda_tool_search 懒加载首轮仅发送核心工具，检索命中后动态注入对应工具完整定义", async () => {
+  const sent: string[][] = [];
+  const provider = new BailianModelProvider({
+    ...commonOptions, compactTools: true,
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      sent.push((body["tools"] as { function: { name: string } }[]).map((t) => t.function.name));
+      return Response.json({ choices: [{ finish_reason: "stop", message: { content: "ok" } }] });
+    }
+  });
+  const tools = ["eda_tool_search", "eda_design_plan", "eda_pcb_pour", "eda_render_screenshot", "eda_export_mfg"].map((name) =>
+    ({ name, description: name, parameters: { type: "object" as const, properties: {} } }));
+  const messages: ModelRequest["messages"] = [{ role: "user", content: "设计并铺铜" }];
+  await provider.complete({ messages, tools });
+  await provider.complete({
+    messages: [
+      ...messages,
+      { role: "assistant", content: "", toolCalls: [{ id: "ts1", name: "eda_tool_search", rawArguments: '{"query":"铺铜"}' }] },
+      { role: "tool", toolName: "eda_tool_search", toolCallId: "ts1", content: JSON.stringify({ ok: true, tools: [{ name: "eda_pcb_pour" }, { name: "nonexistent" }] }) }
+    ],
+    tools
+  });
+  assert.deepEqual(sent, [
+    ["eda_tool_search", "eda_design_plan"],
+    ["eda_tool_search", "eda_design_plan", "eda_pcb_pour"]
+  ]);
+});
+
 test("布线终止回执只让当前请求收尾，不受普通文本干扰，不影响下一轮", async () => {
   const flags: boolean[] = [];
   const provider = new BailianModelProvider({
@@ -225,6 +253,42 @@ test("收尾与正常模式均拦截泄漏的原始 DSML 标记，合法工具�
   assert.equal(rejected.toolCalls, undefined);
   assert.doesNotMatch(rejected.content, /<\s*[｜|]\s*DSML/i);
   assert.match(rejected.content, /已拦截/);
+});
+
+test("eda_design_plan 收敛停止时向用户输出完整错误清单与继续修复指引，不泄露内部提示词", async () => {
+  let called = 0;
+  const provider = new BailianModelProvider({
+    ...commonOptions,
+    fetchImpl: async () => {
+      called += 1;
+      return Response.json({ choices: [{ finish_reason: "stop", message: { content: "unused" } }] });
+    }
+  });
+  const planStopContent = JSON.stringify({
+    ok: false,
+    errors: [
+      { code: "PRE007", message: "网表声明冲突：引脚 'R8.1' 同时出现在网络 'VBUS' 与 'CHRG_LED' 中", fixHint: "确保 R8.1 仅归属一个网络" },
+      { code: "PRE003", message: "网络 'CHRG_LED' 断路", fixHint: "检查连线" }
+    ],
+    convergence: { attempt: 8, stop: true, reason: "该工程累计预检失败达到 8 次" },
+    outcome: {
+      code: "convergence-stop",
+      summary: "网表声明冲突",
+      nextStep: "停止修改 DesignSpec；向用户报告该错误、已尝试的修正与需要用户提供的信息。"
+    }
+  });
+  const req: ModelRequest = {
+    messages: [
+      { role: "assistant", content: "", toolCalls: [{ id: "p1", name: "eda_design_plan", rawArguments: "{}" }] },
+      { role: "tool", toolName: "eda_design_plan", toolCallId: "p1", content: planStopContent }
+    ]
+  };
+  const res = await provider.complete(req);
+  assert.equal(called, 0);
+  assert.match(res.content, /该工程累计预检失败达到 8 次/);
+  assert.match(res.content, /PRE007.*R8\.1/);
+  assert.match(res.content, /继续修复/);
+  assert.doesNotMatch(res.content, /停止修改 DesignSpec/);
 });
 
 test("只读回执后残句最多续接一次，流式和非流式累计用量并保留工具调用", async () => {

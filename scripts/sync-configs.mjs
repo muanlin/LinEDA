@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 const root = new URL("../", import.meta.url);
 
 const readOnlyTools = [
-  "read_tool_output", "discover_tools",
+  "read_tool_output", "discover_tools", "eda_tool_search",
   "eda_project_inspect", "eda_geometry_query", "eda_project_plan", "eda_decision_log",
   "eda_independent_review", "eda_design_plan",
   "eda_cli_doctor", "eda_cli_doc_api", "eda_cli_sessions", "eda_cli_functions", "eda_cli_format_validate",
@@ -56,7 +56,7 @@ const loop = (maxSteps, maxToolCalls, budgetRunwaySteps) => plugin("agent-loop",
 
 const workspaceTools = host("tool-files-read", "tool-document", "tool-code-search", "tool-question");
 const edaTools = (workflowConfig) => [
-  ...["eprj3", "verify", "cli", "library", "manufacture"].map((name) => eda(name)),
+  ...["eprj3", "verify", "cli", "library", "manufacture", "tool-search"].map((name) => eda(name)),
   plugin("tool-web"), eda("workflow", workflowConfig), eda("jlc-skill")
 ];
 const tui = (version) => [
@@ -74,32 +74,34 @@ function mockProfile(isTui, version) {
     plugin("model-mock", { replies: [reply] }), mode(), ...(isTui ? host("approval-tui") : []),
     policy(), tools(6000), ...workspaceTools, ...edaTools(), plugin("sandbox-local"),
     isTui ? plugin("session-memory") : storage(),
-    context(80, 6000, 160000), compaction(96000, 0.72, 6, 32), loop(100, 160),
-    ...host("commands", "dialog-selector", "model-switcher", "task-plan"), sessions, plugin("plugin-manager"),
+    context(80, 6000, 160000), compaction(500000, 0.8, 6, 32), loop(100, 160),
+    ...host("commands", "dialog-selector", "task-plan"), sessions, plugin("plugin-manager"),
     ...(isTui ? tui(version) : web)
   ];
 }
 
 function bailianProfile(profile, isTui, version) {
-  // Pro 默认直接执行工具，启用思考时才发送 reasoningEffort。
+  // Pro 默认直接执行工具，启用思考时才发送 reasoningEffort；Flash 与 Pro 均默认启用按需工具懒加载与 500k/80% 自动压缩。
   const pro = profile === "pro";
-  const model = pro ? { profile, enableThinking: false, temperature: 0.3, compactTools: true, reasoningEffort: "low" } : { profile };
+  const model = pro
+    ? { profile, enableThinking: false, temperature: 0.3, compactTools: true, reasoningEffort: "low" }
+    : { profile, compactTools: true };
   return [
     app("model-bailian", "./plugins/model-bailian", model),
     storage(), mode(), ...(isTui ? host("approval-tui") : []), policy({ protectedSources: true }),
     tools(16000), plugin("sandbox-local"), ...workspaceTools,
     ...edaTools(pro ? { decisionProfile: "deepseek-v4-pro" } : undefined),
-    context(1000, 16000, 2400000),
-    pro ? compaction(262144, 0.15, 3, 0) : compaction(1000000, 0.75, 12, 0),
+    context(1000, 16000, 2000000),
+    compaction(500000, 0.8, pro ? 3 : 6, 0),
     ...host("task-plan", "trajectory", "hooks", "commands", ...(isTui ? ["dialog-selector"] : [])),
     sessions, plugin("plugin-manager"), loop(100, 160, pro ? 16 : undefined),
     plugin("subagent", { readOnlyTools: reviewTools }), ...(isTui ? tui(version) : web)
   ];
 }
 
-// 无人值守基准的 allow-all 只用于隔离工程。原厂 DeepSeek 配置不使用百炼适配器。
+// 无人值守基准的 allow-all 只用于隔离工程。原厂 DeepSeek 配置通过 LinCode v1.6.0 model-manager 装配，不使用百炼适配器。
 const benchmark = [
-  plugin("model-deepseek", { model: "deepseek-flash", thinking: "low", timeoutMs: 120000, defaultMaxTokens: 16384 }),
+  plugin("model-manager", { providerId: "deepseek", modelId: "deepseek-flash", thinkingLevel: "low" }),
   storage(".lineda/benchmark-sessions"), mode("allow-all"), policy({ benchmark: true }),
   tools(14000), plugin("tool-document"), ...["cli", "library", "eprj3", "verify", "manufacture"].map((name) => eda(name)),
   plugin("tool-web"), eda("workflow"), context(200, 14000), plugin("trajectory"), loop(60, 90)

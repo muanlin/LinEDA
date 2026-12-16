@@ -40,7 +40,78 @@ export function prepareRouteTracks(
   const existing = board.tracks.map((t) => ({
     net: t.netName, layerId: t.layerId, startX: t.start.x, startY: t.start.y, endX: t.end.x, endY: t.end.y
   }));
-  const branches = Map.groupBy([...tracks, ...existing], (t) => t.net);
+  // 吸附同层同网 0.01~0.05 mil 微错位端点（如近共线焊盘取均值产生的 0.01 mil 裂隙），
+  // 防止嘉立创EDA客户端在 save() 序列化时吞掉微错位交点处的走线。
+  const snapped: RoutedTrackSegment[] = tracks.map((t) => ({ ...t }));
+  const snapAgainst = (
+    t: { net: string; layerId: 1 | 2; startX: number; startY: number; endX: number; endY: number; widthMil: number },
+    refs: readonly { readonly net: string; readonly layerId: number; readonly startX: number; readonly startY: number; readonly endX: number; readonly endY: number }[],
+    alignParallel: boolean
+  ) => {
+    const tHoriz = t.startY === t.endY;
+    const tVert = t.startX === t.endX;
+    for (const s of refs) {
+      if (s === t || s.net !== t.net || s.layerId !== t.layerId) continue;
+      const sHoriz = s.startY === s.endY;
+      const sVert = s.startX === s.endX;
+      if (tVert && sHoriz) {
+        const sMinX = Math.min(s.startX, s.endX) - INTERSECT_EPS_MIL;
+        const sMaxX = Math.max(s.startX, s.endX) + INTERSECT_EPS_MIL;
+        if (t.startX >= sMinX && t.startX <= sMaxX) {
+          if (Math.abs(t.startY - s.startY) > 0 && Math.abs(t.startY - s.startY) <= INTERSECT_EPS_MIL) {
+            t.startY = s.startY;
+          }
+          if (Math.abs(t.endY - s.startY) > 0 && Math.abs(t.endY - s.startY) <= INTERSECT_EPS_MIL) {
+            t.endY = s.startY;
+          }
+        }
+      } else if (tHoriz && sVert) {
+        const sMinY = Math.min(s.startY, s.endY) - INTERSECT_EPS_MIL;
+        const sMaxY = Math.max(s.startY, s.endY) + INTERSECT_EPS_MIL;
+        if (t.startY >= sMinY && t.startY <= sMaxY) {
+          if (Math.abs(t.startX - s.startX) > 0 && Math.abs(t.startX - s.startX) <= INTERSECT_EPS_MIL) {
+            t.startX = s.startX;
+          }
+          if (Math.abs(t.endX - s.startX) > 0 && Math.abs(t.endX - s.startX) <= INTERSECT_EPS_MIL) {
+            t.endX = s.startX;
+          }
+        }
+      } else if (alignParallel && tHoriz && sHoriz) {
+        if (Math.abs(t.startY - s.startY) > 0 && Math.abs(t.startY - s.startY) <= INTERSECT_EPS_MIL &&
+            (Math.abs(t.startX - s.startX) <= INTERSECT_EPS_MIL || Math.abs(t.startX - s.endX) <= INTERSECT_EPS_MIL ||
+             Math.abs(t.endX - s.startX) <= INTERSECT_EPS_MIL || Math.abs(t.endX - s.endX) <= INTERSECT_EPS_MIL)) {
+          t.startY = s.startY;
+          t.endY = s.startY;
+        }
+      } else if (alignParallel && tVert && sVert) {
+        if (Math.abs(t.startX - s.startX) > 0 && Math.abs(t.startX - s.startX) <= INTERSECT_EPS_MIL &&
+            (Math.abs(t.startY - s.startY) <= INTERSECT_EPS_MIL || Math.abs(t.startY - s.endY) <= INTERSECT_EPS_MIL ||
+             Math.abs(t.endY - s.startY) <= INTERSECT_EPS_MIL || Math.abs(t.endY - s.endY) <= INTERSECT_EPS_MIL)) {
+          t.startX = s.startX;
+          t.endX = s.startX;
+        }
+      } else if (!tHoriz && !tVert) {
+        for (const [sx, sy] of [[s.startX, s.startY], [s.endX, s.endY]] as const) {
+          if (Math.hypot(t.startX - sx, t.startY - sy) > 0 && Math.hypot(t.startX - sx, t.startY - sy) <= INTERSECT_EPS_MIL) {
+            t.startX = sx;
+            t.startY = sy;
+          }
+          if (Math.hypot(t.endX - sx, t.endY - sy) > 0 && Math.hypot(t.endX - sx, t.endY - sy) <= INTERSECT_EPS_MIL) {
+            t.endX = sx;
+            t.endY = sy;
+          }
+        }
+      }
+    }
+  };
+  const existingByNet = Map.groupBy(existing, (t) => t.net);
+  const snappedByNet = Map.groupBy(snapped, (t) => t.net);
+  for (const t of snapped) {
+    // 优先吸附到已落盘走线，保证增量补线与磁盘端点 0.00 mil 精确重合
+    snapAgainst(t, existingByNet.get(t.net) ?? [], true);
+    snapAgainst(t, snappedByNet.get(t.net) ?? [], false);
+  }
+  const branches = Map.groupBy([...snapped, ...existing], (t) => t.net);
   const holes = Map.groupBy([...vias, ...board.vias.map((v) => ({
     net: v.netName, xMil: v.center.x, yMil: v.center.y
   }))], (v) => v.net);
@@ -48,7 +119,7 @@ export function prepareRouteTracks(
     board.components.flatMap((c) => c.pads.filter((p) => Boolean(p.netName))),
     (p) => p.netName!
   );
-  const split = tracks.flatMap((t) => {
+  const split = snapped.flatMap((t) => {
     const dx = t.endX - t.startX;
     const dy = t.endY - t.startY;
     const len = Math.hypot(dx, dy);

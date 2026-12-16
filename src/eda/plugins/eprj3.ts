@@ -240,21 +240,74 @@ function checkPassiveValueMismatch(
   return undefined;
 }
 
+function removeRefsFromDesign(result: Record<string, unknown>, removed: ReadonlySet<string>): void {
+  if (!removed.size) return;
+  if (Array.isArray(result["components"])) {
+    result["components"] = result["components"].filter(
+      (item) => !(isPlainObj(item) && typeof item["ref"] === "string" && removed.has(item["ref"]))
+    );
+  }
+  if (isPlainObj(result["ncPins"])) {
+    const nextNc = { ...result["ncPins"] };
+    for (const ref of removed) delete nextNc[ref];
+    result["ncPins"] = nextNc;
+  }
+  if (isPlainObj(result["sch"])) {
+    const nextSch = { ...result["sch"] };
+    if (Array.isArray(nextSch["place"])) {
+      nextSch["place"] = nextSch["place"].filter(
+        (item) => !(isPlainObj(item) && typeof item["ref"] === "string" && removed.has(item["ref"]))
+      );
+    }
+    if (Array.isArray(nextSch["autoPlaceGroups"])) {
+      nextSch["autoPlaceGroups"] = nextSch["autoPlaceGroups"]
+        .map((group) => (Array.isArray(group) ? group.filter((ref) => typeof ref !== "string" || !removed.has(ref)) : group))
+        .filter((group) => !Array.isArray(group) || group.length > 0);
+    }
+    result["sch"] = nextSch;
+  }
+  if (isPlainObj(result["pcb"])) {
+    const nextPcb = { ...result["pcb"] };
+    if (Array.isArray(nextPcb["place"])) {
+      nextPcb["place"] = nextPcb["place"].filter(
+        (item) => !(isPlainObj(item) && typeof item["ref"] === "string" && removed.has(item["ref"]))
+      );
+    }
+    if (Array.isArray(nextPcb["edgeAccess"])) {
+      nextPcb["edgeAccess"] = nextPcb["edgeAccess"].filter(
+        (item) => !(isPlainObj(item) && typeof item["ref"] === "string" && removed.has(item["ref"]))
+      );
+    }
+    result["pcb"] = nextPcb;
+  }
+}
+
 /** 仅在原始输入上修订，避免换料后继续使用上轮自动注入的引脚与焊盘。 */
 function reviseDesign(base: Record<string, unknown>, patch: unknown): Record<string, unknown> {
   if (!isPlainObj(patch) || !Object.keys(patch).length) throw new Error("patch 必须包含要修改的字段");
   const result = { ...base };
+  const removedRefs = new Set<string>();
   for (const [field, value] of Object.entries(patch)) {
-    if (field === "components") {
+    if (field === "removeComponents") {
+      if (!Array.isArray(value) || value.some((r) => typeof r !== "string" || !r.trim())) {
+        throw new Error("patch.removeComponents 必须是位号字符串数组");
+      }
+      for (const ref of value) removedRefs.add(ref.trim());
+    } else if (field === "components") {
       if (!Array.isArray(value) || !Array.isArray(base[field])) throw new Error("patch.components 需要位号数组");
       const parts: unknown[] = [...base[field]];
       const seen = new Set<string>();
       for (const part of value) {
         if (!isPlainObj(part) || typeof part["ref"] !== "string") throw new Error("修订器件缺少 ref");
         const ref = part["ref"];
-        const index = parts.findIndex((item) => isPlainObj(item) && item["ref"] === ref);
-        if (index < 0 || seen.has(ref)) throw new Error(`修订器件未知或重复：${ref}`);
+        if (seen.has(ref)) throw new Error(`修订器件重复：${ref}`);
         seen.add(ref);
+        if (part["remove"] === true) {
+          removedRefs.add(ref);
+          continue;
+        }
+        const index = parts.findIndex((item) => isPlainObj(item) && item["ref"] === ref);
+        if (index < 0) throw new Error(`修订器件未知或重复：${ref}`);
         parts[index] = part;
       }
       result[field] = parts;
@@ -262,10 +315,33 @@ function reviseDesign(base: Record<string, unknown>, patch: unknown): Record<str
       if (!isPlainObj(value)) throw new Error(`patch.${field} 必须是对象`);
       const original = base[field];
       const section = { ...(isPlainObj(original) ? original : {}), ...value };
-      if (field === "pcb" && isPlainObj(original) && isPlainObj(original["autoPlace"]) && isPlainObj(value["autoPlace"])) {
-        section["autoPlace"] = { ...original["autoPlace"], ...value["autoPlace"] };
-      } else if (field === "pcb" && isPlainObj(original) && isPlainObj(original["autoPlace"]) && value["autoPlace"] === true) {
-        section["autoPlace"] = original["autoPlace"];
+      if (field === "pcb" && isPlainObj(original)) {
+        if (isPlainObj(original["autoPlace"]) && isPlainObj(value["autoPlace"])) {
+          section["autoPlace"] = { ...original["autoPlace"], ...value["autoPlace"] };
+        } else if (isPlainObj(original["autoPlace"]) && value["autoPlace"] === true) {
+          section["autoPlace"] = original["autoPlace"];
+        }
+        if (Array.isArray(value["place"]) && Array.isArray(original["place"])) {
+          if (value["place"].length === 0) {
+            section["place"] = [];
+          } else if (value["place"].every((item) => isPlainObj(item) && typeof item["ref"] === "string")) {
+            const merged: unknown[] = [...original["place"]];
+            for (const entry of value["place"] as Array<Record<string, unknown>>) {
+              const ref = entry["ref"] as string;
+              const idx = merged.findIndex((item) => isPlainObj(item) && item["ref"] === ref);
+              if (entry["remove"] === true || entry["unlock"] === true) {
+                if (idx >= 0) merged.splice(idx, 1);
+                continue;
+              }
+              if (idx >= 0) merged[idx] = entry;
+              else merged.push(entry);
+            }
+            section["place"] = merged;
+          }
+        }
+      }
+      if (field === "sch" && value["place"] === null) {
+        delete section["place"];
       }
       if (field === "nets" || field === "ncPins") {
         for (const [net, pins] of Object.entries(value)) if (pins === null) delete section[net];
@@ -277,6 +353,7 @@ function reviseDesign(base: Record<string, unknown>, patch: unknown): Record<str
       throw new Error(`不支持 patch.${field}，请传完整 design`);
     }
   }
+  removeRefsFromDesign(result, removedRefs);
   return result;
 }
 
@@ -459,8 +536,8 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
         "pcb?: { autoPlace?: boolean | { marginMil?, clearanceMil?, trialRoute?: boolean, routeClearanceMil?, trackRules?: [{ name, nets, minMil, defaultMil }], proximity?: [{ ref, nearRef, pin?, nearPin?, maxDistanceMil }] }, edgeAccess?: [{ ref, edge, mouthXMil, mouthYMil, outwardAngle, maxInsetMil }], place?: [{ ref, xMil, yMil, angle?, layer?, locked? }], tracks?, vias? }, " +
         "intent?: [{ kind:'usb_c_cc'|'ldo_decoupling'|'voltage_divider'|'led_current_limit'|'diff_pair'|'buck_converter', description, refs, params? }] }。" +
         "铁律：① 所有器件必须先经 eda_lib_search + eda_lib_resolve 核验真实立创 C 编号与封装，填 lcsc 即可自动注入真实引脚/焊盘/封装外框；" +
-        "② 设 sch.autoWire: true；以 autoPlaceGroups 按信号流分组，每个位号出现一次，接口和终端电阻、IC 和去耦/定时元件同组。发光器件、限流电阻与驱动管单独分区，避开高器件遮挡。PCB 同步参考这些分区。PH-2P 卧贴 C47647 本地朝 +Y，左边旋转 90°，右边 270°，不要仅凭旋转角判断插口方向。网络用功能名，避免用其他器件位号指代通道；" +
-        "③ 未指定板边且缺机械图时交给 autoPlace，省略 edgeAccess 和手算落点。已有约束必须保留，按机械图填写 edgeAccess，插口中心和 outwardAngle 是封装本地坐标（0=+X、逆时针），不能用焊脚边或目标板边替代。调整器件 angle 使插口朝外，例如本地 -Y 插口放上边用 270°+180°，重新计算口面和铜边距再锁定 pcb.place。关键去耦同时给出 pin/nearPin；" +
+        "② 设 sch.autoWire: true；以 autoPlaceGroups 按信号流（输入→充电/电源→主控→外围/定时→驱动/输出）均衡分组（中小板 4–6 组、每组尽量 3–8 颗，同组位号按输入→核心→输出排序），每个位号出现一次，接口和终端电阻、IC 和去耦/定时元件同组。发光器件、限流电阻与驱动管单独分区，避开高器件遮挡。PCB 同步参考这些分区。PH-2P 卧贴 C47647 本地朝 +Y，左边旋转 90°，右边 270°，不要仅凭旋转角判断插口方向。网络用功能名，避免用其他器件位号指代通道；" +
+        "③ 未指定板边且缺机械图时优先交给 autoPlace，省略 edgeAccess 和整板手算落点；当自动布局触发 PRE009 距离超限或需微调局部摆放时，可用 pcb.place 传 [{ ref, xMil, yMil, angle?, locked: true }] 局部手动锁定问题器件坐标，其余未锁器件仍由 autoPlace 自动排布。已有约束必须保留，按机械图填写 edgeAccess，插口中心和 outwardAngle 是封装本地坐标（0=+X、逆时针），不能用焊脚边或目标板边替代。调整器件 angle 使插口朝外，例如本地 -Y 插口放上边用 270°+180°，重新计算口面和铜边距再锁定 pcb.place。关键去耦同时给出 pin/nearPin；" +
         "④ trialRoute=true 时必须在 autoPlace 同时给出 routeClearanceMil（异网铜间距，含焊盘；勿混用铺铜间距或器件间距）和 trackRules。工程绘制与保存必须使用嘉立创EDA专业版 CLI；" +
         "⑤ Q/D/J 等分立器件的引脚编号一律以 eda_lib_pins/eda_lib_resolve 返回为准，禁止按惯例假设（如 1=阳极、2=C）；预检报错中括号内的引脚名是权威数据，与假设冲突时先修正假设；有意悬空用 ncPins，禁止造共享 'NC' 网络。";
 
@@ -490,7 +567,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
             draftId: { type: "string", description: "最近一次预检返回的草稿标识。单独传 draftId 只读回原始 design（草稿在内存中，无需查文件），与 patch 同传则修订并重新预检" },
             patch: {
               type: "object",
-              description: "nets 按网名、ncPins 按位号替换完整引脚数组，null 删除该项；components 按 ref 替换完整器件；board、sch、pcb、pcb.autoPlace、batteryCharging 仅替换指定子字段（autoPlace:true 保留已有试布参数）（数组整体替换）。仅画原理图可设 schematicOnly=true。"
+              description: "nets 按网名、ncPins 按位号替换完整引脚数组，null 删除该项；components 按 ref 替换完整器件（传 {ref, remove:true} 或 removeComponents:[\"D2\"] 可移除多余器件并同步清理引用）；pcb.place 按 ref 增量合并（传 [{ref, xMil, yMil, angle?, locked:true}] 可局部手动锁定问题器件坐标且不覆盖其他锁定器件，传 {ref, unlock:true} 解除锁定，传 [] 清空手摆列表）；board、sch、pcb、pcb.autoPlace、batteryCharging 仅替换指定子字段（autoPlace:true 保留已有试布参数）。仅画原理图可设 schematicOnly=true。"
             },
             includeGeometry: {
               type: "boolean",
@@ -502,6 +579,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
         async execute(args) {
           let raw = args["design"];
           let removedEdges: string[] = [];
+          let noOpPatch = false;
           if (args["draftId"] !== undefined || args["patch"] !== undefined) {
             if (raw !== undefined) throw new Error("design 与 draftId + patch 只能选一种");
             if (!draft || draft.id !== args["draftId"]) throw new Error("draftId 无效或已过期，请核对最近预检结果");
@@ -510,6 +588,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
                 nextStep: "仅读回未通过的草稿。用相同 draftId + patch 修订后预检。" });
             }
             const revised = reviseDesign(draft.design, args["patch"]);
+            noOpPatch = JSON.stringify(revised) === JSON.stringify(draft.design);
             raw = revised;
             const edgeRefs = (pcb: unknown): string[] => isPlainObj(pcb) && Array.isArray(pcb["edgeAccess"])
               ? pcb["edgeAccess"].flatMap((item: unknown) => isPlainObj(item) && typeof item["ref"] === "string" ? [item["ref"]] : [])
@@ -560,41 +639,100 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
                 ),
                 ...(footprintNotes.length ? { footprintNotes } : {})
               };
-          const firstIssue = report.errors[0];
+          // 优先突出网表声明冲突（PRE007）等根因错误，避免被派生的自动连线断路（PRE003）掩盖
+          const firstIssue =
+            report.errors.find((issue) => issue.code === "PRE007" && issue.fieldPath === "nets") ??
+            report.errors[0];
           let convergence: { readonly attempt: number; readonly stop: boolean; readonly reason: string } | undefined;
+          let repeatedSameError = false;
           if (!report.ok) {
             const signature = JSON.stringify(report.errors.map((issue) =>
               [issue.code, issue.fieldPath, issue.ref, issue.pin, issue.net, issue.message]
             ).sort());
             const history = planAttempts.get(report.projectName) ?? [];
+            const prevSame = history.length > 0 && history[history.length - 1] === signature;
             const tracked = trackRepeatedSignature(history, signature, 3);
             planAttempts.set(report.projectName, history);
+            repeatedSameError = prevSame && !tracked.stop;
             if (tracked.stop || tracked.attempt >= 8) {
               convergence = {
                 attempt: tracked.attempt,
                 stop: true,
                 reason: tracked.stop ? "相同预检错误签名连续出现 3 次" : "该工程累计预检失败达到 8 次"
               };
+              // 本轮触发收敛停止后立即清空计数，避免用户下一轮指令要求继续修复时被永久锁死
+              planAttempts.delete(report.projectName);
             }
+          }
+          // 为 PRE010 缺失引脚补充同器件其余引脚当前连接与电源/地网络现状，避免模型盲改或反复重发漏脚的 patch.nets
+          const pre010Issues = report.errors.filter((issue) => issue.code === "PRE010" && issue.ref && issue.pin);
+          let pre010Context:
+            | {
+                readonly missingPins: readonly string[];
+                readonly siblingConnections: Readonly<Record<string, readonly string[]>>;
+                readonly existingPowerAndGroundNets: Readonly<Record<string, readonly string[]>>;
+              }
+            | undefined;
+          if (pre010Issues.length > 0 && isPlainObj(raw["nets"])) {
+            const missingPins = pre010Issues.map((issue) => `${issue.ref}.${issue.pin}`);
+            const missingRefs = new Set(pre010Issues.map((issue) => issue.ref!));
+            const siblingConnections: Record<string, string[]> = {};
+            const existingPowerAndGroundNets: Record<string, readonly string[]> = {};
+            for (const [netName, members] of Object.entries(raw["nets"])) {
+              if (!Array.isArray(members)) continue;
+              const pins = members.filter((m): m is string => typeof m === "string");
+              if (
+                Object.keys(existingPowerAndGroundNets).length < 6 &&
+                /^(?:GND|AGND|DGND|PGND|VBUS|VBAT|BAT|VLOAD|VSYS|VCC|VDD|3V3|5V|BAT_SW|VIN)$/i.test(netName)
+              ) {
+                existingPowerAndGroundNets[netName] = pins;
+              }
+              for (const pin of pins) {
+                const ref = pin.split(".")[0];
+                if (ref && missingRefs.has(ref)) {
+                  const list = siblingConnections[ref] ?? [];
+                  list.push(`${pin}→${netName}`);
+                  siblingConnections[ref] = list;
+                }
+              }
+            }
+            pre010Context = { missingPins, siblingConnections, existingPowerAndGroundNets };
           }
           // 一次列出全部错误的修正方法：只给第一条会让模型每改一处就重新预检一遍，每轮都要重新通读整个设计
           const allFixes = report.errors
             .map((issue, index) => `${index + 1}) [${issue.ref ?? issue.net ?? issue.code}] ${issue.fixHint ?? issue.message}`)
             .slice(0, 8);
+          const repeatWarn = noOpPatch
+            ? `【无效重复提交】本次 patch 与当前草稿完全一致、未产生任何实质改动！${
+                pre010Context
+                  ? `缺失引脚 ${pre010Context.missingPins.join("、")} 仍未出现在任何网络中，请对照 pre010Context.existingPowerAndGroundNets 把它们显式追加进目标网络（或用 patch.removeComponents 移除），严禁原样重发上次 patch！`
+                  : "请实质修改报错对应字段，严禁原样重发上次 patch！"
+              }`
+            : repeatedSameError
+              ? "注意：本次预检错误与上一轮完全相同，请不要重复发送相同 patch，务必实质修改报错项（如把缺失引脚加入 patch.nets 目标网络、用 patch.removeComponents 移除未用器件，或用 patch.pcb.place 传入 [{ ref, xMil, yMil, angle, locked: true }] 手动锁定问题器件坐标）。"
+              : "";
           const nextStep = report.ok
             ? raw["schematicOnly"] === true ? "仅原理图预检通过，构建后不要布线。"
               : "将 planId 交给 eda_project_build；新建时省略 projectDir 和 overwrite，设计变更后重新预检。库试布只作初筛，机械孔槽以工程回读为准。"
             : convergence
               ? "停止修改 DesignSpec；向用户报告该错误、已尝试的修正与需要用户提供的信息。"
               : firstIssue
-              ? (allFixes.length > 1
+              ? repeatWarn + (allFixes.length > 1
                 ? `预检共有 ${report.errors.length} 项错误，请一次性全部修正后重新运行 eda_design_plan（只改这些条目，不要重写其余设计，也不要改为自己手算坐标编写 sch.wires）：${allFixes.join(" ")}`
                 : `按 ${firstIssue.fieldPath ?? "对应 DesignSpec 字段"} 修正：${firstIssue.fixHint}；然后重新运行 eda_design_plan。`)
               : "检查预检错误详情，修正 DesignSpec 后重新运行 eda_design_plan。";
           return JSON.stringify(withEdaOutcome(
-            { ...payload, ...(removedEdges.length ? {
-              edgeWarning: `本次数组整体替换已移除 ${removedEdges.join("、")} 的板边约束。若仍需，请恢复完整 edgeAccess 和 place。`
-            } : {}), ...(draft ? { draftId: draft.id } : {}), ...(planId !== undefined ? { planId } : {}), ...(convergence ? { convergence } : {}) },
+            {
+              ...payload,
+              ...(noOpPatch ? { noOpPatch: true } : {}),
+              ...(pre010Context ? { pre010Context } : {}),
+              ...(removedEdges.length ? {
+                edgeWarning: `本次数组整体替换已移除 ${removedEdges.join("、")} 的板边约束。若仍需，请恢复完整 edgeAccess 和 place。`
+              } : {}),
+              ...(draft ? { draftId: draft.id } : {}),
+              ...(planId !== undefined ? { planId } : {}),
+              ...(convergence ? { convergence } : {})
+            },
             {
               status: !report.ok || convergence ? "failed" : "succeeded",
               summary: report.ok ? "离线写入预检通过。" : firstIssue?.message ?? "离线写入预检未通过。",

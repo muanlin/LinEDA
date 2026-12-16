@@ -15,6 +15,7 @@ plugins:
       additionalReadOnlyTools:
         - "read_tool_output"
         - "discover_tools"
+        - "eda_tool_search"
         - "eda_project_inspect"
         - "eda_geometry_query"
         - "eda_project_plan"
@@ -92,6 +93,9 @@ plugins:
   - id: eda-manufacture
     packageName: lineda
     subpath: ./eda/plugins/manufacture
+  - id: eda-tool-search
+    packageName: lineda
+    subpath: ./eda/plugins/tool-search
   - id: tool-web
   - id: eda-workflow
     packageName: lineda
@@ -108,8 +112,8 @@ plugins:
       maxTotalChars: 160000
   - id: compaction-basic
     config:
-      maxContextTokens: 96000
-      thresholdRatio: 0.72
+      maxContextTokens: 500000
+      thresholdRatio: 0.8
       preserveRecentGroups: 6
       maxUncompactedMessages: 32
   - id: agent-loop
@@ -118,7 +122,6 @@ plugins:
       maxToolCalls: 160
   - id: commands
   - id: dialog-selector
-  - id: model-switcher
   - id: task-plan
   - id: session-manager
     config:
@@ -133,4 +136,4 @@ plugins:
   - id: cli-tui
     config:
       productName: "LinEDA"
-      productVersion: "1.2.7"
+      productVersion: "1.2.8"

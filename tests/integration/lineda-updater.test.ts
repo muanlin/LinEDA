@@ -22,24 +22,47 @@ const hash = (data: Buffer) => createHash("sha256").update(data).digest("hex");
 
 test("框架更新只接受同版本正式包和匹配的校验文件", async (t) => {
   const bytes = Buffer.from("framework");
-  const url = "https://github.com/muanlin/LinCode/releases/download/v1.5.0/lincode-1.5.0.tgz";
+  const base = "https://github.com/muanlin/LinCode/releases/download/v1.6.0";
+  const sumsUrl = `${base}/SHA256SUMS.txt`;
+  const url = `${base}/lincode-1.6.0.tgz`;
   const signal = new AbortController().signal;
   const requests: string[] = [];
-  const prepare = (checksum: string) => prepareFrameworkArchive("1.5.0", signal, undefined, async (input) => {
+  const prepare = (checksum: string) => prepareFrameworkArchive("1.6.0", signal, undefined, async (input) => {
     requests.push(String(input));
-    return new Response(String(input).endsWith(".sha256") ? checksum : bytes);
+    return new Response(String(input).endsWith("SHA256SUMS.txt") ? checksum : bytes);
   });
-  const result = await prepare(`${hash(bytes)}  lincode-1.5.0.tgz\n`);
+  const sums = [
+    `${hash(bytes)}  lincode-1.6.0.tgz`,
+    `${"a".repeat(64)}  LinCode-CLI-Setup-1.6.0-x64.exe`,
+    `${"b".repeat(64)}  LinCode-Setup-1.6.0-x64.exe`
+  ].join("\n") + "\n";
+  const result = await prepare(sums);
   t.after(() => rm(dirname(result.archive), { recursive: true, force: true }));
-  assert.deepEqual(requests, [url + ".sha256", url]);
+  assert.deepEqual(requests, [sumsUrl, url]);
   assert.deepEqual(await readFile(result.archive), bytes);
   assert.equal(result.sha256, hash(bytes));
+
+  // 旧版未发布 SHA256SUMS.txt 时回退到单包 .sha256 校验文件
+  const fallbackRequests: string[] = [];
+  const legacyUrl = "https://github.com/muanlin/LinCode/releases/download/v1.5.0/lincode-1.5.0.tgz";
+  const legacySumsUrl = "https://github.com/muanlin/LinCode/releases/download/v1.5.0/SHA256SUMS.txt";
+  const fallback = await prepareFrameworkArchive("1.5.0", signal, undefined, async (input) => {
+    const target = String(input);
+    fallbackRequests.push(target);
+    if (target === legacySumsUrl) return new Response(null, { status: 404 });
+    return new Response(target.endsWith(".sha256") ? `${hash(bytes)}  lincode-1.5.0.tgz\n` : bytes);
+  });
+  t.after(() => rm(dirname(fallback.archive), { recursive: true, force: true }));
+  assert.deepEqual(fallbackRequests, [legacySumsUrl, `${legacyUrl}.sha256`, legacyUrl]);
+  assert.equal(fallback.sha256, hash(bytes));
+
   await assert.rejects(prepare(`${hash(bytes)}  lincode-1.4.9.tgz`), /包名/);
   assert.equal(requests.length, 3);
-  await assert.rejects(prepare(`${"0".repeat(64)}  lincode-1.5.0.tgz`), /SHA-256/);
-  await assert.rejects(prepareFrameworkArchive("1.5.0", signal, undefined, async () =>
+  await assert.rejects(prepare(`${hash(bytes)}  lincode-1.6.0.tgz\n${"0".repeat(64)}  lincode-1.6.0.tgz\n`), /包名/);
+  await assert.rejects(prepare(`${"0".repeat(64)}  lincode-1.6.0.tgz`), /SHA-256/);
+  await assert.rejects(prepareFrameworkArchive("1.6.0", signal, undefined, async () =>
     new Response(null, { status: 404 })), /校验文件.*HTTP 404/);
-  await assert.rejects(prepareFrameworkArchive("1.5.0", signal, undefined, async () => {
+  await assert.rejects(prepareFrameworkArchive("1.6.0", signal, undefined, async () => {
     throw new TypeError("fetch failed", { cause: new Error("ECONNRESET") });
   }), /校验文件.*ECONNRESET/);
 });

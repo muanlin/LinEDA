@@ -534,8 +534,8 @@ for (const g of plan.groups) {
         schematicName: sch.name,
         pageName,
         text: g.title,
-        x: g.x + 8,
-        y: g.y + g.height - 16,
+        x: g.x + 10,
+        y: g.y + g.height - 15,
         rotation: 0
       });
       if (r && r.ok !== false) out.titles += 1;
