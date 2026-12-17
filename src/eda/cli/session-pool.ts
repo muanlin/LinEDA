@@ -458,7 +458,13 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
 
       const scratchDir = ensureCliScratchDir();
       const scriptPath = join(scratchDir, `invoke-${randomBytes(8).toString("hex")}.js`);
-      await writeFile(scriptPath, code, "utf-8");
+      const serializedArgs = invokeOpts?.args !== undefined ? JSON.stringify(invokeOpts.args) : undefined;
+      // Windows CreateProcess 命令行上限约 32KB；大参数（如批量走线/重布）直接内联进 --code-file，彻底杜绝 spawn ENAMETOOLONG
+      const inlineArgsIntoScript = serializedArgs !== undefined && serializedArgs.length > 4096;
+      const effectiveCode = inlineArgsIntoScript
+        ? `return await (async (__CLI__) => {\n${code}\n})(Object.assign(Object.create(null), typeof __CLI__ === "object" && __CLI__ !== null ? __CLI__ : {}, { args: ${serializedArgs} }));\n`
+        : code;
+      await writeFile(scriptPath, effectiveCode, "utf-8");
 
       try {
         const effectiveTimeoutMs = invokeOpts?.timeoutMs ?? defaultTimeoutMs;
@@ -471,8 +477,8 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
           "--timeout",
           String(effectiveTimeoutMs)
         ];
-        if (invokeOpts?.args !== undefined) {
-          args.push("--args", JSON.stringify(invokeOpts.args));
+        if (serializedArgs !== undefined && !inlineArgsIntoScript) {
+          args.push("--args", serializedArgs);
         }
         const out = await execCli(bin, args, {
           timeoutMs: effectiveTimeoutMs + 15_000,

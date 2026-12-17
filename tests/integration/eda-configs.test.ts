@@ -204,12 +204,12 @@ for (const expectation of EXPECTATIONS) {
     ensureDistBuilt();
     const ws = await mkdtemp(join(tmpdir(), "lineda-cfg-"));
     // 模型 provider 构造要求非空密钥；装配阶段不发网络请求，用占位值离线验证
-    const isBailianConfig =
+    const isManagedModelConfig =
       expectation.file.includes("deepseek") || expectation.file.includes("bailian-pro");
     const apiKeyEnvName = expectation.file === "eda-benchmark.yaml"
       ? "DEEPSEEK_API_KEY"
-      : isBailianConfig
-        ? "BAILIAN_API_KEY"
+      : isManagedModelConfig
+        ? "DASHSCOPE_API_KEY"
         : undefined;
     const prevApiKey = apiKeyEnvName === undefined ? undefined : process.env[apiKeyEnvName];
     const prevModelPref = process.env["LINEDA_MODEL_PREF_PATH"];
@@ -227,14 +227,15 @@ for (const expectation of EXPECTATIONS) {
         workspaceStateDir: ".lineda"
       });
 
-      if (isBailianConfig) {
-        const model = appConfig.plugins.find((plugin) => plugin.id === "model-bailian");
-        assert.ok(model, "百炼配置缺少 model-bailian");
-        const modelConfig = model.config as Record<string, unknown>;
-        const profile = expectation.file.includes("bailian-pro") ? "pro" : "flash";
-        assert.deepEqual(modelConfig, profile === "pro" ? { profile, enableThinking: false, temperature: 0.3, compactTools: true, reasoningEffort: "low" } : { profile, compactTools: true });
-        assert.equal(model.packageName, "lineda");
-        assert.equal(model.subpath, "./plugins/model-bailian");
+      if (isManagedModelConfig) {
+        const model = appConfig.plugins.find((plugin) => plugin.id === "model-manager");
+        assert.ok(model, "交互配置应装配 LinCode 原生 model-manager");
+        assert.ok(appConfig.plugins.some((plugin) => plugin.id === "loop-guard"), "交互配置应装配 loop-guard");
+        const loopCfg = appConfig.plugins.find((plugin) => plugin.id === "agent-loop")?.config as Record<string, unknown> | undefined;
+        assert.equal(loopCfg?.["workspaceRules"], false, "交互硬件配置应关闭 workspaceRules 防止仓库 AGENTS.md 污染");
+        if (expectation.file.includes("bailian-pro")) {
+          assert.deepEqual(model.config, { providerId: "bailian", modelId: "deepseek-v4-pro", thinkingLevel: "high" });
+        }
       }
 
       // 会话路径显式保留 .lineda（不落入宿主默认 .lincode）
@@ -263,23 +264,27 @@ for (const expectation of EXPECTATIONS) {
         persistPluginState: false
       });
 
-      if (isBailianConfig) {
+      if (isManagedModelConfig) {
         const provider = runtime.getService(ModelProviderKey);
-        assert.equal(provider.name, `阿里云百炼:${expectation.file.includes("bailian-pro") ? "deepseek-v4-pro-0813" : "deepseek-v4.1-flash-1214"}`);
-        assert.equal(provider.thinkingLevel, expectation.file.includes("bailian-pro") ? "disabled" : "enabled");
-        assert.equal(provider.contextWindow, 1_000_000);
-        assert.equal(provider.maxOutputTokens, 384_000);
         const switcher = runtime.getService(ModelSwitcherKey);
         assert.equal(switcher.getCurrentModel(), provider);
-        assert.deepEqual(new Set(switcher.listEntries().map((entry) => entry.id)), new Set([
-          "bailian/deepseek-v4-pro",
-          "bailian/deepseek-v4-pro-0813",
-          "bailian/deepseek-v4.1-flash-1017",
-          "bailian/deepseek-v4.1-flash-1214"
-        ]));
-        assert.equal(switcher.switchModel("bailian/deepseek-v4-pro-0813").entry.active, true);
-        assert.equal(switcher.switchModel("deepseek-v4-pro").provider.name, "阿里云百炼:deepseek-v4-pro");
-        assert.equal(switcher.switchModel("initial").provider, provider);
+        const providers = switcher.listProviders();
+        assert.ok(providers.length >= 6, `model-manager 应支持全部内置多提供商，实际: ${providers.length}`);
+        assert.ok(typeof switcher.setThinkingLevel === "function", "model-manager 必须支持动态调整思考强度");
+        assert.ok(typeof switcher.setApiKey === "function", "model-manager 必须支持动态配置 API Key");
+        if (expectation.file.includes("bailian-pro")) {
+          assert.equal(provider.name, "阿里云百炼 (DashScope):deepseek-v4-pro");
+          assert.equal(provider.thinkingLevel, "high");
+          const lowered = switcher.setThinkingLevel("low");
+          assert.equal(lowered.provider.thinkingLevel, "low");
+          const restored = switcher.setThinkingLevel("high");
+          assert.equal(restored.provider.thinkingLevel, "high");
+        }
+        if (runtime.hasService(CommandRegistryKey)) {
+          const cmdNames = runtime.getService(CommandRegistryKey).list().map((c) => c.name);
+          assert.ok(cmdNames.includes("/models"), "缺少 /models 命令");
+          assert.ok(cmdNames.includes("/thinking"), "缺少 /thinking 思考强度调节命令");
+        }
       }
 
       assert.equal(runtime.hasService(TuiLogoKey), isTui);

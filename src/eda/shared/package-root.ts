@@ -8,7 +8,21 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import * as nodeSea from "node:sea";
 import { fileURLToPath } from "node:url";
+
+interface SeaRuntimeLike {
+  isSea?: () => boolean;
+}
+
+function isSeaExecutable(): boolean {
+  try {
+    const api = nodeSea as unknown as SeaRuntimeLike;
+    return typeof api.isSea === "function" && api.isSea() === true;
+  } catch {
+    return false;
+  }
+}
 
 function readPackageName(pkgPath: string): string | undefined {
   try {
@@ -29,8 +43,12 @@ function readPackageName(pkgPath: string): string | undefined {
 
 /**
  * 从调用方模块 URL 向上探测 LinEDA 包根目录（包含 `package.json` 且 name 为 `lineda` 或首个含 package.json 的祖先目录）。
+ * 在 Node.js SEA 单文件运行态返回可执行文件所在目录（用于定位同目录 `vendor/` 资产）。
  */
 export function resolveLinEdaPackageRoot(fromMetaUrl: string): string {
+  if (isSeaExecutable()) {
+    return dirname(process.execPath);
+  }
   let cursor = dirname(fileURLToPath(fromMetaUrl));
   let firstPkgDir: string | undefined;
 

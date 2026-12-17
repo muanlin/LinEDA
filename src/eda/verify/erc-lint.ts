@@ -489,15 +489,20 @@ export function runErcAndLint(
       x: number,
       y: number,
       text: string,
-      align: string
+      align: string,
+      rotationDeg = 0
     ): { minX: number; minY: number; maxX: number; maxY: number } => {
-      const w = Math.max(10, Math.min(180, text.length * 4.8));
-      const h = 8;
+      const rawW = Math.max(10, Math.min(180, text.length * 4.8));
+      const rawH = 8;
+      const rot = ((Math.round(rotationDeg) % 360) + 360) % 360;
+      const isVertical = rot === 90 || rot === 270;
+      const w = isVertical ? rawH : rawW;
+      const h = isVertical ? rawW : rawH;
       const a = align.toUpperCase();
-      if (a.startsWith("LEFT")) {
+      if (!isVertical && a.startsWith("LEFT")) {
         return { minX: x, maxX: x + w, minY: y - h / 2, maxY: y + h / 2 };
       }
-      if (a.startsWith("RIGHT")) {
+      if (!isVertical && a.startsWith("RIGHT")) {
         return { minX: x - w, maxX: x, minY: y - h / 2, maxY: y + h / 2 };
       }
       return { minX: x - w / 2, maxX: x + w / 2, minY: y - h / 2, maxY: y + h / 2 };
@@ -637,13 +642,14 @@ export function runErcAndLint(
           });
         }
         const align = typeof netAttr.body["align"] === "string" ? netAttr.body["align"] : "CENTER_MIDDLE";
+        const rot = typeof netAttr.body["rotation"] === "number" ? netAttr.body["rotation"] : 0;
         visibleLabels.push({
           owner: `WIRE:${rec.id}`,
           text: val,
           kind: "wire_net",
           x: ax,
           y: ay,
-          ...estimateLabelBox(ax, ay, val, align)
+          ...estimateLabelBox(ax, ay, val, align, rot)
         });
       }
 

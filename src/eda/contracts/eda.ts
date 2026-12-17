@@ -1259,12 +1259,44 @@ export type EdaPcbTransactionOp =
       readonly widthMil: number;
     }
   | {
+      readonly op: "add_polyline";
+      readonly net: string;
+      readonly layerId: number;
+      readonly widthMil: number;
+      readonly points: readonly { readonly x: number; readonly y: number }[];
+    }
+  | {
       readonly op: "add_via";
       readonly net: string;
       readonly xMil: number;
       readonly yMil: number;
       readonly holeMil: number;
       readonly diameterMil: number;
+    }
+  | {
+      readonly op: "delete_track";
+      readonly ids: readonly string[];
+    }
+  | {
+      readonly op: "delete_via";
+      readonly ids: readonly string[];
+    }
+  | {
+      readonly op: "delete_net_routing";
+      readonly nets: readonly string[];
+    }
+  | {
+      readonly op: "route_net";
+      readonly net: string;
+      readonly widthMil: number;
+      readonly minWidthMil?: number | undefined;
+    }
+  | {
+      readonly op: "move_silkscreen";
+      readonly ref: string;
+      readonly xMil: number;
+      readonly yMil: number;
+      readonly angle?: number | undefined;
     }
   | {
       readonly op: "clear_routing";
@@ -1279,11 +1311,14 @@ export interface EdaPcbTransactionRequest {
   /** 若任一步骤失败是否自动调用 rollbackCommandGroup 原子回滚（默认 true） */
   readonly rollbackOnError?: boolean | undefined;
   readonly save?: boolean | undefined;
+  /** 仅离线试算碰撞与间距（不打开客户端、不写入画布） */
+  readonly dryRun?: boolean | undefined;
 }
 
 export interface EdaPcbTransactionResult {
   readonly ok: boolean;
   readonly action: "execute" | "undo" | "redo";
+  readonly dryRun?: boolean | undefined;
   readonly groupId?: string | undefined;
   readonly appliedCount: number;
   readonly rolledBack: boolean;
@@ -1292,6 +1327,7 @@ export interface EdaPcbTransactionResult {
   readonly committed?: boolean | undefined;
   readonly saved?: boolean | undefined;
   readonly confirmedCount?: number | undefined;
+  readonly drcNotices?: readonly string[] | undefined;
   readonly errors: readonly string[];
   readonly message: string;
 }
@@ -1410,6 +1446,7 @@ export interface EdaManufactureService {
       readonly signal?: AbortSignal | undefined;
       readonly verifyOnly?: boolean | undefined;
       readonly resumePending?: boolean | undefined;
+      readonly gndPlanePourPlanned?: boolean | undefined;
     }
   ): Promise<EdaAutoRouteResult>;
   captureScreenshots(projectDir: string, options: EdaScreenshotOptions): Promise<EdaScreenshotResult>;

@@ -35,6 +35,7 @@ plugins:
         - "eda_verify_erc"
         - "eda_verify_netlist"
         - "eda_verify_drc"
+        - "eda_quality_audit"
         - "eda_client_netlist"
         - "eda_client_drc"
         - "eda_pcb_ratlines"
@@ -58,6 +59,7 @@ plugins:
         - "eda_sch_replace_component"
         - "eda_sch_mark_nc"
         - "eda_sch_auto_layout"
+        - "eda_sch_polish"
         - "eda_pcb_import_changes"
         - "eda_pcb_stackup"
         - "eda_pcb_rules"
@@ -67,6 +69,7 @@ plugins:
         - "eda_pcb_autoroute"
         - "eda_route_design"
         - "eda_pcb_transaction"
+        - "eda_pcb_optimize"
         - "eda_pcb_import_exchange"
         - "eda_export_mfg"
   - id: tools
@@ -132,6 +135,22 @@ plugins:
     config:
       host: "127.0.0.1"
       port: 3847
+      brand:
+        productName: "LinEDA"
+        productVersion: "1.3.0"
+        tagline: "今天想设计什么电路？"
+        cliCommand: "lineda"
+        stateDir: ".lineda"
+        welcomeChips:
+          - label: "新建板卡设计"
+            prompt: "请帮我从零设计一块嵌入式电路板，先确认核心规格、器件选型与接口需求，再生成原理图与 PCB。"
+          - label: "原理图与 PCB 检查"
+            prompt: "请检查当前工作区中的 .eprj3 工程，执行五级离线校验（ERC/网表/DRC/品质审计）并给出修复建议。"
+          - label: "导出制造文件"
+            prompt: "请核对当前 .eprj3 工程的完整度与 DRC 状态，并准备 Gerber、BOM、坐标文件与交付报告。"
+  - id: lineda-updater
+    packageName: lineda
+    subpath: ./tui/plugins/update
   - id: eda-web-panel
     packageName: lineda
     subpath: ./eda/plugins/web-panel

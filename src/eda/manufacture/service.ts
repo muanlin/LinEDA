@@ -9,6 +9,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { basename } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { isGroundNet } from "../shared/pcb-geometry.ts";
 import type {
   EdaAutoRouteResult,
   EdaClientDfmIssue,
@@ -54,7 +55,7 @@ import { autoRoutePcbGeometry, type AutoRoutePcbOptions, type AutoRoutePcbResult
 import { connectorMouth, reversedMouth, findPlacementRepair } from "../design/auto-place.ts";
 import {
   isRouteTrackCovered, isRouteViaPresent, POSITION_TOLERANCE_MIL, SLOT_CLEARANCE_MIL,
-  prepareRouteTracks, projectCopper, recoverRouteGaps, trackSlotConflict, uncoveredRouteSegments, viaSlotConflict
+  prepareRouteTracks, prepareTransactionOps, projectCopper, recoverRouteGaps, trackSlotConflict, uncoveredRouteSegments, viaSlotConflict
 } from "../design/route-readback.ts";
 import { withProjectWrite } from "../eprj3/project-write.ts";
 import { loadEprj3Project } from "../eprj3/project-loader.ts";
@@ -82,14 +83,55 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function describeTransactionOp(op: EdaPcbTransactionOp | undefined, origIndex: number): string {
+  if (!op) return `operations[${origIndex}]`;
+  if (op.op === "add_via") return `operations[${origIndex}] (${op.net} 过孔 @(${op.xMil},${op.yMil}))`;
+  if (op.op === "add_track") {
+    return `operations[${origIndex}] (${op.net} L${op.layerId} (${op.startX},${op.startY})→(${op.endX},${op.endY}))`;
+  }
+  return `operations[${origIndex}] (${op.op})`;
+}
+
 function transactionDiskMismatches(
   operations: readonly EdaPcbTransactionOp[],
   board: Eprj3PcbGeometry
 ): string[] {
   const issues: string[] = [];
   const lastClear = operations.findLastIndex((op) => op.op === "clear_routing");
-  const tracks = operations.slice(lastClear + 1).filter((op) => op.op === "add_track");
-  const vias = operations.slice(lastClear + 1).filter((op) => op.op === "add_via");
+  const tail = operations.slice(lastClear + 1);
+  const deletedTrackIds = new Set<string>();
+  const deletedViaIds = new Set<string>();
+  const tracks: Extract<EdaPcbTransactionOp, { op: "add_track" }>[] = [];
+  const vias: Extract<EdaPcbTransactionOp, { op: "add_via" }>[] = [];
+  for (const op of tail) {
+    if (op.op === "delete_track") {
+      for (const id of op.ids) deletedTrackIds.add(id);
+    } else if (op.op === "delete_via") {
+      for (const id of op.ids) deletedViaIds.add(id);
+    } else if (op.op === "delete_net_routing") {
+      const netSet = new Set(op.nets);
+      for (let i = tracks.length - 1; i >= 0; i -= 1) {
+        if (netSet.has(tracks[i]!.net)) tracks.splice(i, 1);
+      }
+      for (let i = vias.length - 1; i >= 0; i -= 1) {
+        if (netSet.has(vias[i]!.net)) vias.splice(i, 1);
+      }
+    } else if (op.op === "add_track") {
+      tracks.push(op);
+    } else if (op.op === "add_via") {
+      vias.push(op);
+    }
+  }
+  for (const id of deletedTrackIds) {
+    if (board.tracks.some((t) => t.recordId === id)) {
+      issues.push(`删除的走线 '${id}' 仍残留在磁盘中`);
+    }
+  }
+  for (const id of deletedViaIds) {
+    if (board.vias.some((v) => v.recordId === id)) {
+      issues.push(`删除的过孔 '${id}' 仍残留在磁盘中`);
+    }
+  }
   if (lastClear >= 0) {
     const knownTracks = tracks.map((op) => ({
       netName: op.net, layerId: op.layerId, width: op.widthMil,
@@ -1683,6 +1725,56 @@ for (const [index, op] of operations.entries()) {
     } else if (op.op === "add_via") {
       primitiveIds.push(await createVia(op));
       vias.push(op);
+    } else if (op.op === "delete_track") {
+      if (!eda.pcb_PrimitiveLine || typeof eda.pcb_PrimitiveLine.delete !== "function") {
+        throw new Error("当前客户端未暴露 eda.pcb_PrimitiveLine.delete");
+      }
+      await requireSuccess("delete_track", () => eda.pcb_PrimitiveLine.delete(op.ids));
+    } else if (op.op === "delete_via") {
+      if (!eda.pcb_PrimitiveVia || typeof eda.pcb_PrimitiveVia.delete !== "function") {
+        throw new Error("当前客户端未暴露 eda.pcb_PrimitiveVia.delete");
+      }
+      await requireSuccess("delete_via", () => eda.pcb_PrimitiveVia.delete(op.ids));
+    } else if (op.op === "delete_net_routing") {
+      const netSet = new Set(op.nets || []);
+      const allLines = eda.pcb_PrimitiveLine && typeof eda.pcb_PrimitiveLine.getAll === "function"
+        ? await eda.pcb_PrimitiveLine.getAll().catch(() => [])
+        : [];
+      const lineIds = (allLines || [])
+        .filter((l) => l && typeof l.getState_Net === "function" && netSet.has(String(l.getState_Net() || "")))
+        .map((l) => l.getState_PrimitiveId())
+        .filter(Boolean);
+      if (lineIds.length > 0 && eda.pcb_PrimitiveLine && typeof eda.pcb_PrimitiveLine.delete === "function") {
+        await requireSuccess("delete_net_tracks", () => eda.pcb_PrimitiveLine.delete(lineIds));
+      }
+      const allVias = eda.pcb_PrimitiveVia && typeof eda.pcb_PrimitiveVia.getAll === "function"
+        ? await eda.pcb_PrimitiveVia.getAll().catch(() => [])
+        : [];
+      const viaIds = (allVias || [])
+        .filter((v) => v && typeof v.getState_Net === "function" && netSet.has(String(v.getState_Net() || "")))
+        .map((v) => v.getState_PrimitiveId())
+        .filter(Boolean);
+      if (viaIds.length > 0 && eda.pcb_PrimitiveVia && typeof eda.pcb_PrimitiveVia.delete === "function") {
+        await requireSuccess("delete_net_vias", () => eda.pcb_PrimitiveVia.delete(viaIds));
+      }
+      for (let i = tracks.length - 1; i >= 0; i -= 1) {
+        if (netSet.has(tracks[i].net)) tracks.splice(i, 1);
+      }
+      for (let i = vias.length - 1; i >= 0; i -= 1) {
+        if (netSet.has(vias[i].net)) vias.splice(i, 1);
+      }
+    } else if (op.op === "move_silkscreen") {
+      const compId = compIdByRef.get(op.ref);
+      if (!compId) throw new Error("未找到 PCB 器件 '" + op.ref + "'");
+      if (!eda.pcb_PrimitiveAttribute || typeof eda.pcb_PrimitiveAttribute.getAll !== "function" || typeof eda.pcb_PrimitiveAttribute.modify !== "function") {
+        throw new Error("当前客户端未暴露 eda.pcb_PrimitiveAttribute.getAll/modify");
+      }
+      const attrs = await eda.pcb_PrimitiveAttribute.getAll(compId).catch(() => []);
+      const target = (attrs || []).find((a) => a && typeof a.getState_Key === "function" && a.getState_Key() === "Designator");
+      if (!target) throw new Error("未找到器件 '" + op.ref + "' 的 Designator 丝印属性");
+      const attrPatch = { x: op.xMil, y: op.yMil };
+      if (typeof op.angle === "number") attrPatch.rotation = op.angle;
+      await requireSuccess("move_silkscreen", () => eda.pcb_PrimitiveAttribute.modify(target.getState_PrimitiveId(), attrPatch));
     } else if (op.op === "clear_routing") {
       await requireSuccess("clearRouting", document.clearRouting);
       tracks.length = 0;
@@ -3099,8 +3191,66 @@ return { imported, saved };
         if (req.expectedBoard && JSON.stringify(original) !== JSON.stringify(req.expectedBoard)) {
           throw new Error("候选试布后 PCB 已变化，取消器件移动，需重新回读");
         }
-        const operations = req.operations ?? [];
-        const clearance = Math.max(SLOT_CLEARANCE_MIL, routeOptionsByProject.get(projectKey)?.boardEdgeMarginMil ?? 0);
+        const cachedRouteOpts = routeOptionsByProject.get(projectKey);
+        const clearance = Math.max(SLOT_CLEARANCE_MIL, cachedRouteOpts?.boardEdgeMarginMil ?? 0);
+        const copperClearance = cachedRouteOpts?.clearanceMil ?? 6;
+        const rawOps = req.operations ?? [];
+        const resolvedOps: EdaPcbTransactionOp[] = [];
+        const resolvedOrigIndexMap: number[] = [];
+        let routingBoard = original;
+        for (let ri = 0; ri < rawOps.length; ri += 1) {
+          const op = rawOps[ri]!;
+          if (op.op !== "route_net") {
+            resolvedOps.push(op);
+            resolvedOrigIndexMap.push(ri);
+            routingBoard = projectCopper(routingBoard, [op]);
+            continue;
+          }
+          const minW = op.minWidthMil ?? Math.min(op.widthMil, 10);
+          const routed = autoRoutePcbGeometry(routingBoard, {
+            onlyNet: op.net,
+            clearanceMil: copperClearance,
+            boardEdgeMarginMil: clearance,
+            ...(cachedRouteOpts?.viaHoleMil !== undefined ? { viaHoleMil: cachedRouteOpts.viaHoleMil } : {}),
+            ...(cachedRouteOpts?.viaDiameterMil !== undefined ? { viaDiameterMil: cachedRouteOpts.viaDiameterMil } : {}),
+            netTrackWidthsMil: {
+              [op.net]: { defaultMil: op.widthMil, minMil: minW }
+            }
+          });
+          if (!routed.ok && routed.tracks.length === 0 && routed.vias.length === 0) {
+            throw new Error(
+              `operations[${ri}] (route_net ${op.net}) 未找到无冲突路径；请核对该网是否已连通，或先用 delete_net_routing 腾出周边拥堵通道后重试。`
+            );
+          }
+          const genOps: EdaPcbTransactionOp[] = [
+            ...routed.tracks.map((t) => ({ op: "add_track" as const, ...t })),
+            ...routed.vias.map((v) => ({ op: "add_via" as const, ...v }))
+          ];
+          for (const g of genOps) {
+            resolvedOps.push(g);
+            resolvedOrigIndexMap.push(ri);
+          }
+          routingBoard = projectCopper(routingBoard, genOps);
+        }
+        const prepared = prepareTransactionOps(original, resolvedOps);
+        const operations = prepared.operations;
+        const origIndexes = prepared.origIndexes.map((idx) => resolvedOrigIndexMap[idx] ?? idx);
+        if (req.action === "execute" && operations.length === 0) {
+          return {
+            ok: true,
+            action: "execute",
+            appliedCount: 0,
+            rolledBack: false,
+            committed: true,
+            saved: true,
+            confirmedCount: 0,
+            errors: [],
+            message:
+              prepared.skippedDuplicates > 0
+                ? `所提交走线或过孔均已被同网现有铜层覆盖（自动跳过 ${prepared.skippedDuplicates} 项重复），无需重复写入。`
+                : "无需执行的有效 PCB 操作。"
+          };
+        }
         const moves = Map.groupBy(operations.filter((op) => op.op === "move_component"), (op) => op.ref);
         if (moves.size && original.outline) {
           for (const [ref, changes] of moves) {
@@ -3124,28 +3274,51 @@ return { imported, saved };
           throw new Error("带机械开槽的器件移动后需重新回读位置，请单独提交移动，再布线");
         }
         for (const [index, op] of operations.entries()) {
+          const origIdx = origIndexes[index] ?? index;
           if (op.op === "add_track" && op.layerId !== 1 && op.layerId !== 2 && (op.layerId < 15 || op.layerId > 46)) {
-            throw new Error(`operations[${index}] 需要铜层 ID`);
+            throw new Error(`${describeTransactionOp(op, origIdx)} 需要铜层 ID`);
           }
           const slot = op.op === "add_track" ? trackSlotConflict(op, original.slots, clearance) :
             op.op === "add_via" ? viaSlotConflict(op, original.slots, clearance) : undefined;
-          if (slot) throw new Error(`operations[${index}] 与机械开槽 ${slot.id} 的间距不足 ${clearance} mil`);
+          if (slot) throw new Error(`${describeTransactionOp(op, origIdx)} 与机械开槽 ${slot.id} 的间距不足 ${clearance} mil`);
         }
-        const copperClearance = routeOptionsByProject.get(projectKey)?.clearanceMil ?? 6;
         const projected = projectCopper(original, operations);
-        if (operations.every((op) => op.op === "add_track" || op.op === "add_via")) {
-          let trackIndex = original.tracks.length;
-          for (const [index, op] of operations.entries()) {
-            if (op.op !== "add_track") continue;
-            const gaps = uncoveredRouteSegments(op, projected.tracks.slice(0, trackIndex++));
-            if (gaps.length !== 1 || gaps[0] !== op) {
-              throw new Error(`operations[${index}] 与已有同网铜线重合或过短，未写入。请只提交缺段，使用 eda_pcb_ratlines(net, planRepair=true) 核对。`);
-            }
-          }
+        const enrichOpRefs = (msg: string): string =>
+          msg.replace(/operations\[(\d+)\]/g, (_m, rawIdx: string) => {
+            const k = Number(rawIdx);
+            return describeTransactionOp(operations[k], origIndexes[k] ?? k);
+          });
+        const previewDrcFindings = runLocalDrcGate(
+          { projectName: "", projectDir, sheets: [], pcbs: [projected] },
+          { minClearanceMil: copperClearance, checkRouted: false }
+        ).filter(
+          (f) =>
+            (f.code === "D002" || f.code === "D010" || f.code === "D012" || f.code === "D017") &&
+            Boolean(f.objects?.some((id) => id.startsWith("operations[")))
+        );
+        const drcNotices = previewDrcFindings.slice(0, 12).map((f) => `[${f.code}] ${enrichOpRefs(f.message)}`);
+        if (req.dryRun === true) {
+          return {
+            ok: drcNotices.length === 0,
+            action: req.action,
+            dryRun: true,
+            appliedCount: 0,
+            rolledBack: false,
+            committed: false,
+            saved: false,
+            ...(drcNotices.length > 0 ? { drcNotices } : {}),
+            errors: drcNotices,
+            message:
+              drcNotices.length === 0
+                ? `离线试算通过（共 ${operations.length} 项标准化操作，0 新增间距/锐角违例），未写入画布。`
+                : `离线试算发现 ${previewDrcFindings.length} 处新增间距/锐角违例（未写入画布），请按 drcNotices 调整坐标后再提交。`
+          };
         }
         const newConflict = checkTrackViaClearance(projected, copperClearance)
           .find((finding) => finding.objects?.some((id) => id.startsWith("operations[")));
-        if (newConflict) throw new Error(newConflict.message);
+        if (newConflict) {
+          throw new Error(enrichOpRefs(newConflict.message));
+        }
         const value = await runIsolatedHeadless(cli, projectDir, async (sess) => {
           const res = await cli.invokeSession(sess.sessionId, CLIENT_PCB_TRANSACTION_SCRIPT, {
             args: { action: req.action, name: req.name, operations, rollbackOnError: req.rollbackOnError !== false, save: req.save !== false },
@@ -3214,7 +3387,9 @@ return { imported, saved };
         return {
           ok, action: req.action, ...(groupId ? { groupId } : {}), appliedCount, rolledBack,
           ...(rolledBack ? { rollbackConfirmed, diskConfirmed } : {}), committed, saved,
-          ...(saved ? { confirmedCount: appliedCount } : {}), errors,
+          ...(saved ? { confirmedCount: appliedCount } : {}),
+          ...(drcNotices.length > 0 ? { drcNotices } : {}),
+          errors,
           message
         };
       });
@@ -3266,6 +3441,7 @@ return { imported, saved };
         readonly signal?: AbortSignal | undefined;
         readonly verifyOnly?: boolean | undefined;
         readonly resumePending?: boolean | undefined;
+        readonly gndPlanePourPlanned?: boolean | undefined;
       }
     ): Promise<EdaAutoRouteResult> {
       const signal = options?.signal;
@@ -3515,7 +3691,11 @@ return { imported, saved };
         }
 
         const baseline = clearExisting ? { ...pcb, tracks: [], vias: [] } : pcb;
-        const plan = pendingRoute ? recoverRouteGaps(pcb, pendingRoute.plan) : autoRoutePcbGeometry(baseline, cachedRules);
+        const effectiveRouteOpts =
+          options?.gndPlanePourPlanned === true
+            ? { ...(cachedRules ?? {}), gndPlanePourPlanned: true }
+            : cachedRules;
+        const plan = pendingRoute ? recoverRouteGaps(pcb, pendingRoute.plan) : autoRoutePcbGeometry(baseline, effectiveRouteOpts);
         const routed = pendingRoute ? plan : {
           ...plan, tracks: prepareRouteTracks(baseline, plan.tracks, plan.vias)
         };
@@ -3550,8 +3730,13 @@ return { imported, saved };
           ]);
           const violations = runLocalDrcGate({ ...geom, pcbs: [projected] }, {
             checkRouted: save, minClearanceMil: cachedRules?.clearanceMil
-          }).filter((f) => f.severity === "error" &&
-            (f.code === "D011" || f.objects?.some((id) => id.startsWith("operations["))));
+          }).filter((f) => {
+            if (f.severity !== "error") return false;
+            if (options?.gndPlanePourPlanned === true && f.code === "D011" && f.objects?.[0] && isGroundNet(f.objects[0])) {
+              return false;
+            }
+            return f.code === "D011" || Boolean(f.objects?.some((id) => id.startsWith("operations[")));
+          });
           // 走线合并可能改变宽度和中心线。按最终提交几何复核机械孔槽，包括增量补线。
           const clearance = Math.max(SLOT_CLEARANCE_MIL, cachedRules?.boardEdgeMarginMil ?? 0);
           const conflicts = violations.map((f) => f.message);

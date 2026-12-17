@@ -51,7 +51,7 @@ export function planPcbDesignators(project: LoadedEprj3Project, spec: DesignSpec
     } else if (c.bbox) bodies.set(c.recordId, c.bbox);
   }
   const occupied: BoundingBox2D[] = [...bodies.values(), ...(board.slots ?? []).map((s) => s.bbox)];
-  // 把全部顶层焊盘扩张框纳入避让区，杜绝丝印压焊盘
+  // 把全部顶层焊盘与过孔扩张框纳入避让区，杜绝丝印压焊盘/压过孔
   for (const c of board.components) {
     if (c.isBottomLayer) continue;
     for (const pad of c.pads) {
@@ -66,6 +66,15 @@ export function planPcbDesignators(project: LoadedEprj3Project, spec: DesignSpec
       });
     }
   }
+  for (const v of board.vias) {
+    const r = v.viaDiameter / 2 + 5;
+    occupied.push({
+      minX: v.center.x - r,
+      minY: v.center.y - r,
+      maxX: v.center.x + r,
+      maxY: v.center.y + r
+    });
+  }
   const edits = [];
   const attrs = pcb.mainDoc.activeList.filter((r) => r.type === "ATTR" && r.body["key"] === "Designator" &&
     r.body["layerId"] === 3 && r.body["valueVisible"] === true);
@@ -79,36 +88,40 @@ export function planPcbDesignators(project: LoadedEprj3Project, spec: DesignSpec
     const nearLeft = box.minX - edge.minX < 90;
     const nearRight = edge.maxX - box.maxX < 90;
     search: for (const h of [38, 32, 26, 22]) {
-      const w = Math.ceil(String(body["value"]).length * h * 0.85);
-      for (const offset of [0, -20, 20, -40, 40, -65, 65]) {
-        const candidates: readonly (readonly [number, number])[] = nearLeft
-          ? [
-              [box.maxX + 10, cy - h / 2 + offset],
-              [cx - w / 2 + offset, box.maxY + 10],
-              [cx - w / 2 + offset, box.minY - h - 10],
-              [box.minX - w - 10, cy - h / 2 + offset]
-            ]
-          : nearRight
+      for (const angle of [0, 90] as const) {
+        const textLen = Math.ceil(String(body["value"]).length * h * 0.85);
+        const w = angle === 0 ? textLen : h;
+        const bh = angle === 0 ? h : textLen;
+        for (const offset of [0, -20, 20, -40, 40, -65, 65, -95, 95, -130, 130]) {
+          const candidates: readonly (readonly [number, number])[] = nearLeft
             ? [
-                [box.minX - w - 10, cy - h / 2 + offset],
+                [box.maxX + 10, cy - bh / 2 + offset],
                 [cx - w / 2 + offset, box.maxY + 10],
-                [cx - w / 2 + offset, box.minY - h - 10],
-                [box.maxX + 10, cy - h / 2 + offset]
+                [cx - w / 2 + offset, box.minY - bh - 10],
+                [box.minX - w - 10, cy - bh / 2 + offset]
               ]
-            : [
-                [cx - w / 2 + offset, box.maxY + 9],
-                [cx - w / 2 + offset, box.minY - h - 9],
-                [box.maxX + 9, cy - h / 2 + offset],
-                [box.minX - w - 9, cy - h / 2 + offset]
-              ];
-        for (const [x, y] of candidates) {
-          if (x < edge.minX + edgeMargin || y < edge.minY + edgeMargin ||
-              x + w > edge.maxX - edgeMargin || y + h > edge.maxY - edgeMargin ||
-              occupied.some((o) => x < o.maxX + 6 && x + w > o.minX - 6 && y < o.maxY + 6 && y + h > o.minY - 6)) continue;
-          occupied.push({ minX: x, minY: y, maxX: x + w, maxY: y + h });
-          edits.push({ type: "ATTR", id, body: { ...body, x: roundCoord(x, 2), y: roundCoord(y, 2),
-            origin: "LEFT_BOTTOM", angle: 0, fontSize: h } });
-          break search;
+            : nearRight
+              ? [
+                  [box.minX - w - 10, cy - bh / 2 + offset],
+                  [cx - w / 2 + offset, box.maxY + 10],
+                  [cx - w / 2 + offset, box.minY - bh - 10],
+                  [box.maxX + 10, cy - bh / 2 + offset]
+                ]
+              : [
+                  [cx - w / 2 + offset, box.maxY + 9],
+                  [cx - w / 2 + offset, box.minY - bh - 9],
+                  [box.maxX + 9, cy - bh / 2 + offset],
+                  [box.minX - w - 9, cy - bh / 2 + offset]
+                ];
+          for (const [x, y] of candidates) {
+            if (x < edge.minX + edgeMargin || y < edge.minY + edgeMargin ||
+                x + w > edge.maxX - edgeMargin || y + bh > edge.maxY - edgeMargin ||
+                occupied.some((o) => x < o.maxX + 6 && x + w > o.minX - 6 && y < o.maxY + 6 && y + bh > o.minY - 6)) continue;
+            occupied.push({ minX: x, minY: y, maxX: x + w, maxY: y + bh });
+            edits.push({ type: "ATTR", id, body: { ...body, x: roundCoord(x, 2), y: roundCoord(y, 2),
+              origin: "LEFT_BOTTOM", angle, fontSize: h } });
+            break search;
+          }
         }
       }
     }
@@ -1431,13 +1444,23 @@ async function instantiateInStagedProject(
     if (!wi.net) continue;
     const root = findWire(i);
     if (compHasFlag.has(root)) continue;
-    const prevIdx = bestLabelWireByComp.get(root);
-    // 严格要求纯水平单段（杜绝多点折线的竖直首段被贴上竖直标签压住电阻本体）
+    // 每个无旗标信号网连通分量选择最长水平导线作为唯一可见标签载体；
+    // 若仅有纯竖直段（如 R9–C5 间的短竖线），不强行显示竖直导线标签以免压住右侧阻容标称值（如 100kΩ）
+    const hasHorizontalSeg = (pts: readonly (readonly [number, number])[]): boolean => {
+      for (let k = 0; k + 1 < pts.length; k += 1) {
+        if (Math.abs(pts[k]![1] - pts[k + 1]![1]) < 0.5 && Math.abs(pts[k]![0] - pts[k + 1]![0]) >= 12) {
+          return true;
+        }
+      }
+      return false;
+    };
     const horizontal = wi.points.length === 2 && Math.abs(wi.points[0]![1] - wi.points[1]![1]) < 0.5;
+    const prevIdx = bestLabelWireByComp.get(root);
     const previous = prevIdx === undefined ? undefined : validWires[prevIdx];
     const prevHorizontal = Boolean(
       previous && previous.points.length === 2 && Math.abs(previous.points[0]![1] - previous.points[1]![1]) < 0.5
     );
+    if (!hasHorizontalSeg(wi.points)) continue;
     if (!previous || (horizontal === prevHorizontal ? wi.totalLen > previous.totalLen : horizontal)) {
       bestLabelWireByComp.set(root, i);
     }
@@ -1521,8 +1544,12 @@ async function instantiateInStagedProject(
     const port = f.kind === "port";
     const left = f.rotation === 180;
     const reach = width + (portItems.some((p) => p.net === f.net) ? 45 : 0);
-    obsList.push({ minX: f.x - (port && left ? reach : 14), minY: f.y - 14,
-      maxX: f.x + (port && !left ? reach : 14), maxY: f.y + 14 });
+    obsList.push({
+      minX: f.x - (port && left ? reach : 16),
+      minY: f.y - (f.kind === "ground" ? 28 : 12),
+      maxX: f.x + (port && !left ? reach : 16),
+      maxY: f.y + (f.kind === "power" ? 28 : 12)
+    });
     obstaclesByPage.set(pageName, obsList);
   }
   // 将全部原理图导线线段（含安全边距）与引脚外引区纳入障碍集合，杜绝 Designator/Name 标注压线

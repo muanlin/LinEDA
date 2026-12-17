@@ -32,6 +32,7 @@ import {
   type EdaPcbViaRuleSpec
 } from "../contracts/eda.ts";
 import { createEdaManufactureService } from "../manufacture/service.ts";
+import { planPolishTracks, planRerouteNets } from "../design/pcb-optimize.ts";
 import { withEdaOutcome } from "../shared/outcome.ts";
 
 export interface EdaManufacturePluginConfig {
@@ -67,7 +68,7 @@ function reqStr(args: Record<string, unknown>, key: string): string {
   return v.trim();
 }
 
-function parsePcbTransactionOp(raw: unknown, index: number): EdaPcbTransactionOp {
+export function parsePcbTransactionOp(raw: unknown, index: number): EdaPcbTransactionOp {
   const at = `operations[${index}]`;
   if (!isRecord(raw)) throw new Error(`${at} 必须是对象`);
   const op = raw["op"];
@@ -84,6 +85,14 @@ function parsePcbTransactionOp(raw: unknown, index: number): EdaPcbTransactionOp
     const value = raw[key];
     if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`${at}.${key} 必须是有限数值`);
     return value;
+  };
+  const stringArray = (key: string): string[] => {
+    const value = raw[key];
+    if (!Array.isArray(value) || value.length === 0) throw new Error(`${at}.${key} 必须是非空字符串数组`);
+    return value.map((item, i) => {
+      if (typeof item !== "string" || !item.trim()) throw new Error(`${at}.${key}[${i}] 必须是非空字符串`);
+      return item.trim();
+    });
   };
   switch (op) {
     case "move_component": {
@@ -113,6 +122,28 @@ function parsePcbTransactionOp(raw: unknown, index: number): EdaPcbTransactionOp
         startX: number("startX"), startY: number("startY"), endX: number("endX"), endY: number("endY")
       };
     }
+    case "add_polyline": {
+      allow("net", "layerId", "widthMil", "points");
+      const layerId = number("layerId");
+      const widthMil = number("widthMil");
+      if (!Number.isInteger(layerId) || layerId <= 0 || widthMil <= 0) {
+        throw new Error(`${at} 的 layerId 必须是正整数，widthMil 必须大于零`);
+      }
+      const rawPts = raw["points"];
+      if (!Array.isArray(rawPts) || rawPts.length < 2) {
+        throw new Error(`${at}.points 必须是至少包含 2 个坐标点的数组 [{x, y}, ...]`);
+      }
+      const points = rawPts.map((pt, pi) => {
+        if (!isRecord(pt)) throw new Error(`${at}.points[${pi}] 必须是 {x, y} 对象`);
+        const x = pt["x"];
+        const y = pt["y"];
+        if (typeof x !== "number" || !Number.isFinite(x) || typeof y !== "number" || !Number.isFinite(y)) {
+          throw new Error(`${at}.points[${pi}] 的 x/y 必须是有限数值`);
+        }
+        return { x, y };
+      });
+      return { op, net: nonempty("net"), layerId, widthMil, points };
+    }
     case "add_via": {
       allow("net", "xMil", "yMil", "holeMil", "diameterMil");
       const holeMil = number("holeMil");
@@ -120,11 +151,44 @@ function parsePcbTransactionOp(raw: unknown, index: number): EdaPcbTransactionOp
       if (holeMil <= 0 || diameterMil <= holeMil) throw new Error(`${at} 需要 0 < holeMil < diameterMil`);
       return { op, net: nonempty("net"), xMil: number("xMil"), yMil: number("yMil"), holeMil, diameterMil };
     }
+    case "delete_track":
+      allow("ids");
+      return { op, ids: stringArray("ids") };
+    case "delete_via":
+      allow("ids");
+      return { op, ids: stringArray("ids") };
+    case "delete_net_routing": {
+      allow("nets", "net");
+      if (raw["nets"] !== undefined) {
+        return { op, nets: stringArray("nets") };
+      }
+      if (raw["net"] !== undefined) {
+        return { op, nets: [nonempty("net")] };
+      }
+      throw new Error(`${at} 需要 nets (字符串数组) 或 net (字符串)`);
+    }
+    case "route_net": {
+      allow("net", "widthMil", "minWidthMil");
+      const widthMil = number("widthMil");
+      if (widthMil <= 0) throw new Error(`${at}.widthMil 必须大于零`);
+      const minWidthMil = raw["minWidthMil"] === undefined ? undefined : number("minWidthMil");
+      if (minWidthMil !== undefined && (minWidthMil <= 0 || minWidthMil > widthMil)) {
+        throw new Error(`${at}.minWidthMil 必须满足 0 < minWidthMil <= widthMil`);
+      }
+      return { op, net: nonempty("net"), widthMil, minWidthMil };
+    }
+    case "move_silkscreen": {
+      allow("ref", "xMil", "yMil", "angle");
+      const angle = raw["angle"] === undefined ? undefined : number("angle");
+      return { op, ref: nonempty("ref"), xMil: number("xMil"), yMil: number("yMil"), angle };
+    }
     case "clear_routing":
       allow();
       return { op };
     default:
-      throw new Error(`${at}.op 必须是 move_component、add_track、add_via 或 clear_routing`);
+      throw new Error(
+        `${at}.op 必须是 move_component、add_track、add_polyline、add_via、route_net、delete_track、delete_via、delete_net_routing、move_silkscreen 或 clear_routing`
+      );
   }
 }
 
@@ -737,7 +801,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
         tools.register({
           name: "eda_pcb_autoroute",
           description:
-            "【底层】新设计布线优先用 eda_route_design；本工具用于 verifyOnly/resumePending 回读补线或用户指定引擎。执行 PCB 自动布线并原生保存（默认 strategy='netclass_astar' 自研优先：采用 LinEDA 规则驱动双层正交 A* 布线器实现功率加粗、敏感信号避让 SW 与 EP 散热过孔并经官方 API 原生写入；嘉立创内置引擎 client_ultrafast / client / auto 作为可选策略。clearExisting=true 会删除所有已有走线与过孔，仅在用户明确要求整板重布且确认可丢弃铜线时使用；失败后不得用它重试。支持 fanoutFinePitch=true 原生批量扇出。返回 stalled=true 时停止写入。保存后查飞线和 DRC，局部补线须先通过 eda_pcb_ratlines(net, planRepair=true) 求候选，禁止直连飞线。",
+            "【底层备选自动布线】仅在用户明确要求自动布线或 verifyOnly/resumePending 回读补线时使用；默认应由模型基于精确焊盘坐标用 eda_pcb_transaction(add_polyline/add_track/add_via) 手动走线，避免机械僵硬的自动布线结果。clearExisting=true 会删除所有已有走线与过孔，仅在用户明确要求整板重布且确认可丢弃铜线时使用；失败后不得用它重试。返回 stalled=true 时停止写入。",
           parameters: {
             type: "object",
             properties: {
@@ -1151,7 +1215,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
         tools.register({
           name: "eda_pcb_transaction",
           description:
-            "基于嘉立创官方命令组事务（beginCommandGroup / commitCommandGroup / rollbackCommandGroup / undoLastCommandGroup / redoLastCommandGroup）执行原子级 PCB 批量编辑，出错可一键回滚（需 Build 模式）。",
+            "【主力手工布线与精修工具】基于嘉立创官方命令组事务（beginCommandGroup / commitCommandGroup / rollbackCommandGroup / undoLastCommandGroup / redoLastCommandGroup）执行原子级 PCB 批量编辑（多段折线走线 add_polyline、单段走线 add_track、过孔 add_via、按网删线 delete_net_routing、删指定线/过孔 delete_track/delete_via、微调器件 move_component、平移位号丝印 move_silkscreen 消除 D018），写入前自动离线碰撞预检，出错可一键回滚（需 Build 模式）。",
           parameters: {
             type: "object",
             properties: {
@@ -1164,12 +1228,30 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               name: { type: "string", description: "可选：事务命令组名称" },
               rollbackOnError: { type: "boolean", description: "任一步骤失败时是否原子回滚整组操作（默认 true）" },
               save: { type: "boolean", description: "提交后是否自动保存（默认 true）" },
+              dryRun: { type: "boolean", description: "可选：仅在本地离线毫秒级试算本批操作是否引入 D002/D010/D012/D017 间距或锐角违例，不打开客户端也不写入画布；复杂拥挤区建议先 dryRun=true 试跑 1–3 条网络再正式提交" },
               operations: {
                 type: "array",
-                description: "execute 时必填。move_component: ref,xMil?,yMil?,angle?,layer?；移动卧贴插座要按封装本地开口角加器件角复核，不能仅凭器件角判定朝向。C47647 左边 90°、右边 270°；add_track: net,layerId,startX,startY,endX,endY,widthMil；add_via: net,xMil,yMil,holeMil,diameterMil；clear_routing 无其他字段。坐标以 mil 为单位。",
+                description:
+                  "execute 时必填。add_polyline: net,layerId(1=顶层,2=底层),widthMil,points:[{x,y},...]（2–4 脚信号网推荐手画折线）；route_net: net,widthMil,minWidthMil?（≥5 脚高扇出电源网如 VBUS/VDD555 或拥挤难绕单网推荐使用，基于现有铜线避让生成单网 0 冲突走线并保持其余网络不变，避免在思考中手算几十段坐标耗尽 Token）；add_track: net,layerId,startX,startY,endX,endY,widthMil；add_via: net,xMil,yMil,holeMil,diameterMil；delete_net_routing: nets:[...] 或 net:'...'（拆指定网络全部走线与过孔，保留其余网络）；delete_track: ids:[...]；delete_via: ids:[...]；move_component: ref,xMil?,yMil?,angle?,layer?；move_silkscreen: ref,xMil,yMil,angle?（平移器件顶层位号丝印消除 D018 压过孔/焊盘）；clear_routing 无其他字段。所有坐标以 mil 为单位。",
                 items: {
                   type: "object",
-                  properties: { op: { type: "string", enum: ["move_component", "add_track", "add_via", "clear_routing"] } },
+                  properties: {
+                    op: {
+                      type: "string",
+                      enum: [
+                        "add_polyline",
+                        "route_net",
+                        "add_track",
+                        "add_via",
+                        "delete_net_routing",
+                        "delete_track",
+                        "delete_via",
+                        "move_component",
+                        "move_silkscreen",
+                        "clear_routing"
+                      ]
+                    }
+                  },
                   required: ["op"]
                 }
               }
@@ -1191,22 +1273,31 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               ...(typeof args["name"] === "string" ? { name: args["name"] } : {}),
               ...(ops.length > 0 ? { operations: ops } : {}),
               ...(typeof args["rollbackOnError"] === "boolean" ? { rollbackOnError: args["rollbackOnError"] } : {}),
-              ...(typeof args["save"] === "boolean" ? { save: args["save"] } : {})
+              ...(typeof args["save"] === "boolean" ? { save: args["save"] } : {}),
+              ...(typeof args["dryRun"] === "boolean" ? { dryRun: args["dryRun"] } : {})
             });
             return JSON.stringify(withEdaOutcome({ ...res }, {
               status: res.ok
                 ? "succeeded"
-                : res.rolledBack && res.rollbackConfirmed && res.diskConfirmed
+                : res.dryRun
                   ? "failed"
-                  : "partial",
+                  : res.rolledBack && res.rollbackConfirmed && res.diskConfirmed
+                    ? "failed"
+                    : "partial",
               summary: res.message,
-              nextStep: res.ok
-                ? "继续运行 PCB DRC 并复核修改结果。"
-                : res.rolledBack && res.rollbackConfirmed && res.diskConfirmed
-                  ? "事务已验证恢复到写入前状态；按 errors 中的具体原因修正后再提交。"
-                  : res.committed && res.saved
-                    ? "其余操作已提交并保存，只有 errors 中列出的走线未能写入。调用 eda_pcb_ratlines 重新获取飞线，用 planRepair=true 对单网试算合法路径；同一条飞线两次未成功则停止并在交付报告中列出。"
-                    : "画布或磁盘状态未确认；隔离会话已关闭。不要再次写入，先在嘉立创EDA客户端打开目标工程并核对实际几何。"
+              nextStep: res.dryRun
+                ? res.ok
+                  ? "离线试算通过，去掉 dryRun=true 正式提交本批走线。"
+                  : "按 drcNotices 中的具体坐标调整本批 1–3 条网络后重试，切勿在单轮内同时规划全板。"
+                : res.ok
+                  ? res.drcNotices?.length
+                    ? "本批已写入，但 drcNotices 提示存在新增间距/锐角违例，请优先用 delete_net_routing + add_polyline 修正后再继续下一批 1–3 条网络。"
+                    : "本批走线已落盘确认，继续规划并提交下一批 1–3 条网络；全部信号布完后执行铺铜与 DRC。"
+                  : res.rolledBack && res.rollbackConfirmed && res.diskConfirmed
+                    ? "事务已验证恢复到写入前状态；按 errors 中的具体原因修正后再提交。"
+                    : res.committed && res.saved
+                      ? "其余操作已提交并保存，只有 errors 中列出的走线未能写入。调用 eda_pcb_ratlines 重新获取飞线，用 planRepair=true 对单网试算合法路径；同一条飞线两次未成功则停止并在交付报告中列出。"
+                      : "画布或磁盘状态未确认；隔离会话已关闭。先用 eda_geometry_query(detail='routing') 核对实际几何后再补缺段。"
             }));
           }
         }),
@@ -1241,6 +1332,106 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               ...(typeof args["save"] === "boolean" ? { save: args["save"] } : {})
             });
             return JSON.stringify(res);
+          }
+        }),
+
+        tools.register({
+          name: "eda_pcb_optimize",
+          description:
+            "PCB 走线精修与无回归局部优化：action='polish_tracks' 执行无损共线碎段合并与冗余过孔桥消除；action='reroute_nets' 仅拆除指定 1–4 条高绕行/多过孔网络并保留其余走线作为障碍局部重布。内置离线 DRC 与严格改善守卫，未变好自动放弃，变好后经官方事务原子提交并保存。",
+          parameters: {
+            type: "object",
+            properties: {
+              projectDir: { type: "string", description: "工作区内的 .eprj3 工程目录相对路径" },
+              action: {
+                type: "string",
+                enum: ["polish_tracks", "reroute_nets"],
+                description: "精修动作：polish_tracks=全局共线合并与多余过孔消除；reroute_nets=局部拆线重布指定网络"
+              },
+              nets: {
+                type: "array",
+                items: { type: "string" },
+                description: "action='reroute_nets' 时必填：待局部重布的 1–4 条网络名（建议取自 eda_quality_audit.topTargets）"
+              },
+              clearanceMil: { type: "number", description: "可选：异网走线安全间距（mil，默认 6.5）" },
+              dryRun: { type: "boolean", description: "可选：仅试算精修前后指标不提交到客户端（默认 false）" }
+            },
+            required: ["projectDir", "action"],
+            additionalProperties: false
+          },
+          execute: async (args) => {
+            const projectDir = reqStr(args, "projectDir");
+            const action = args["action"] === "reroute_nets" ? "reroute_nets" : "polish_tracks";
+            const clearanceMil =
+              typeof args["clearanceMil"] === "number" && Number.isFinite(args["clearanceMil"])
+                ? args["clearanceMil"]
+                : undefined;
+            const dryRun = args["dryRun"] === true;
+            const geom = await eprj3.queryGeometry(projectDir);
+            const pcb = geom.pcbs[0];
+            if (!pcb) throw new Error("工程中未找到 PCB 文档");
+
+            const cachedSpec = eprj3.getCachedDesignSpec?.(projectDir);
+            const autoPlaceRules =
+              cachedSpec?.pcb?.autoPlace && typeof cachedSpec.pcb.autoPlace === "object"
+                ? cachedSpec.pcb.autoPlace.trackRules
+                : undefined;
+            const netTrackWidthsMil = autoPlaceRules?.length
+              ? Object.fromEntries(
+                  autoPlaceRules.flatMap((rule) =>
+                    rule.nets.map((n) => [n, { defaultMil: rule.defaultMil, minMil: rule.minMil }] as const)
+                  )
+                )
+              : undefined;
+            const rerouteOptions = {
+              ...(clearanceMil !== undefined ? { clearanceMil } : {}),
+              ...(netTrackWidthsMil ? { netTrackWidthsMil } : {})
+            };
+
+            const plan =
+              action === "reroute_nets"
+                ? planRerouteNets(
+                    pcb,
+                    Array.isArray(args["nets"])
+                      ? args["nets"].filter((x): x is string => typeof x === "string" && x.trim() !== "")
+                      : [],
+                    Object.keys(rerouteOptions).length > 0 ? rerouteOptions : undefined
+                  )
+                : planPolishTracks(pcb, clearanceMil !== undefined ? { clearanceMil } : undefined);
+
+            if (dryRun || !plan.improved) {
+              return JSON.stringify({
+                ok: true,
+                applied: false,
+                dryRun,
+                action: plan.action,
+                improved: plan.improved,
+                before: plan.before,
+                after: plan.after,
+                summary: plan.summary
+              });
+            }
+
+            if (!mfg.runPcbTransaction) {
+              throw new Error("当前制造服务未启用 runPcbTransaction，无法提交精修结果");
+            }
+            const tx = await mfg.runPcbTransaction(projectDir, {
+              action: "execute",
+              name: `eda_pcb_optimize:${action}`,
+              operations: plan.operations,
+              rollbackOnError: true,
+              save: true
+            });
+            return JSON.stringify({
+              ok: tx.ok,
+              applied: tx.ok,
+              action: plan.action,
+              improved: plan.improved,
+              before: plan.before,
+              after: plan.after,
+              summary: tx.ok ? plan.summary : `客户端提交失败并已回滚: ${tx.message}`,
+              transaction: tx
+            });
           }
         })
       ];

@@ -6,9 +6,28 @@
 
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import * as nodeSea from "node:sea";
 import { resolveLinEdaPackageRoot } from "./eda/shared/package-root.ts";
 
+interface SeaAssetApiLike {
+  isSea?: () => boolean;
+  getAsset?: (key: string, encoding?: string) => string | ArrayBuffer;
+}
+
 function readPackageVersion(): string {
+  try {
+    const seaApi = nodeSea as unknown as SeaAssetApiLike;
+    if (typeof seaApi.isSea === "function" && seaApi.isSea() === true && typeof seaApi.getAsset === "function") {
+      const embedded = seaApi.getAsset("package.json", "utf8");
+      const raw = typeof embedded === "string" ? embedded : Buffer.from(embedded).toString("utf-8");
+      const pkg = JSON.parse(raw) as { version?: unknown };
+      if (typeof pkg.version === "string" && pkg.version.trim() !== "") {
+        return pkg.version.trim();
+      }
+    }
+  } catch {
+    // 回退文件系统读取
+  }
   const pkgPath = resolve(resolveLinEdaPackageRoot(import.meta.url), "package.json");
   try {
     const raw = readFileSync(pkgPath, "utf-8");

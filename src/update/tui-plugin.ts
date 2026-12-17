@@ -1,6 +1,7 @@
 import { rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
+import * as nodeSea from "node:sea";
 import { stripVTControlCharacters } from "node:util";
 import { CommandRegistryKey, definePlugin, DialogServiceKey, PLUGIN_API_VERSION, type DialogService, type SlashCommandDefinition, type SlashCommandIo } from "lincode/sdk";
 import { resolveLinEdaPackageRoot } from "../eda/shared/package-root.ts";
@@ -8,6 +9,43 @@ import { installedPrefix, scheduleInstall } from "./installer.ts";
 import { prepareFrameworkArchive } from "./framework-source.ts";
 import { checkForUpdate, compareVersion, downloadRelease, hasProductUpdateAccess, latestFrameworkVersion } from "./releases.ts";
 import { APP_VERSION } from "../version.ts";
+
+interface SeaRuntimeLike {
+  isSea?: () => boolean;
+  getAsset?: (key: string, encoding?: string) => string | ArrayBuffer;
+}
+
+function isSeaRuntime(): boolean {
+  try {
+    const api = nodeSea as unknown as SeaRuntimeLike;
+    return typeof api.isSea === "function" && api.isSea() === true;
+  } catch {
+    return false;
+  }
+}
+
+function readLinCodeRuntimeVersion(): string {
+  if (isSeaRuntime()) {
+    try {
+      const api = nodeSea as unknown as SeaRuntimeLike;
+      const raw = api.getAsset?.("lincode-package.json", "utf8");
+      if (raw !== undefined) {
+        const text = typeof raw === "string" ? raw : Buffer.from(raw).toString("utf-8");
+        const parsed: unknown = JSON.parse(text);
+        if (typeof parsed === "object" && parsed !== null && "version" in parsed && typeof parsed.version === "string") {
+          return parsed.version;
+        }
+      }
+    } catch {
+      // 回退常规 require
+    }
+  }
+  const runtime: unknown = createRequire(import.meta.url)("lincode/package.json");
+  if (typeof runtime !== "object" || runtime === null || !("version" in runtime) || typeof runtime.version !== "string") {
+    throw new Error("无法读取当前 LinCode 版本");
+  }
+  return runtime.version;
+}
 
 const UPDATE_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -89,14 +127,15 @@ export default definePlugin({
     const commands = ctx.get(CommandRegistryKey);
     const dialog = ctx.getOptional(DialogServiceKey);
     const appRoot = resolveLinEdaPackageRoot(import.meta.url);
-    const canInstall = Boolean(installedPrefix(appRoot));
-    const runtime: unknown = createRequire(import.meta.url)("lincode/package.json");
-    if (typeof runtime !== "object" || runtime === null || !("version" in runtime) || typeof runtime.version !== "string") {
-      throw new Error("无法读取当前 LinCode 版本");
-    }
-    const runtimeVersion = runtime.version;
+    const seaMode = isSeaRuntime();
+    const canInstall = !seaMode && Boolean(installedPrefix(appRoot));
+    const runtimeVersion = readLinCodeRuntimeVersion();
     let applying = false;
     const frameworkUpdate: SlashCommandDefinition["execute"] = async ({ io }) => {
+      if (seaMode) {
+        io.info(`当前为单文件桌面版（LinEDA v${APP_VERSION} / LinCode v${runtimeVersion}），框架已随整包一体构建，请执行 /update 检查并获取新版 LinEDA。`);
+        return;
+      }
       if (applying) {
         io.warn("正在处理更新。");
         return;
@@ -153,6 +192,15 @@ export default definePlugin({
           return;
         }
         if (!canInstall) {
+          if (seaMode) {
+            const release = await checkForUpdate(APP_VERSION, { force: true });
+            if (!release) {
+              io.info(`LinEDA v${APP_VERSION}，当前已是最新正式版。`);
+            } else {
+              io.info(`发现 LinEDA v${release.version}（内置 LinCode v${release.lincodeVersion}），请前往 GitHub Releases 下载新版安装包：https://github.com/muanlin/LinEDA/releases/tag/v${release.version}`);
+            }
+            return;
+          }
           io.warn("当前运行源码，整包更新仅适用于已安装的稳定版。更新项目内的框架请用 /update rely。");
           return;
         }

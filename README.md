@@ -2,7 +2,7 @@
 
 基于 **LinCode**「牢固的基础框架 + 可插拔的业务插件」理念构建的本地 TypeScript **AI EDA Agent**，面向 **嘉立创EDA专业版 CLI（`lceda-pro` / `easyeda-pro`）** 与 **`.eprj3` 文件夹工程格式**，覆盖原理图设计、PCB 布局布线、多级电气与规则校验、多模态视觉自检与制造文件导出全流程。
 
-> **当前版本：1.2.8**。LinEDA 以「应用包 + LinCode 运行时依赖」形态发布：唯一运行时依赖为 `lincode`，九个 EDA 插件经 `lineda/eda/plugins/*` 公开子路径由 LinCode 宿主装配。两套 TUI 配置通过 [LinEDA Logo 插件](src/tui/plugins/logo.ts) 加载欢迎页标志。已提供 `.eprj3` 离线引擎、嘉立创EDA CLI 桥接、六项离线校验、制造导出与 Web EDA 面板。可用样板见 [基准目录](docs/benchmarks/README.md) 与 [Type-C LDO 基准](examples/08-typec-ldo-benchmark/design.spec.json)，客户端和制造交付结果按每次运行的证据验收。
+> **当前版本：1.3.0**。LinEDA 以「应用包 + LinCode 运行时依赖」形态发布：唯一运行时依赖为 `lincode`，九个 EDA 插件经 `lineda/eda/plugins/*` 公开子路径由 LinCode 宿主装配。两套 TUI 配置通过 [LinEDA Logo 插件](src/tui/plugins/logo.ts) 加载欢迎页标志。已提供 `.eprj3` 离线引擎、嘉立创EDA CLI 桥接、六项离线校验、制造导出与 Web EDA 面板。可用样板见 [基准目录](docs/benchmarks/README.md) 与 [Type-C LDO 基准](examples/08-typec-ldo-benchmark/design.spec.json)，客户端和制造交付结果按每次运行的证据验收。
 
 ## 核心设计理念
 

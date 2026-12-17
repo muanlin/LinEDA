@@ -26,6 +26,8 @@ import {
   type Eprj3ProjectSummary
 } from "../contracts/eda.ts";
 import { createEprj3EngineService } from "../eprj3/service.ts";
+import { padBounds, roundCoord } from "../eprj3/units.ts";
+import { polishSchematicLabelsInPlace } from "../design/sch-polish.ts";
 import { withEdaOutcome } from "../shared/outcome.ts";
 import { trackRepeatedSignature } from "../shared/convergence.ts";
 
@@ -418,7 +420,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
       const geometryTool: ToolDefinition = {
         name: "eda_geometry_query",
         description:
-          "只读提取 `.eprj3` 工程几何信息。默认 detail='summary' 返回紧凑摘要（器件坐标/封装/板框/统计，节省 85%+ Token）；需要逐脚/逐焊盘坐标时传 detail='pins'，需要走线与过孔 recordId/坐标（供客户端工具定位）传 detail='routing'（可配合 net 过滤），全量原始几何传 detail='full'。",
+          "只读提取 `.eprj3` 工程几何信息。默认 detail='summary' 返回紧凑摘要（器件坐标/封装/板框/统计，节省 85%+ Token）；需要逐脚/逐焊盘精确坐标与焊盘宽高（w/h，已按器件旋转换算）时传 detail='pins'（手动 PCB 布线建议加 scope='pcb' 避免被原理图引脚截断），需要走线与过孔 recordId/坐标传 detail='routing'（可配合 net 过滤），全量原始几何传 detail='full'。",
         parameters: {
           type: "object",
           properties: {
@@ -426,7 +428,12 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
             detail: {
               type: "string",
               enum: ["summary", "pins", "routing", "full"],
-              description: "输出粒度：summary（默认，紧凑摘要）、pins（含引脚/焊盘坐标）、routing（走线/过孔 recordId 与坐标，支持 net 过滤）、full（全量原始几何）"
+              description: "输出粒度：summary（默认，紧凑摘要）、pins（含引脚/焊盘坐标与 PCB 焊盘宽高 w/h）、routing（走线/过孔 recordId 与坐标，支持 net 过滤）、full（全量原始几何）"
+            },
+            scope: {
+              type: "string",
+              enum: ["both", "pcb", "sch"],
+              description: "可选（配合 summary/pins）：仅返回 pcb 或 sch 几何，默认 both；手动 PCB 走线时传 'pcb' 可一次拿到全部焊盘精确坐标与尺寸"
             },
             net: {
               type: "string",
@@ -442,6 +449,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
             args["detail"] === "full" || args["detail"] === "pins" || args["detail"] === "routing"
               ? args["detail"]
               : "summary";
+          const scope = args["scope"] === "pcb" || args["scope"] === "sch" ? args["scope"] : "both";
           const netFilter =
             typeof args["net"] === "string" && args["net"].trim() !== "" ? args["net"].trim() : undefined;
           const report = await engine.queryGeometry(projectDir);
@@ -486,39 +494,59 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
             projectName: report.projectName,
             projectDir: report.projectDir,
             detail,
-            sheets: report.sheets.map((s) => ({
-              sheetName: s.sheetName,
-              wireCount: s.wires.length,
-              components: s.components
-                .filter((c) => c.kind === "component")
-                .map((c) => ({
-                  ref: c.designator,
-                  value: c.value,
-                  origin: c.origin,
-                  rot: c.rotation,
-                  bbox: c.bbox,
-                  ...(detail === "pins"
-                    ? { pins: c.pins.map((p) => ({ n: p.number, name: p.name, at: p.sheetAt, net: p.netName })) }
-                    : { pinCount: c.pins.length })
-                }))
-            })),
-            pcbs: report.pcbs.map((p) => ({
-              pcbName: p.pcbName,
-              outline: p.outline ? { bbox: p.outline.bbox, wMil: p.outline.widthMil, hMil: p.outline.heightMil } : null,
-              trackCount: p.tracks.length,
-              viaCount: p.vias.length,
-              components: p.components.map((c) => ({
-                ref: c.designator,
-                fp: c.footprintName,
-                origin: c.origin,
-                angle: c.angle,
-                layer: c.isBottomLayer ? "bottom" : "top",
-                bbox: c.bbox,
-                ...(detail === "pins"
-                  ? { pads: c.pads.map((pd) => ({ n: pd.number, at: pd.pcbAt, net: pd.netName })) }
-                  : { padCount: c.pads.length })
-              }))
-            }))
+            ...(scope !== "both" ? { scope } : {}),
+            ...(scope !== "pcb"
+              ? {
+                  sheets: report.sheets.map((s) => ({
+                    sheetName: s.sheetName,
+                    wireCount: s.wires.length,
+                    components: s.components
+                      .filter((c) => c.kind === "component")
+                      .map((c) => ({
+                        ref: c.designator,
+                        value: c.value,
+                        origin: c.origin,
+                        rot: c.rotation,
+                        bbox: c.bbox,
+                        ...(detail === "pins"
+                          ? { pins: c.pins.map((p) => ({ n: p.number, name: p.name, at: p.sheetAt, net: p.netName })) }
+                          : { pinCount: c.pins.length })
+                      }))
+                  }))
+                }
+              : {}),
+            ...(scope !== "sch"
+              ? {
+                  pcbs: report.pcbs.map((p) => ({
+                    pcbName: p.pcbName,
+                    outline: p.outline ? { bbox: p.outline.bbox, wMil: p.outline.widthMil, hMil: p.outline.heightMil } : null,
+                    trackCount: p.tracks.length,
+                    viaCount: p.vias.length,
+                    components: p.components.map((c) => ({
+                      ref: c.designator,
+                      fp: c.footprintName,
+                      origin: c.origin,
+                      angle: c.angle,
+                      layer: c.isBottomLayer ? "bottom" : "top",
+                      bbox: c.bbox,
+                      ...(detail === "pins"
+                        ? {
+                            pads: c.pads.map((pd) => {
+                              const box = padBounds(pd.pcbAt, pd.width, pd.height, c.angle);
+                              return {
+                                n: pd.number,
+                                at: pd.pcbAt,
+                                w: roundCoord(box.maxX - box.minX, 1),
+                                h: roundCoord(box.maxY - box.minY, 1),
+                                net: pd.netName
+                              };
+                            })
+                          }
+                        : { padCount: c.pads.length })
+                    }))
+                  }))
+                }
+              : {})
           };
           return JSON.stringify(compact);
         }
@@ -549,7 +577,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
 
       const planAttempts = new Map<string, string[]>();
 
-      let draft: { id: string; design: Record<string, unknown> } | undefined;
+      let draft: { id: string; design: Record<string, unknown>; noOpCount?: number; lastSummary?: string } | undefined;
       let latestPlan: {
         readonly id: string;
         readonly raw: Record<string, unknown>;
@@ -582,13 +610,47 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
           let noOpPatch = false;
           if (args["draftId"] !== undefined || args["patch"] !== undefined) {
             if (raw !== undefined) throw new Error("design 与 draftId + patch 只能选一种");
-            if (!draft || draft.id !== args["draftId"]) throw new Error("draftId 无效或已过期，请核对最近预检结果");
+            const requestedId = args["draftId"];
+            if ((!draft || draft.id !== requestedId) && latestPlan && latestPlan.id === requestedId) {
+              draft = { id: latestPlan.id, design: structuredClone(latestPlan.raw), noOpCount: 0, lastSummary: "" };
+            }
+            if (!draft || draft.id !== requestedId) throw new Error("draftId 无效或已过期，请核对最近预检结果");
             if (args["patch"] === undefined) {
               return JSON.stringify({ draftOnly: true, draftId: draft.id, design: draft.design,
                 nextStep: "仅读回未通过的草稿。用相同 draftId + patch 修订后预检。" });
             }
             const revised = reviseDesign(draft.design, args["patch"]);
             noOpPatch = JSON.stringify(revised) === JSON.stringify(draft.design);
+            if (noOpPatch) {
+              const nextNoOp = (draft.noOpCount ?? 0) + 1;
+              draft = { ...draft, noOpCount: nextNoOp };
+              const stop = nextNoOp >= 3;
+              if (stop) {
+                draft = { ...draft, noOpCount: 0 };
+              }
+              const projectName = typeof draft.design["projectName"] === "string" ? draft.design["projectName"] : "design";
+              const msg = `已拒绝无效重复提交（第 ${nextNoOp} 次）：本次 patch 与当前草稿完全一致、产生了 0 改动！请勿原样复读上一次参数。`;
+              return JSON.stringify(withEdaOutcome(
+                {
+                  ok: false,
+                  rejected: "no-op-patch",
+                  noOpPatch: true,
+                  projectName,
+                  draftId: draft.id,
+                  error: msg,
+                  ...(draft.lastSummary ? { previousErrorSummary: draft.lastSummary } : {}),
+                  ...(stop ? { convergence: { attempt: nextNoOp, stop: true, reason: "连续 3 次提交无改动的重复 patch" } } : {})
+                },
+                {
+                  status: "failed",
+                  summary: msg,
+                  nextStep: stop
+                    ? "停止重复提交相同 patch；请向用户报告当前剩余错误与需要确认的修改方案。"
+                    : "必须对报错项做实质修改（例如把缺失引脚追加进 patch.nets 目标网络，或降低细间距网络过高的 minMil，或用 patch.removeComponents 移除多余器件）；若不确定当前草稿内容，可只传 draftId（不传 patch）读回原草稿。",
+                  code: stop ? "convergence-stop" : "NO_OP_PATCH"
+                }
+              ));
+            }
             raw = revised;
             const edgeRefs = (pcb: unknown): string[] => isPlainObj(pcb) && Array.isArray(pcb["edgeAccess"])
               ? pcb["edgeAccess"].flatMap((item: unknown) => isPlainObj(item) && typeof item["ref"] === "string" ? [item["ref"]] : [])
@@ -613,11 +675,15 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
           const { footprintNotes } = input;
           const missing = missingPcbLayout(raw);
           const report = missing ? { ...checked, ok: false, errors: [...checked.errors, missing] } : checked;
-          draft = report.ok ? undefined : { id: randomUUID(), design: structuredClone(raw) };
+          const errSummary = report.errors.slice(0, 5).map((e) => `[${e.code}] ${e.message}`).join("；");
           if (report.ok) {
             planAttempts.delete(report.projectName);
           }
           const planId = report.ok ? randomUUID() : undefined;
+          // 即使预检无 error，也保留草稿句柄（绑定到 planId），确保模型看到 PRE013 等 warning 时可直接用 draftId + patch 原地修正
+          draft = report.ok && planId !== undefined
+            ? { id: planId, design: structuredClone(raw), noOpCount: 0, lastSummary: "" }
+            : { id: randomUUID(), design: structuredClone(raw), noOpCount: 0, lastSummary: errSummary };
           if (planId !== undefined) latestPlan = { id: planId, input, raw: structuredClone(raw) };
           const includeGeometry = args["includeGeometry"] === true;
           const payload = includeGeometry
@@ -713,7 +779,9 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
               : "";
           const nextStep = report.ok
             ? raw["schematicOnly"] === true ? "仅原理图预检通过，构建后不要布线。"
-              : "将 planId 交给 eda_project_build；新建时省略 projectDir 和 overwrite，设计变更后重新预检。库试布只作初筛，机械孔槽以工程回读为准。"
+              : report.warnings.length > 0 && planId !== undefined
+                ? `预检无错误但存在 ${report.warnings.length} 项警告，请先核对警告并用 draftId=${planId} + patch 原地修正后再构建；确认无误后再将 planId 交给 eda_project_build。`
+                : "将 planId 交给 eda_project_build；新建时省略 projectDir 和 overwrite，设计变更后重新预检。库试布只作初筛，机械孔槽以工程回读为准。"
             : convergence
               ? "停止修改 DesignSpec；向用户报告该错误、已尝试的修正与需要用户提供的信息。"
               : firstIssue
@@ -729,14 +797,16 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
               ...(removedEdges.length ? {
                 edgeWarning: `本次数组整体替换已移除 ${removedEdges.join("、")} 的板边约束。若仍需，请恢复完整 edgeAccess 和 place。`
               } : {}),
-              ...(draft ? { draftId: draft.id } : {}),
+              ...(draft && (!report.ok || report.warnings.length > 0) ? { draftId: draft.id } : {}),
               ...(planId !== undefined ? { planId } : {}),
               ...(convergence ? { convergence } : {})
             },
             {
               status: !report.ok || convergence ? "failed" : "succeeded",
-              summary: report.ok ? "离线写入预检通过。" : firstIssue?.message ?? "离线写入预检未通过。",
-              nextStep: draft && !convergence ? "用本次 draftId + patch 局部修订。" + nextStep : nextStep,
+              summary: report.ok
+                ? (report.warnings.length > 0 ? `离线写入预检通过（含 ${report.warnings.length} 项待核对警告）。` : "离线写入预检通过。")
+                : firstIssue?.message ?? "离线写入预检未通过。",
+              nextStep: !report.ok && draft && !convergence ? "用本次 draftId + patch 局部修订。" + nextStep : nextStep,
               ...(convergence ? { code: "convergence-stop" } : (!report.ok && firstIssue ? { code: firstIssue.code } : {}))
             }
           ));
@@ -923,7 +993,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
             plan: compactPlan,
             ...(failedPlan && draft ? { draftId: draft.id } : {}),
             ...(result.written && isPlainObj(hydrated) && hydrated["schematicOnly"] !== true && isPlainObj(hydrated["nets"])
-              ? { availableNets: Object.keys(hydrated["nets"]), routeHint: "已配置 autoPlace.trackRules 时 eda_route_design 只传 projectDir，不要重新猜测网名。" }
+              ? { availableNets: Object.keys(hydrated["nets"]), routeHint: "默认采用模型主导的交互式手动走线：先调用 eda_geometry_query(detail='pins', scope='pcb') 读取焊盘精确坐标与宽高(w/h)，每轮只处理 1–3 条网络立即调用 eda_pcb_transaction：2–4 脚信号网手画 add_polyline/add_via，≥5 脚高扇出电源网（如 VBUS/VDD555）或拥挤单网直接用 { op:'route_net', net, widthMil, minWidthMil? } 避免单轮心算耗尽 Token，GND 留给过孔+双层 eda_pcb_pour 汇流。" }
               : {}),
             ...(footprintNotes.length ? { footprintNotes } : {})
           };
@@ -935,7 +1005,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
               firstIssue?.message ?? "工程尚未完成客户端保存和发布。",
             nextStep: success
               ? isPlainObj(hydrated) && hydrated["schematicOnly"] === true ? "仅构建了原理图，请复核 ERC。PCB 未放置器件，不可布线或交付制造。"
-              : "需要布线时先执行 eda_route_design，已配置 autoPlace.trackRules 就仅传 projectDir。完成后复核铺铜、飞线、客户端 DRC 和截图。"
+              : "开始 PCB 交互式手动布线：先调用 eda_pcb_rules(action='configure') 写入线宽与间距规则，再用 eda_geometry_query(detail='pins', scope='pcb') 读取焊盘坐标与宽高(w/h)；每轮只处理 1–3 条网络并立即调用 eda_pcb_transaction（2–4 脚信号网手画 add_polyline/add_via，≥5 脚高扇出电源网或拥挤单网直接用 { op:'route_net', net, widthMil, minWidthMil? } 避免思考耗尽 Token），GND 留给地过孔与双层 eda_pcb_pour 汇流。完成后复核飞线、客户端 DRC 和截图。"
               : firstIssue
                 ? `按 ${firstIssue.fieldPath ?? "对应 DesignSpec 字段"} 修正：${firstIssue.fixHint}；用 draftId + patch 重新预检。`
                 : "检查 saved、written 和错误详情；若返回 stageDir，使用 eda_project_retry_publish，不要重新构建。",
@@ -985,7 +1055,40 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
         }
       };
 
-      for (const tool of [inspectTool, geometryTool, planTool, copyTool, buildTool, retryPublishTool]) {
+      const schPolishTool: ToolDefinition = {
+        name: "eda_sch_polish",
+        description:
+          "原理图原地无损精修：对指定工程的 `.esch2` 器件可见文字（Designator / Name）执行避让平移，一键消除 L007 文字压线/压件警告；完全不触碰 `.epcb2` 与已布线 PCB。",
+        parameters: {
+          type: "object",
+          properties: {
+            projectDir: { type: "string", description: "工作区内的 .eprj3 工程目录路径" },
+            refs: {
+              type: "array",
+              items: { type: "string" },
+              description: "可选：仅微调指定位号的文字属性（默认对全页存在碰撞的可见文字自动避让）"
+            }
+          },
+          required: ["projectDir"],
+          additionalProperties: false
+        },
+        async execute(args) {
+          const projectDir = normalizeProjectDirArg(String(args["projectDir"] ?? ""));
+          const refs = Array.isArray(args["refs"])
+            ? args["refs"].filter((r): r is string => typeof r === "string" && r.trim() !== "")
+            : undefined;
+          const res = await polishSchematicLabelsInPlace(config.rootDir, projectDir, refs?.length ? { refs } : undefined);
+          return JSON.stringify(withEdaOutcome({ ...res }, {
+            status: "succeeded",
+            summary: res.message,
+            nextStep: res.attrsMoved > 0
+              ? "已原地微调原理图文字。建议复跑 eda_verify_all 或 eda_quality_audit 确认 L007 清零。"
+              : "原理图文字无碰撞，无需再次微调。"
+          }));
+        }
+      };
+
+      for (const tool of [inspectTool, geometryTool, planTool, copyTool, buildTool, retryPublishTool, schPolishTool]) {
         ctx.onDispose(tools.register(tool));
       }
     }

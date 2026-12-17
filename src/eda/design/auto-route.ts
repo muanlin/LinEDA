@@ -54,6 +54,11 @@ export interface AutoRoutePcbOptions {
   readonly skipNets?: readonly string[] | undefined;
   /** 局部补线只处理指定网络，保持其他网络铜线及散热过孔不变。 */
   readonly onlyNet?: string | undefined;
+  /**
+   * 双层板 GND 平面感知模式：计划后续执行双面 GND 铺铜时，跳过跨板点对点 GND 宽线路由
+   * （避免粗地线树切碎顶/底层信号通道导致大量过孔），改为在 SMD 地焊盘附近自动打就近缝合地过孔。
+   */
+  readonly gndPlanePourPlanned?: boolean | undefined;
 }
 
 export interface AutoRoutePcbResult {
@@ -1285,7 +1290,13 @@ function routeOnGrid(
   };
 
   // 3. 按工程优先级逐网布线（SW 开关热回路 -> BOOT 自举 -> VIN/VOUT 功率轨 -> FB/EN 敏感控制 -> 普通信号 -> GND）
+  const gndPlaneActive = options?.gndPlanePourPlanned === true && !options?.onlyNet && !pcb.hasBottomLayerComponents;
   const skipNetSet = new Set((options?.skipNets ?? []).map((n) => n.trim().toUpperCase()));
+  if (gndPlaneActive) {
+    for (const netName of padsByNet.keys()) {
+      if (isGroundNet(netName)) skipNetSet.add(netName.trim().toUpperCase());
+    }
+  }
   const baseNetEntries = [...padsByNet.entries()]
     .filter(([netName, pads]) => (!options?.onlyNet || netName === options.onlyNet) && pads.length >= 2 && !skipNetSet.has(netName.trim().toUpperCase()))
     .sort(([nA, pA], [nB, pB]) => {
@@ -1384,6 +1395,84 @@ function routeOnGrid(
       for (const segment of previousTracks) newTracks.push(segment);
       for (const via of previousVias) newVias.push(via);
       break;
+    }
+  }
+
+  // 协商拥塞拆线重布：若首轮全部布通但仍有高绕行网络（实际长度 >= 2.25× 曼哈顿下界），将最差网络前置重排一次择优
+  if (!options?.onlyNet && passResult.unroutedNets.length === 0 && bestOrder.length >= 3) {
+    const mstLen = (pads: readonly FlatPad[]): number => {
+      const edges = buildPadMstEdges(pads, existingGroups);
+      return edges.reduce((acc, [u, v]) =>
+        acc + Math.abs(pads[u]!.pad.pcbAt.x - pads[v]!.pad.pcbAt.x) + Math.abs(pads[u]!.pad.pcbAt.y - pads[v]!.pad.pcbAt.y), 0);
+    };
+    const netLenMap = new Map<string, number>();
+    for (const seg of newTracks) {
+      netLenMap.set(seg.net, (netLenMap.get(seg.net) ?? 0) + Math.hypot(seg.endX - seg.startX, seg.endY - seg.startY));
+    }
+    const detourNets = bestOrder
+      .map(([name, pads]) => {
+        const lower = mstLen(pads);
+        const actual = netLenMap.get(name) ?? 0;
+        return { name, actual, ratio: lower >= 60 ? actual / lower : 1 };
+      })
+      .filter((item) => !isGroundNet(item.name) && item.actual >= 280 && item.ratio >= 2.25)
+      .sort((a, b) => b.ratio - a.ratio)
+      .slice(0, 3)
+      .map((item) => item.name);
+    if (detourNets.length > 0) {
+      const detourSet = new Set(detourNets);
+      const reordered = [
+        ...bestOrder.filter(([n]) => detourSet.has(n)),
+        ...bestOrder.filter(([n]) => !detourSet.has(n))
+      ];
+      const costOf = (tList: readonly RoutedTrackSegment[], vList: readonly RoutedVia[]): number =>
+        tList.reduce((acc, s) => acc + Math.hypot(s.endX - s.startX, s.endY - s.startY), 0) + vList.length * 180;
+      const prevTracks = newTracks.slice();
+      const prevVias = newVias.slice();
+      const prevCost = costOf(prevTracks, prevVias);
+      const candRes = runPass(reordered);
+      if (candRes.unroutedNets.length === 0 && costOf(newTracks, newVias) < prevCost * 0.96) {
+        bestOrder = reordered;
+        passResult = candRes;
+      } else {
+        newTracks.length = 0;
+        newVias.length = 0;
+        for (const s of prevTracks) newTracks.push(s);
+        for (const v of prevVias) newVias.push(v);
+      }
+    }
+  }
+
+  // 双层板 GND 平面感知模式：在非地网络布通后，为尚未就近接地的 SMD 地焊盘簇补打低阻抗缝合地过孔，辅助双面覆铜汇流
+  if (gndPlaneActive && passResult.unroutedNets.length === 0) {
+    for (const [netName, pads] of padsByNet.entries()) {
+      if (!isGroundNet(netName)) continue;
+      for (const fp of pads) {
+        if (fp.pad.holeDiameter !== undefined && fp.pad.holeDiameter > 0) continue;
+        const alreadyAnchored = allCurrentVias().some(
+          (v) => v.net === netName && Math.hypot(v.xMil - fp.pad.pcbAt.x, v.yMil - fp.pad.pcbAt.y) <= 160
+        );
+        if (alreadyAnchored) continue;
+        const offsets: readonly (readonly [number, number])[] = [
+          [0, -40], [0, 40], [40, 0], [-40, 0],
+          [35, -35], [-35, -35], [35, 35], [-35, 35],
+          [0, -60], [0, 60], [60, 0], [-60, 0]
+        ];
+        for (const [dx, dy] of offsets) {
+          const vx = roundCoord(fp.pad.pcbAt.x + dx, 1);
+          const vy = roundCoord(fp.pad.pcbAt.y + dy, 1);
+          if (isViaClear(netName, vx, vy, false)) {
+            newVias.push({
+              net: netName,
+              xMil: vx,
+              yMil: vy,
+              holeMil: effectiveViaHoleMil,
+              diameterMil: effectiveViaDiameterMil
+            });
+            break;
+          }
+        }
+      }
     }
   }
 

@@ -33,6 +33,7 @@ function classifyTool(name: string): Exclude<ToolCategory, "all"> {
   if (
     name.startsWith("eda_verify_") ||
     name.startsWith("eda_client_") ||
+    name === "eda_quality_audit" ||
     name === "eda_independent_review" ||
     name === "eda_render_screenshot"
   ) {
@@ -60,13 +61,22 @@ function scoreMatch(name: string, description: string, tokens: readonly string[]
   const lowerName = name.toLowerCase();
   const lowerDesc = description.toLowerCase();
   let score = 0;
+  let matchedTokens = 0;
   for (const token of tokens) {
-    if (lowerName === token) score += 20;
-    else if (lowerName.includes(token)) score += 8;
-    else if (lowerDesc.includes(token)) score += 3;
-    else return 0;
+    if (lowerName === token) {
+      score += 20;
+      matchedTokens += 1;
+    } else if (lowerName.includes(token)) {
+      score += 8;
+      matchedTokens += 1;
+    } else if (lowerDesc.includes(token)) {
+      score += 3;
+      matchedTokens += 1;
+    }
   }
-  return score;
+  if (matchedTokens === 0) return 0;
+  // 全部关键词均命中时给予额外加权，同时允许单次查询用空格拼接多个意图词一次检出多个工具
+  return matchedTokens === tokens.length ? score + 10 : score;
 }
 
 export function createEdaToolSearchPlugin(): PluginDefinition<Record<string, never>> {
@@ -179,7 +189,7 @@ export function createEdaToolSearchPlugin(): PluginDefinition<Record<string, nev
             id: "eda-tool-search-lazy-loading",
             contribute() {
               return [
-                "工具采用按需懒加载：首轮仅提供核心高频工具。当需要铺铜（eda_pcb_pour）、飞线（eda_pcb_ratlines）、手动修线（eda_pcb_transaction）、客户端 DRC/网表（eda_client_drc/eda_client_netlist）、截图（eda_render_screenshot）、交付报告（eda_delivery_report）、制造导出（eda_export_mfg）、几何查询（eda_geometry_query）或原理图/CLI/器件库专项工具时，先调用 eda_tool_search(query/category/names) 检索，命中工具的完整定义会在下一轮自动加载。"
+                "当需要快速定位铺铜（eda_pcb_pour）、飞线（eda_pcb_ratlines）、手动修线（eda_pcb_transaction）、走线精修（eda_pcb_optimize）、原理图文字精修（eda_sch_polish）、品质自检（eda_quality_audit）、独立评审（eda_independent_review）、客户端 DRC/网表（eda_client_drc/eda_client_netlist）、截图（eda_render_screenshot）、交付报告（eda_delivery_report）、制造导出（eda_export_mfg）、几何查询（eda_geometry_query）或 CLI/器件库专项工具时，可使用 eda_tool_search(query/category/names) 检索。"
               ];
             }
           })

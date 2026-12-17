@@ -1,0 +1,17 @@
+{
+  "productName": "LinEDA",
+  "windowTitle": "LinEDA",
+  "loadingText": "正在启动 LinEDA 硬件设计工作台…",
+  "cliCommand": "lineda",
+  "dataDirName": "LinEDA",
+  "homeDirName": ".lineda",
+  "homeDirEnvVar": "LINEDA_HOME_DIR",
+  "dataDirEnvVar": "LINEDA_DESKTOP_DATA_DIR",
+  "backendExeEnvVar": "LINEDA_BACKEND_EXE",
+  "backendExeNames": ["lineda-backend.exe", "lineda.exe"],
+  "devEntryRelPath": "bin/lineda.ts",
+  "devNodeArgs": "--conditions=lineda-source",
+  "defaultLiveConfig": "eda-deepseek-web.yaml",
+  "defaultMockConfig": "eda-web.yaml",
+  "pickWorkspaceDescription": "选择 LinEDA 硬件工程工作区目录"
+}

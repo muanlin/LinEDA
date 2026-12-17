@@ -1079,8 +1079,11 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
     });
   }
 
-  // 6. PRE013/PRE014/PRE015: 极性与引脚语义启发式预警（基于真实符号引脚名，不阻断构建）
-  warnings.push(...checkDesignPolarity(spec, pinsByRef));
+  // 6. PRE013/PRE014/PRE015: 极性与引脚语义门禁（电源对地二极管正向直短为 error 阻断，其余启发式为 warning）
+  for (const issue of checkDesignPolarity(spec, pinsByRef)) {
+    if (issue.severity === "error") errors.push(issue);
+    else warnings.push(issue);
+  }
 
   return {
     ok: errors.length === 0,

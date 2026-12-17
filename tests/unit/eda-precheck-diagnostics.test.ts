@@ -334,9 +334,116 @@ describe("极性/引脚语义启发式门禁 (PRE013/PRE014/PRE015)", () => {
       }
     );
     const report = runPrewriteConnectivityGate(spec, true);
-    const pre013 = report.warnings.filter((w) => w.code === "PRE013");
+    const pre013 = report.errors.filter((w) => w.code === "PRE013");
     assert.ok(pre013.some((w) => w.ref === "D1" && w.message.includes("缺少供电回路")), JSON.stringify(pre013));
     assert.ok(pre013.some((w) => w.ref === "D2" && w.message.includes("缺少供电回路")), JSON.stringify(pre013));
+  });
+
+  it("TVS 二极管阳极接电源/阴极接地时 PRE013 硬阻断(error)，且 LED1+CHRG# 识别无供电回路并硬阻断", () => {
+    const spec = makePolaritySpec(
+      [
+        {
+          ref: "D1", value: "SMF5.0A", symbol: "SMF5.0A_C2980403", footprint: "SOD-123FL",
+          customPins: [
+            { number: "1", name: "A", x: -20, y: 0 },
+            { number: "2", name: "K", x: 20, y: 0 }
+          ]
+        },
+        {
+          ref: "LED1", value: "绿色", symbol: "19-217/GHC-YR1S2/3T", footprint: "LED0603-RD",
+          customPins: [
+            { number: "1", name: "K", x: -20, y: 0 },
+            { number: "2", name: "A", x: 20, y: 0 }
+          ]
+        },
+        { ref: "R4", value: "1k", symbol: "RES", footprint: "R0603" },
+        {
+          ref: "U1", value: "TP4056", symbol: "TP4056", footprint: "ESOP-8",
+          customPins: [{ number: "7", name: "CHRG#", x: 30, y: 0 }]
+        }
+      ],
+      {
+        VBUS: ["D1.1"],
+        GND: ["D1.2", "LED1.1"],
+        CHRG_LED: ["LED1.2", "R4.1"],
+        CHRG_N: ["R4.2", "U1.7"]
+      }
+    );
+    const report = runPrewriteConnectivityGate(spec, true);
+    assert.equal(report.ok, false, "TVS 阳极接 VBUS 阴极接 GND 属于正向直短，必须以 error 阻断");
+    assert.ok(
+      report.errors.some((e) => e.code === "PRE013" && e.ref === "D1" && e.message.includes("正向直短")),
+      JSON.stringify(report.errors)
+    );
+    assert.ok(
+      report.errors.some((e) => e.code === "PRE013" && e.ref === "LED1" && e.message.includes("缺少供电回路")),
+      JSON.stringify(report.errors)
+    );
+  });
+
+  it("开漏指示灯被上拉电阻并联到地（VBUS-R4-CHRG_N-LED2-GND 反逻辑分流）时 PRE013 硬阻断(error)", () => {
+    const spec = makePolaritySpec(
+      [
+        {
+          ref: "LED2", value: "绿色LED 0603", symbol: "KT-0603G", footprint: "LED0603-RD",
+          customPins: [
+            { number: "1", name: "K", x: -20, y: 0 },
+            { number: "2", name: "A", x: 20, y: 0 }
+          ]
+        },
+        { ref: "R4", value: "1kΩ", symbol: "RES", footprint: "R0603" },
+        {
+          ref: "U1", value: "TP4056-MS", symbol: "TP4056-MS", footprint: "SOP-8-EP",
+          customPins: [{ number: "7", name: "CHRG", x: 30, y: 0 }, { number: "4", name: "VCC", x: -30, y: 0 }]
+        }
+      ],
+      {
+        VBUS: ["U1.4", "R4.1"],
+        CHRG_N: ["U1.7", "R4.2", "LED2.2"],
+        GND: ["LED2.1"]
+      }
+    );
+    const report = runPrewriteConnectivityGate(spec, true);
+    assert.equal(report.ok, false);
+    assert.ok(
+      report.errors.some((e) => e.code === "PRE013" && e.ref === "LED2" && e.message.includes("逻辑颠倒")),
+      JSON.stringify(report.errors)
+    );
+  });
+
+  it("LED 与限流电阻并联在同一对网络间时 PRE013 硬阻断(error)（复现 LED1/R12 并联短接）", () => {
+    const spec = makePolaritySpec(
+      [
+        {
+          ref: "LED1", value: "红色 LED 0603", symbol: "LED", footprint: "LED0603-RD",
+          customPins: [
+            { number: "1", name: "A", x: -20, y: 0 },
+            { number: "2", name: "K", x: 20, y: 0 }
+          ]
+        },
+        { ref: "R12", value: "180", symbol: "RES", footprint: "R0603" },
+        {
+          ref: "Q2", value: "AO3400A", symbol: "NMOS", footprint: "SOT-23-3",
+          customPins: [
+            { number: "1", name: "G", x: -20, y: 0 },
+            { number: "2", name: "S", x: 20, y: -10 },
+            { number: "3", name: "D", x: 20, y: 10 }
+          ]
+        }
+      ],
+      {
+        LED_A: ["LED1.1", "R12.1"],
+        LED_K: ["LED1.2", "R12.2", "Q2.3"],
+        GND: ["Q2.2"],
+        PWM_OUT: ["Q2.1"]
+      }
+    );
+    const report = runPrewriteConnectivityGate(spec, true);
+    assert.equal(report.ok, false, "LED 与限流电阻并联必须以 PRE013 error 硬阻断");
+    assert.ok(
+      report.errors.some((e) => e.code === "PRE013" && e.ref === "LED1" && e.message.includes("并联")),
+      JSON.stringify(report.errors)
+    );
   });
 
   it("NPN 集电极直接接地而发射极未接地时报 PRE014（复现本轮 Q1 C/E 假设）", () => {

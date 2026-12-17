@@ -1,6 +1,10 @@
 # Node / TypeScript
 node_modules/
 dist/
+dist-desktop/
+dist-desktop-obj/
+dist-desktop-bin/
+dist-sea/
 build/
 coverage/
 *.tsbuildinfo

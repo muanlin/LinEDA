@@ -1185,12 +1185,18 @@ export function checkMaterializedDesign(
     return trials.length ? { ...checked, placementTrials: trials } : checked;
   }
   const failed = selected.unroutedNets;
+  const highMinFailed = failed.filter((net) => {
+    const rules = typeof spec.pcb?.autoPlace === "object" ? spec.pcb.autoPlace.trackRules ?? [] : [];
+    return rules.some((r) => r.nets.includes(net) && r.minMil >= 16);
+  });
   const report: Eprj3PlanReport = { ...checked, ok: false, placementTrials: trials, errors: [...checked.errors, {
     code: "PRE020", severity: "error", fieldPath: "pcb",
     message: `选中布局试布未通过：${failed.join("、") || selected.drcErrors[0]}。已拦截构建。`,
     fixHint: selected.drcErrors.some((error) => error.startsWith("D004"))
       ? "核对 D004 焊盘间距和工艺要求。同封装内部冲突无法通过平移解决，应复核封装或换型，不得擅自降低指定间距（若用户未指定更高值且封装固有净距满足 >= 6.5 mil 工艺下限，可核对 routeClearanceMil）。"
-      : "检查板边出线空间和布局，保持电气下限，用 draftId + patch 修订后重试布。"
+      : highMinFailed.length > 0
+        ? `未布通网络 ${highMinFailed.join("、")} 的 trackRules.minMil >= 16 mil，在 USB-C/SOIC 等细间距焊盘间容易因线太宽无法穿线；建议将 ${highMinFailed.join("、")} 的 minMil 降至 10–12 mil（保留 defaultMil=20），或适当放宽板框/调整布局后重试布。`
+        : "检查板边出线空间和布局，保持电气下限，用 draftId + patch 修订后重试布。"
   }] };
   // 对锁定板边件只做一次对照试算，不改变原计划或锁定坐标。
   if (failed.length && spec.pcb?.edgeAccess?.length) {

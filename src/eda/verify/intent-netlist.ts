@@ -27,6 +27,8 @@ import type {
 } from "../contracts/eda.ts";
 import { parseEngineeringValue } from "../design/spec-validator.ts";
 import { checkTp4056xCharging, findProgrammingOhms, supportsChargingCheck, TP4056X_DATASHEET } from "../design/battery-charging.ts";
+import { checkDesignPolarity } from "../design/polarity-gate.ts";
+import { collectSemanticPowerNets, isGroundNet, isPowerNetName } from "../shared/net-semantics.ts";
 import { roundCoord } from "../eprj3/units.ts";
 import type { ExtractedSchNetlist } from "./erc-lint.ts";
 
@@ -248,6 +250,10 @@ export function runDesignIntentGate(
   ];
 
   // I003 自动兜底：按真实符号引脚名识别阳极(A/+)与阴极(K/-)（兼容嘉立创官方 LED 常见 1=K, 2=A 以及预设 1=A, 2=K）
+  const semanticPowerNets = spec ? collectSemanticPowerNets(spec) : undefined;
+  const isPowerNet = (net: string): boolean =>
+    Boolean(semanticPowerNets?.has(net.trim())) || isPowerNetName(net) || PWR_RE.test(net);
+  const flaggedLedRefs = new Set<string>();
   for (const [ref, info] of schCompMap.entries()) {
     const specComp = specCompMap.get(ref);
     const isLed =
@@ -266,7 +272,8 @@ export function runDesignIntentGate(
 
     const netA = schNetlist.pinToNet.get(`${ref}.${aPin.number}`);
     const netK = schNetlist.pinToNet.get(`${ref}.${kPin.number}`);
-    if ((netA && GND_RE.test(netA)) || (netK && PWR_RE.test(netK))) {
+    if ((netA && isGroundNet(netA)) || (netK && isPowerNet(netK))) {
+      flaggedLedRefs.add(ref);
       findings.push({
         gate: "intent",
         code: "I003",
@@ -274,6 +281,28 @@ export function runDesignIntentGate(
         message: `LED 极性疑似反接：'${ref}' 阳极(pin ${aPin.number}/${aPin.name})='${netA ?? "?"}'，阴极(pin ${kPin.number}/${kPin.name})='${netK ?? "?"}'`,
         objects: [ref],
         fixHint: `请核对 '${ref}' 极性（阳极 pin ${aPin.number} 应接高电位/限流电阻，阴极 pin ${kPin.number} 应接 GND 或低电位）`
+      });
+    }
+  }
+  // 同步执行 DesignSpec 级极性/开漏回路检查（PRE013/PRE014），防止预检未拦截的开漏分流反接在 eda_verify_all 中静默报 0 警告
+  if (spec) {
+    const pinsByRef = new Map<string, readonly { readonly number: string; readonly name: string; readonly x: number; readonly y: number }[]>();
+    for (const [ref, info] of schCompMap.entries()) {
+      pinsByRef.set(
+        ref,
+        info.comp.pins.map((p) => ({ number: p.number, name: p.name, x: p.local.x, y: p.local.y }))
+      );
+    }
+    for (const issue of checkDesignPolarity(spec, pinsByRef)) {
+      if (issue.code !== "PRE013" && issue.code !== "PRE014") continue;
+      if (issue.ref && flaggedLedRefs.has(issue.ref) && issue.code === "PRE013") continue;
+      findings.push({
+        gate: "intent",
+        code: "I003",
+        severity: issue.severity,
+        message: issue.message,
+        objects: [issue.ref ?? issue.net ?? issue.code],
+        fixHint: issue.fixHint
       });
     }
   }

@@ -12,21 +12,21 @@ const readOnlyTools = [
   "eda_independent_review", "eda_design_plan",
   "eda_cli_doctor", "eda_cli_doc_api", "eda_cli_sessions", "eda_cli_functions", "eda_cli_format_validate",
   "eda_lib_search", "eda_lib_resolve", "eda_lib_pins", "eda_lib_footprint", "eda_lib_cbb",
-  "eda_verify_all", "eda_verify_erc", "eda_verify_netlist", "eda_verify_drc",
+  "eda_verify_all", "eda_verify_erc", "eda_verify_netlist", "eda_verify_drc", "eda_quality_audit",
   "eda_client_netlist", "eda_client_drc", "eda_pcb_ratlines", "eda_render_screenshot",
   "eda_delivery_report", "eda_design_rules", "eda_research", "web_search", "web_fetch",
   "eda_workflow_stage", "eda_skill_guide", "eda_skill_check"
 ];
 const buildTools = [
   "eda_project_build", "eda_project_copy", "eda_project_retry_publish", "eda_cli_open_preview", "eda_cli_invoke",
-  "eda_cli_mode", "eda_cli_server", "eda_sch_replace_component", "eda_sch_mark_nc", "eda_sch_auto_layout",
+  "eda_cli_mode", "eda_cli_server", "eda_sch_replace_component", "eda_sch_mark_nc", "eda_sch_auto_layout", "eda_sch_polish",
   "eda_pcb_import_changes", "eda_pcb_stackup", "eda_pcb_rules", "eda_pcb_auto_layout", "eda_pcb_fanout", "eda_pcb_pour",
-  "eda_pcb_autoroute", "eda_route_design", "eda_pcb_transaction", "eda_pcb_import_exchange", "eda_export_mfg"
+  "eda_pcb_autoroute", "eda_route_design", "eda_pcb_transaction", "eda_pcb_optimize", "eda_pcb_import_exchange", "eda_export_mfg"
 ];
 const protectedSourceDirs = ["src", "bin", "scripts", "tests", "configs", "package.json", "tsconfig.json"];
 const reviewTools = [
   "eda_project_inspect", "eda_geometry_query", "eda_verify_all", "eda_verify_erc", "eda_verify_netlist",
-  "eda_verify_drc", "eda_client_drc", "eda_client_netlist", "eda_pcb_ratlines", "eda_render_screenshot", "eda_design_rules"
+  "eda_verify_drc", "eda_quality_audit", "eda_client_drc", "eda_client_netlist", "eda_pcb_ratlines", "eda_render_screenshot", "eda_design_rules"
 ];
 
 const plugin = (id, config) => config === undefined ? { id } : { id, config };
@@ -50,8 +50,11 @@ const context = (maxMessages, maxToolOutputChars, maxTotalChars) => plugin("cont
 });
 const compaction = (maxContextTokens, thresholdRatio, preserveRecentGroups, maxUncompactedMessages) =>
   plugin("compaction-basic", { maxContextTokens, thresholdRatio, preserveRecentGroups, maxUncompactedMessages });
-const loop = (maxSteps, maxToolCalls, budgetRunwaySteps) => plugin("agent-loop", {
-  maxSteps, ...(budgetRunwaySteps === undefined ? {} : { budgetRunwaySteps }), maxToolCalls
+const loop = (maxSteps, maxToolCalls, budgetRunwaySteps, workspaceRules) => plugin("agent-loop", {
+  maxSteps,
+  ...(budgetRunwaySteps === undefined ? {} : { budgetRunwaySteps }),
+  maxToolCalls,
+  ...(workspaceRules === undefined ? {} : { workspaceRules })
 });
 
 const workspaceTools = host("tool-files-read", "tool-document", "tool-code-search", "tool-question");
@@ -64,7 +67,35 @@ const tui = (version) => [
   app("lineda-updater", "./tui/plugins/update"),
   plugin("cli-tui", { productName: "LinEDA", productVersion: version })
 ];
-const web = [plugin("web-ui", { host: "127.0.0.1", port: 3847 }), eda("web-panel")];
+const web = (version) => [
+  plugin("web-ui", {
+    host: "127.0.0.1",
+    port: 3847,
+    brand: {
+      productName: "LinEDA",
+      productVersion: version,
+      tagline: "今天想设计什么电路？",
+      cliCommand: "lineda",
+      stateDir: ".lineda",
+      welcomeChips: [
+        {
+          label: "新建板卡设计",
+          prompt: "请帮我从零设计一块嵌入式电路板，先确认核心规格、器件选型与接口需求，再生成原理图与 PCB。"
+        },
+        {
+          label: "原理图与 PCB 检查",
+          prompt: "请检查当前工作区中的 .eprj3 工程，执行五级离线校验（ERC/网表/DRC/品质审计）并给出修复建议。"
+        },
+        {
+          label: "导出制造文件",
+          prompt: "请核对当前 .eprj3 工程的完整度与 DRC 状态，并准备 Gerber、BOM、坐标文件与交付报告。"
+        }
+      ]
+    }
+  }),
+  app("lineda-updater", "./tui/plugins/update"),
+  eda("web-panel")
+];
 
 function mockProfile(isTui, version) {
   const reply = isTui
@@ -76,26 +107,27 @@ function mockProfile(isTui, version) {
     isTui ? plugin("session-memory") : storage(),
     context(80, 6000, 160000), compaction(500000, 0.8, 6, 32), loop(100, 160),
     ...host("commands", "dialog-selector", "task-plan"), sessions, plugin("plugin-manager"),
-    ...(isTui ? tui(version) : web)
+    ...(isTui ? tui(version) : web(version))
   ];
 }
 
 function bailianProfile(profile, isTui, version) {
-  // Pro 默认直接执行工具，启用思考时才发送 reasoningEffort；Flash 与 Pro 均默认启用按需工具懒加载与 500k/80% 自动压缩。
+  // 交互预设统一装配 LinCode v1.6.0 原生 model-manager（直接共享 ~/.lincode/models.json 与 credentials.json），
+  // 支持任意提供商热切换、在线模型发现、/thinking 思考强度调节与原生多模态工具截图透传，并启用 loop-guard 防重复循环。
   const pro = profile === "pro";
-  const model = pro
-    ? { profile, enableThinking: false, temperature: 0.3, compactTools: true, reasoningEffort: "low" }
-    : { profile, compactTools: true };
+  const modelPlugin = pro
+    ? plugin("model-manager", { providerId: "bailian", modelId: "deepseek-v4-pro", thinkingLevel: "high" })
+    : plugin("model-manager");
   return [
-    app("model-bailian", "./plugins/model-bailian", model),
+    modelPlugin,
     storage(), mode(), ...(isTui ? host("approval-tui") : []), policy({ protectedSources: true }),
     tools(16000), plugin("sandbox-local"), ...workspaceTools,
     ...edaTools(pro ? { decisionProfile: "deepseek-v4-pro" } : undefined),
     context(1000, 16000, 2000000),
     compaction(500000, 0.8, pro ? 3 : 6, 0),
-    ...host("task-plan", "trajectory", "hooks", "commands", ...(isTui ? ["dialog-selector"] : [])),
-    sessions, plugin("plugin-manager"), loop(100, 160, pro ? 16 : undefined),
-    plugin("subagent", { readOnlyTools: reviewTools }), ...(isTui ? tui(version) : web)
+    ...host("task-plan", "trajectory", "hooks", "commands", "loop-guard", ...(isTui ? ["dialog-selector"] : [])),
+    sessions, plugin("plugin-manager"), loop(100, 160, pro ? 16 : undefined, false),
+    plugin("subagent", { readOnlyTools: reviewTools }), ...(isTui ? tui(version) : web(version))
   ];
 }
 
@@ -123,10 +155,28 @@ const frameworkFiles = {
   ]
 };
 
-function configLines(config) {
-  return Object.entries(config).flatMap(([key, value]) => Array.isArray(value)
-    ? ["      " + key + ":", ...value.map((item) => "        - " + JSON.stringify(item))]
-    : ["      " + key + ": " + JSON.stringify(value)]);
+function configLines(config, indent = 6) {
+  const pad = " ".repeat(indent);
+  const childPad = " ".repeat(indent + 2);
+  return Object.entries(config).flatMap(([key, value]) => {
+    if (Array.isArray(value)) {
+      const items = value.flatMap((item) => {
+        if (item !== null && typeof item === "object" && !Array.isArray(item)) {
+          const entries = Object.entries(item);
+          if (entries.length === 0) return [childPad + "- {}"];
+          const [firstKey, firstVal] = entries[0];
+          const rest = entries.slice(1).map(([k, v]) => childPad + "  " + k + ": " + JSON.stringify(v));
+          return [childPad + "- " + firstKey + ": " + JSON.stringify(firstVal), ...rest];
+        }
+        return [childPad + "- " + JSON.stringify(item)];
+      });
+      return [pad + key + ":", ...items];
+    }
+    if (value !== null && typeof value === "object") {
+      return [pad + key + ":", ...configLines(value, indent + 2)];
+    }
+    return [pad + key + ": " + JSON.stringify(value)];
+  });
 }
 
 function syncFile(name, output, check) {

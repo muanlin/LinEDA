@@ -21,6 +21,7 @@ import type {
 } from "../contracts/eda.ts";
 import { formatDesignRules } from "./design-rules.ts";
 import { evaluateRepairConvergence } from "../shared/convergence.ts";
+import { isGroundNet } from "../shared/pcb-geometry.ts";
 export { evaluateRepairConvergence } from "../shared/convergence.ts";
 
 export async function routeAndReviewDesign(
@@ -49,8 +50,18 @@ export async function routeAndReviewDesign(
   if (!rules.ok || !trackRules.every((rule) => rules.appliedTrackRules?.includes(rule.name))) {
     return { ok: false, stage: "rules", rules, next: "核对客户端实际应用的网络类规则" };
   }
+  const gndNet = [...knownNets].find((n) => isGroundNet(n));
+  const useGndPlane =
+    Boolean(gndNet) &&
+    !before.pcbs[0].hasBottomLayerComponents &&
+    !before.pcbs[0].hasPours &&
+    typeof manufacture.createAndRebuildPour === "function";
   let route = await manufacture.runClientAutoRoute(projectDir, {
-    strategy: "netclass_astar", save: true, clearExisting: false, signal
+    strategy: "netclass_astar",
+    save: true,
+    clearExisting: false,
+    ...(useGndPlane ? { gndPlanePourPlanned: true } : {}),
+    signal
   });
   const move = route.placementRepair;
   if (move && manufacture.runPcbTransaction && route.saved === false && route.committed === false &&
@@ -66,7 +77,11 @@ export async function routeAndReviewDesign(
     signal?.throwIfAborted();
     // 事务已核对磁盘。下一次调用重新提取几何与孔槽，不复用候选铜线。
     route = await manufacture.runClientAutoRoute(projectDir, {
-      strategy: "netclass_astar", save: true, clearExisting: false, signal
+      strategy: "netclass_astar",
+      save: true,
+      clearExisting: false,
+      ...(useGndPlane ? { gndPlanePourPlanned: true } : {}),
+      signal
     });
     route = { ...route, warnings: [...route.warnings, `已单独提交并回读局部让位：${move.ref} → (${move.xMil}, ${move.yMil}) mil，请复核机械适配。`] };
   }
@@ -89,18 +104,38 @@ export async function routeAndReviewDesign(
       next: route.nextStep ?? (route.unroutedNets?.length ? "查看未布通网络及端点，调整局部布局后再试" : route.message)
     };
   }
+  // 双层板 GND 平面感知路由后立即重建双面 GND 覆铜，使后续飞线与 DRC 检查直接基于真实地平面
+  if (useGndPlane && gndNet && route.ok && typeof manufacture.createAndRebuildPour === "function") {
+    signal?.throwIfAborted();
+    try {
+      await manufacture.createAndRebuildPour(projectDir, {
+        net: gndNet,
+        layers: [1, 2],
+        fillMethod: "solid",
+        padConnection: "spoke",
+        multiLayerPadConnection: "direct",
+        spokeWidthMil: 12,
+        clearanceMil: 10,
+        preserveSilos: false,
+        replaceExisting: true
+      });
+    } catch {
+      // 铺铜异常不阻断后续只读飞线与 DRC 核查
+    }
+  }
   const pcb = (await eprj3.queryGeometry(projectDir)).pcbs[0];
   const widths = trackRules.flatMap((rule) => rule.nets.map((net) => {
     const tracks = pcb?.tracks.filter((track) => track.netName === net) ?? [];
     const narrowest = tracks.reduce<typeof tracks[number] | undefined>(
       (best, track) => !best || track.width < best.width ? track : best, undefined
     );
+    const coveredByGndPlane = useGndPlane && isGroundNet(net) && tracks.length === 0;
     return {
       net,
       requiredMil: rule.minMil,
       actualMil: narrowest?.width,
       narrowestTrack: narrowest?.recordId,
-      ok: narrowest !== undefined && narrowest.width + 0.0001 >= rule.minMil
+      ok: coveredByGndPlane || (narrowest !== undefined && narrowest.width + 0.0001 >= rule.minMil)
     };
   }));
   const parts = new Map(pcb?.components.map((part) => [part.designator, part]));

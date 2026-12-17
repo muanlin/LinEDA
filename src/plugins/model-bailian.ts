@@ -346,7 +346,23 @@ function readHistoryToolCallIds(messages: readonly ChatMessage[]): Set<string> {
 }
 
 function serializeMessages(messages: readonly ChatMessage[], thinking: boolean): Array<Record<string, unknown>> {
-  return messages.map((message) => {
+  const result: Array<Record<string, unknown>> = [];
+  for (const message of messages) {
+    if (message.role === "tool") {
+      // OpenAI /chat/completions 规范中 tool 消息仅允许字符串 content；若工具返回图像/文件多模态块，紧随其后注入瞬态 user 消息
+      result.push({
+        role: "tool",
+        ...(message.toolCallId ? { tool_call_id: message.toolCallId } : {}),
+        content: message.content
+      });
+      if (message.parts && message.parts.length > 0) {
+        const media = serializeContent({ ...message, content: `[工具调用 ${message.toolCallId ?? ""} 返回的图像与附件]` });
+        if (Array.isArray(media) && media.length > 0) {
+          result.push({ role: "user", content: media });
+        }
+      }
+      continue;
+    }
     const out: Record<string, unknown> = {
       role: message.role,
       content: serializeContent(message)
@@ -361,11 +377,9 @@ function serializeMessages(messages: readonly ChatMessage[], thinking: boolean):
         out["reasoning_content"] = message.reasoningContent;
       }
     }
-    if (message.role === "tool" && message.toolCallId) {
-      out["tool_call_id"] = message.toolCallId;
-    }
-    return out;
-  });
+    result.push(out);
+  }
+  return result;
 }
 
 function preflightStop(messages: ModelRequest["messages"]): string | undefined {
@@ -450,7 +464,10 @@ const CORE_LAZY_TOOLS = new Set<string>([
   "eda_design_plan",
   "eda_project_build",
   "eda_route_design",
-  "eda_verify_all"
+  "eda_verify_all",
+  "eda_quality_audit",
+  "eda_sch_polish",
+  "eda_pcb_optimize"
 ]);
 
 // 仅缩减发往模型的工具定义（按需懒加载：首轮仅注入核心工具，其余经 eda_tool_search / discover_tools 检索后再加载）。

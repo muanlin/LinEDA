@@ -38,6 +38,7 @@ plugins:
         - "eda_verify_erc"
         - "eda_verify_netlist"
         - "eda_verify_drc"
+        - "eda_quality_audit"
         - "eda_client_netlist"
         - "eda_client_drc"
         - "eda_pcb_ratlines"
@@ -61,6 +62,7 @@ plugins:
         - "eda_sch_replace_component"
         - "eda_sch_mark_nc"
         - "eda_sch_auto_layout"
+        - "eda_sch_polish"
         - "eda_pcb_import_changes"
         - "eda_pcb_stackup"
         - "eda_pcb_rules"
@@ -70,6 +72,7 @@ plugins:
         - "eda_pcb_autoroute"
         - "eda_route_design"
         - "eda_pcb_transaction"
+        - "eda_pcb_optimize"
         - "eda_pcb_import_exchange"
         - "eda_export_mfg"
   - id: tools

@@ -1,14 +1,10 @@
 # 由 scripts/sync-configs.mjs 生成，请编辑源文件后运行 npm run configs:sync。
 plugins:
-  - id: model-bailian
-    packageName: lineda
-    subpath: ./plugins/model-bailian
+  - id: model-manager
     config:
-      profile: "pro"
-      enableThinking: false
-      temperature: 0.3
-      compactTools: true
-      reasoningEffort: "low"
+      providerId: "bailian"
+      modelId: "deepseek-v4-pro"
+      thinkingLevel: "high"
   - id: storage-jsonl
     config:
       dir: ".lineda/sessions"
@@ -52,6 +48,7 @@ plugins:
         - "eda_verify_erc"
         - "eda_verify_netlist"
         - "eda_verify_drc"
+        - "eda_quality_audit"
         - "eda_client_netlist"
         - "eda_client_drc"
         - "eda_pcb_ratlines"
@@ -75,6 +72,7 @@ plugins:
         - "eda_sch_replace_component"
         - "eda_sch_mark_nc"
         - "eda_sch_auto_layout"
+        - "eda_sch_polish"
         - "eda_pcb_import_changes"
         - "eda_pcb_stackup"
         - "eda_pcb_rules"
@@ -84,6 +82,7 @@ plugins:
         - "eda_pcb_autoroute"
         - "eda_route_design"
         - "eda_pcb_transaction"
+        - "eda_pcb_optimize"
         - "eda_pcb_import_exchange"
         - "eda_export_mfg"
   - id: tools
@@ -137,6 +136,7 @@ plugins:
   - id: trajectory
   - id: hooks
   - id: commands
+  - id: loop-guard
   - id: dialog-selector
   - id: session-manager
     config:
@@ -147,6 +147,7 @@ plugins:
       maxSteps: 100
       budgetRunwaySteps: 16
       maxToolCalls: 160
+      workspaceRules: false
   - id: subagent
     config:
       readOnlyTools:
@@ -156,6 +157,7 @@ plugins:
         - "eda_verify_erc"
         - "eda_verify_netlist"
         - "eda_verify_drc"
+        - "eda_quality_audit"
         - "eda_client_drc"
         - "eda_client_netlist"
         - "eda_pcb_ratlines"
@@ -170,4 +172,4 @@ plugins:
   - id: cli-tui
     config:
       productName: "LinEDA"
-      productVersion: "1.2.8"
+      productVersion: "1.3.0"

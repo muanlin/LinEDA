@@ -18,6 +18,7 @@ import type {
   DesignSpec
 } from "../contracts/eda.ts";
 import { isGroundNet } from "../shared/pcb-geometry.ts";
+import { collectSemanticPowerNets } from "../shared/net-semantics.ts";
 import { runLocalDrcGate } from "../verify/local-drc.ts";
 import { projectCopper } from "./route-readback.ts";
 import { autoRoutePcbGeometry, VIA_DIAMETER_MIL, type AutoRoutePcbOptions } from "./auto-route.ts";
@@ -500,18 +501,58 @@ export function autoPlacePcb(
       }
     }
   }
+  const semanticPowerNets = collectSemanticPowerNets(spec);
+  // 全局跨组识别去耦/滤波电容（不再受限于同一 sch.autoPlaceGroups 分组），同时覆盖电源脚与 CONT/VREF/COMP 滤波脚
   const bypass = new Map<string, { ref: string; pin: string; net: string }>();
-  for (const refs of spec.sch.autoPlaceGroups ?? []) {
-    for (const ref of refs) {
-      const nets = netsByRef.get(ref);
-      if (!/^C\d/i.test(ref) || nets?.size !== 2 || ![...nets].some(isGroundNet)) continue;
-      const net = [...nets].find((n) => !isGroundNet(n));
-      if (!net) continue;
-      const supplies = refs.flatMap((peer) => roleByRef.get(peer) !== "main_ic" ? [] :
-        (compByRef.get(peer)?.customPins ?? []).filter((p) =>
-          /^(?:VCC|VDD|VIN|AVDD|DVDD|PVIN)$/i.test(p.name?.trim() ?? "") &&
-          padNetMap.get(`${peer}.${p.number}`) === net).map((p) => ({ ref: peer, pin: p.number, net })));
-      if (supplies.length === 1) bypass.set(ref, supplies[0]!);
+  const BYPASS_TARGET_PIN_RE = /^(?:VCC|VDD|VIN|VBUS|AVDD|DVDD|PVIN|AVCC|DVCC|CONT|1\/CONT|2\/CONT|VREF|COMP|BYP|CAP)$/i;
+  for (const comp of spec.components) {
+    const ref = comp.ref;
+    const nets = netsByRef.get(ref);
+    if (!/^C\d/i.test(ref) || nets?.size !== 2 || ![...nets].some(isGroundNet)) continue;
+    const net = [...nets].find((n) => !isGroundNet(n));
+    if (!net) continue;
+    const refGroup = groupOf.get(ref);
+    const allSupplies = spec.components.flatMap((peer) =>
+      roleByRef.get(peer.ref) !== "main_ic"
+        ? []
+        : (peer.customPins ?? [])
+            .filter(
+              (p) =>
+                BYPASS_TARGET_PIN_RE.test(p.name?.trim() ?? "") &&
+                padNetMap.get(`${peer.ref}.${p.number}`) === net
+            )
+            .map((p) => ({
+              ref: peer.ref,
+              pin: p.number,
+              net,
+              sameGroup: refGroup !== undefined && groupOf.get(peer.ref) === refGroup
+            }))
+    );
+    const sameGroupMatches = allSupplies.filter((s) => s.sameGroup);
+    const chosen = sameGroupMatches.length === 1
+      ? sameGroupMatches[0]
+      : allSupplies.length === 1
+        ? allSupplies[0]
+        : undefined;
+    if (chosen) bypass.set(ref, { ref: chosen.ref, pin: chosen.pin, net: chosen.net });
+  }
+  // 接口终端/IC 专属 2 脚无源件（如 USB-C CC1/CC2 下拉电阻、TP4056 PROG 电阻、晶振负载电容）：优先紧随锚点放置
+  const dedicatedAnchorPassive = new Set<string>();
+  for (const comp of spec.components) {
+    if (!/^[RCL]\d/i.test(comp.ref)) continue;
+    const nets = netsByRef.get(comp.ref);
+    if (!nets || nets.size > 2) continue;
+    for (const n of nets) {
+      if (isGroundNet(n) || semanticPowerNets.has(n)) continue;
+      const peers = refsByNet.get(n);
+      if (!peers || peers.size !== 2) continue;
+      for (const peerRef of peers) {
+        if (peerRef === comp.ref) continue;
+        const peerRole = roleByRef.get(peerRef);
+        if (peerRole === "input_conn" || peerRole === "output_conn" || peerRole === "main_ic") {
+          dedicatedAnchorPassive.add(comp.ref);
+        }
+      }
     }
   }
   const fixedPlaces: DesignPcbPlaceSpec[] = [];
@@ -550,7 +591,11 @@ export function autoPlacePcb(
     let w = 0;
     for (const n of netsA) {
       if (netsB.has(n)) {
-        w += getNetWeight(n);
+        // 按 VLSI Clique 模型对高扇出网络做 1/(fanout-1) 度归一化，防止 9 脚电源网淹没 2 脚关键接口/设定网（如 CC1/CC2/PROG）
+        const fanout = Math.max(2, refsByNet.get(n)?.size ?? 2);
+        const degreeFactor = 1 / (fanout - 1);
+        const pointToPointBoost = fanout === 2 && !isGroundNet(n) && !semanticPowerNets.has(n) ? 1.8 : 1;
+        w += getNetWeight(n) * degreeFactor * pointToPointBoost;
       }
     }
     return w;
@@ -762,8 +807,9 @@ export function autoPlacePcb(
             swPads.push(pad);
           }
           if (!pad.net || !myNets.has(pad.net)) continue;
-          let w = getNetWeight(pad.net);
-          if (supply?.ref === otherRef && supply.pin === pad.padNumber) w *= 10;
+          const fanout = Math.max(2, refsByNet.get(pad.net)?.size ?? 2);
+          let w = (getNetWeight(pad.net) / (fanout - 1)) * (fanout === 2 && !isGroundNet(pad.net) && !semanticPowerNets.has(pad.net) ? 2.2 : 1);
+          if (supply?.ref === otherRef && supply.pin === pad.padNumber) w *= 12;
           // 强约束：去耦输入电容优先吸向主控 IC 的 VIN 焊盘；输出电容优先吸向电感的 VOUT 焊盘
           if (role === "input_cap" && otherRole === "main_ic" && INPUT_NET_RE.test(pad.net)) {
             w *= 3.0;
@@ -1240,6 +1286,9 @@ export function autoPlacePcb(
           if (oa !== ob) return oa - ob;
         }
         if (bypass.has(a.ref) !== bypass.has(b.ref)) return bypass.has(a.ref) ? -1 : 1;
+        if (dedicatedAnchorPassive.has(a.ref) !== dedicatedAnchorPassive.has(b.ref)) {
+          return dedicatedAnchorPassive.has(a.ref) ? -1 : 1;
+        }
         const affA = affinityToPlaced(a.ref, placedMap);
         const affB = affinityToPlaced(b.ref, placedMap);
         if (Math.abs(affB - affA) > 0.1) return affB - affA;
@@ -1276,6 +1325,70 @@ export function autoPlacePcb(
         const refScore = scoreCandidate(comp, refined.pads, refined.rect, refined, refined.angle, target, comp.ref);
         if (refScore + 1 < currScore) {
           placedMap.set(comp.ref, refined);
+        }
+      }
+    }
+
+    // 成对交换 + 4 角度协同精调：解决贪心顺序下早期阻容占掉关键近邻黄金槽位导致的跨板长线问题
+    const swappable = unplacedAll.filter((c) => {
+      const st = placedMap.get(c.ref);
+      if (!st || st.locked) return false;
+      const r = roleByRef.get(c.ref) ?? "other";
+      return r !== "input_conn" && r !== "output_conn" && r !== "main_ic" && !lightStage.has(c.ref);
+    });
+    const pairScore = (refA: string, refB: string): number => {
+      const ca = compByRef.get(refA)!;
+      const cb = compByRef.get(refB)!;
+      const sa = placedMap.get(refA)!;
+      const sb = placedMap.get(refB)!;
+      return (
+        scoreCandidate(ca, sa.pads, sa.rect, sa, sa.angle, computeIdealTarget(ca, refA), refA) +
+        scoreCandidate(cb, sb.pads, sb.rect, sb, sb.angle, computeIdealTarget(cb, refB), refB)
+      );
+    };
+    const buildStateAt = (comp: DesignComponentSpec, xMil: number, yMil: number, angle: number): PlacedState => {
+      const pads = padsByRef.get(comp.ref) ?? [];
+      const box = computeLocalFootprintBox(comp, pads, angle, 1);
+      const rect = rectFor(xMil, yMil, box);
+      const candPads = computePlacedPads(comp, pads, padNetMap, xMil, yMil, angle, 1);
+      return { comp, xMil, yMil, angle, layer: "top", locked: false, box, rect, pads: candPads };
+    };
+    for (let i = 0; i < swappable.length; i += 1) {
+      const ca = swappable[i]!;
+      for (let j = i + 1; j < swappable.length; j += 1) {
+        const cb = swappable[j]!;
+        const sa = placedMap.get(ca.ref)!;
+        const sb = placedMap.get(cb.ref)!;
+        const before = pairScore(ca.ref, cb.ref);
+        const others: PlacedRect[] = [];
+        for (const [k, v] of placedMap.entries()) {
+          if (k !== ca.ref && k !== cb.ref && v.layer === "top") others.push(v.rect);
+        }
+        const pickBestAt = (comp: DesignComponentSpec, xMil: number, yMil: number): PlacedState | undefined => {
+          let best: PlacedState | undefined;
+          let bestSc = Number.POSITIVE_INFINITY;
+          const target = computeIdealTarget(comp, comp.ref);
+          for (const ang of [0, 90, 180, 270]) {
+            const st = buildStateAt(comp, xMil, yMil, ang);
+            if (!rectInsideUsable(st.rect, usableMinX, usableMinY, usableMaxX, usableMaxY)) continue;
+            if (others.some((or) => rectsOverlapWithGap(st.rect, or, gap))) continue;
+            const sc = scoreCandidate(comp, st.pads, st.rect, st, ang, target, comp.ref);
+            if (sc < bestSc) {
+              bestSc = sc;
+              best = st;
+            }
+          }
+          return best;
+        };
+        const nextA = pickBestAt(ca, sb.xMil, sb.yMil);
+        const nextB = pickBestAt(cb, sa.xMil, sa.yMil);
+        if (!nextA || !nextB || rectsOverlapWithGap(nextA.rect, nextB.rect, gap)) continue;
+        placedMap.set(ca.ref, nextA);
+        placedMap.set(cb.ref, nextB);
+        const after = pairScore(ca.ref, cb.ref);
+        if (after + 15 >= before) {
+          placedMap.set(ca.ref, sa);
+          placedMap.set(cb.ref, sb);
         }
       }
     }

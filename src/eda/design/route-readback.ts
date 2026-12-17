@@ -209,18 +209,228 @@ export function prepareRouteTracks(
   }).sort((a, b) => a.x - b.x || a.y - b.y || a.continuation - b.continuation).map(({ t }) => t);
 }
 
+/**
+ * 将 `eda_pcb_transaction` 的原始操作列表标准化为嘉立创EDA客户端可无损落盘的原子序列：
+ * 1. 展开 `add_polyline` 为多段 `add_track` 并保留原始调用索引 `origIndex`；
+ * 2. 对同网重叠走线自动裁剪为未覆盖缺段（不再因局部重合直接拒绝整批）；
+ * 3. 对 1/2 层走线自动调用 `prepareRouteTracks` 拆分 T 型交点、吸附微错位并排序，
+ *    彻底避免嘉立创EDA在 `save()` 时吞掉 T 接长线导致的 `V555 走线回读不匹配`。
+ */
+export function prepareTransactionOps(
+  board: Eprj3PcbGeometry,
+  rawOps: readonly EdaPcbTransactionOp[]
+): {
+  readonly operations: readonly EdaPcbTransactionOp[];
+  readonly origIndexes: readonly number[];
+  readonly skippedDuplicates: number;
+} {
+  type TrackAddOp = Extract<EdaPcbTransactionOp, { op: "add_track" }>;
+  type ViaAddOp = Extract<EdaPcbTransactionOp, { op: "add_via" }>;
+  interface IndexedOp {
+    readonly op: EdaPcbTransactionOp;
+    readonly origIndex: number;
+  }
+
+  const expanded: IndexedOp[] = [];
+  for (let i = 0; i < rawOps.length; i += 1) {
+    const op = rawOps[i]!;
+    if (op.op !== "add_polyline") {
+      expanded.push({ op, origIndex: i });
+      continue;
+    }
+    for (let p = 0; p + 1 < op.points.length; p += 1) {
+      const a = op.points[p]!;
+      const b = op.points[p + 1]!;
+      if (Math.hypot(b.x - a.x, b.y - a.y) < 1e-3) continue;
+      expanded.push({
+        origIndex: i,
+        op: {
+          op: "add_track",
+          net: op.net,
+          layerId: op.layerId,
+          startX: a.x,
+          startY: a.y,
+          endX: b.x,
+          endY: b.y,
+          widthMil: op.widthMil
+        }
+      });
+    }
+  }
+
+  const outOps: EdaPcbTransactionOp[] = [];
+  const outIdx: number[] = [];
+  let skippedDuplicates = 0;
+  let runningBoard = board;
+  let pendingCopper: IndexedOp[] = [];
+
+  const flushCopperRun = () => {
+    if (!pendingCopper.length) return;
+    const dedupedTracks: Array<{ readonly op: TrackAddOp; readonly origIndex: number }> = [];
+    const dedupedVias: Array<{ readonly op: ViaAddOp; readonly origIndex: number }> = [];
+    const runningTracks: ReadbackTrack[] = runningBoard.tracks.map((t) => ({
+      netName: t.netName,
+      layerId: t.layerId,
+      width: t.width,
+      start: t.start,
+      end: t.end
+    }));
+    const runningVias: Eprj3PcbViaGeometry[] = [...runningBoard.vias];
+
+    for (const item of pendingCopper) {
+      if (item.op.op === "add_via") {
+        if (isRouteViaPresent(item.op, runningVias)) {
+          skippedDuplicates += 1;
+          continue;
+        }
+        dedupedVias.push({ op: item.op, origIndex: item.origIndex });
+        runningVias.push({
+          recordId: `pending_via_${dedupedVias.length}`,
+          netName: item.op.net,
+          center: pcbPoint(item.op.xMil, item.op.yMil),
+          holeDiameter: asPcbMil(item.op.holeMil),
+          viaDiameter: asPcbMil(item.op.diameterMil),
+          locked: false
+        });
+      } else if (item.op.op === "add_track") {
+        const gaps = uncoveredRouteSegments(item.op, runningTracks);
+        if (gaps.length === 0) {
+          skippedDuplicates += 1;
+          continue;
+        }
+        for (const gap of gaps) {
+          const trackOp: TrackAddOp = {
+            op: "add_track",
+            net: gap.net,
+            layerId: gap.layerId,
+            startX: gap.startX,
+            startY: gap.startY,
+            endX: gap.endX,
+            endY: gap.endY,
+            widthMil: gap.widthMil
+          };
+          dedupedTracks.push({ op: trackOp, origIndex: item.origIndex });
+          runningTracks.push({
+            netName: trackOp.net,
+            layerId: trackOp.layerId,
+            width: trackOp.widthMil,
+            start: { x: trackOp.startX, y: trackOp.startY },
+            end: { x: trackOp.endX, y: trackOp.endY }
+          });
+        }
+      }
+    }
+
+    const twoLayerTracks = dedupedTracks.filter((item) => item.op.layerId === 1 || item.op.layerId === 2);
+    const otherLayerTracks = dedupedTracks.filter((item) => item.op.layerId !== 1 && item.op.layerId !== 2);
+    const preparedTwoLayer = twoLayerTracks.length
+      ? prepareRouteTracks(
+          runningBoard,
+          twoLayerTracks.map((item) => ({
+            net: item.op.net,
+            layerId: item.op.layerId as 1 | 2,
+            startX: item.op.startX,
+            startY: item.op.startY,
+            endX: item.op.endX,
+            endY: item.op.endY,
+            widthMil: item.op.widthMil
+          })),
+          dedupedVias.map((item) => ({
+            net: item.op.net,
+            xMil: item.op.xMil,
+            yMil: item.op.yMil,
+            holeMil: item.op.holeMil,
+            diameterMil: item.op.diameterMil
+          }))
+        )
+      : [];
+
+    const findOrigIndexForTrack = (seg: RoutedTrackSegment): number => {
+      const mx = (seg.startX + seg.endX) / 2;
+      const my = (seg.startY + seg.endY) / 2;
+      let bestIdx = twoLayerTracks[0]?.origIndex ?? 0;
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (const src of twoLayerTracks) {
+        if (src.op.net !== seg.net || src.op.layerId !== seg.layerId) continue;
+        const dx = src.op.endX - src.op.startX;
+        const dy = src.op.endY - src.op.startY;
+        const lenSq = dx * dx + dy * dy;
+        const t = lenSq > 1e-9 ? Math.max(0, Math.min(1, ((mx - src.op.startX) * dx + (my - src.op.startY) * dy) / lenSq)) : 0;
+        const dist = Math.hypot(mx - (src.op.startX + t * dx), my - (src.op.startY + t * dy));
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = src.origIndex;
+        }
+      }
+      return bestIdx;
+    };
+
+    const runOutOps: EdaPcbTransactionOp[] = [];
+    for (const seg of preparedTwoLayer) {
+      const op: TrackAddOp = { op: "add_track", ...seg };
+      runOutOps.push(op);
+      outOps.push(op);
+      outIdx.push(findOrigIndexForTrack(seg));
+    }
+    for (const item of otherLayerTracks) {
+      runOutOps.push(item.op);
+      outOps.push(item.op);
+      outIdx.push(item.origIndex);
+    }
+    for (const item of dedupedVias) {
+      runOutOps.push(item.op);
+      outOps.push(item.op);
+      outIdx.push(item.origIndex);
+    }
+    runningBoard = projectCopper(runningBoard, runOutOps);
+    pendingCopper = [];
+  };
+
+  for (const item of expanded) {
+    if (item.op.op === "add_track" || item.op.op === "add_via") {
+      pendingCopper.push(item);
+    } else {
+      flushCopperRun();
+      outOps.push(item.op);
+      outIdx.push(item.origIndex);
+      runningBoard = projectCopper(runningBoard, [item.op]);
+    }
+  }
+  flushCopperRun();
+
+  return { operations: outOps, origIndexes: outIdx, skippedDuplicates };
+}
+
 /** 仅投影铜线和过孔操作，供试布与事务写入前检查共用。 */
 export function projectCopper(board: Eprj3PcbGeometry, operations: readonly EdaPcbTransactionOp[]): Eprj3PcbGeometry {
-  const tracks = [...board.tracks];
-  const vias = [...board.vias];
+  let tracks = [...board.tracks];
+  let vias = [...board.vias];
   for (const [index, op] of operations.entries()) {
     const recordId = `operations[${index}]`;
     if (op.op === "clear_routing") {
-      tracks.length = 0;
-      vias.length = 0;
+      tracks = [];
+      vias = [];
+    } else if (op.op === "delete_track") {
+      const idSet = new Set(op.ids);
+      tracks = tracks.filter((t) => !idSet.has(t.recordId));
+    } else if (op.op === "delete_via") {
+      const idSet = new Set(op.ids);
+      vias = vias.filter((v) => !idSet.has(v.recordId));
+    } else if (op.op === "delete_net_routing") {
+      const netSet = new Set(op.nets);
+      tracks = tracks.filter((t) => !netSet.has(t.netName));
+      vias = vias.filter((v) => !netSet.has(v.netName));
     } else if (op.op === "add_track") {
       tracks.push({ recordId, netName: op.net, layerId: op.layerId, width: asPcbMil(op.widthMil),
         start: pcbPoint(op.startX, op.startY), end: pcbPoint(op.endX, op.endY), locked: false });
+    } else if (op.op === "add_polyline") {
+      for (let i = 0; i + 1 < op.points.length; i += 1) {
+        const a = op.points[i]!;
+        const b = op.points[i + 1]!;
+        if (Math.hypot(b.x - a.x, b.y - a.y) < 1e-3) continue;
+        tracks.push({ recordId: `${recordId}[${i}]`, netName: op.net, layerId: op.layerId, width: asPcbMil(op.widthMil),
+          start: pcbPoint(a.x, a.y), end: pcbPoint(b.x, b.y), locked: false });
+      }
     } else if (op.op === "add_via") {
       vias.push({ recordId, netName: op.net, center: pcbPoint(op.xMil, op.yMil),
         holeDiameter: asPcbMil(op.holeMil), viaDiameter: asPcbMil(op.diameterMil), locked: false });

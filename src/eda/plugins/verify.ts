@@ -25,6 +25,7 @@ import {
   type EdaVerifyOptions
 } from "../contracts/eda.ts";
 import { createEdaVerifyService } from "../verify/service.ts";
+import { runQualityAudit } from "../verify/quality-audit.ts";
 
 export interface EdaVerifyPluginConfig {
   readonly rootDir: string;
@@ -240,6 +241,36 @@ export function createEdaVerifyPlugin(): PluginDefinition<EdaVerifyPluginConfig>
               throw new Error("projectDir 必须是非空字符串");
             }
             return runAndEmit(projectDir.trim(), ["drc"], undefined, parseDrcRules(args["drcRules"]));
+          }
+        }),
+
+        tools.register({
+          name: "eda_quality_audit",
+          description:
+            "执行工程品质与走线质量体检（只读）：在 0 error 后量化原理图 L007 排版瑕疵、PCB 逐网绕行比、冗余过孔、微短碎段与共线可合并段，输出 0–100 质量评分与 Top-N 可执行精修建议（指向 eda_sch_polish / eda_pcb_optimize）。",
+          parameters: {
+            type: "object",
+            properties: {
+              projectDir: { type: "string", description: "工作区内的 .eprj3 工程目录相对路径" }
+            },
+            required: ["projectDir"],
+            additionalProperties: false
+          },
+          execute: async (args) => {
+            const projectDir = args["projectDir"];
+            if (typeof projectDir !== "string" || projectDir.trim() === "") {
+              throw new Error("projectDir 必须是非空字符串");
+            }
+            const trimmed = projectDir.trim();
+            const cachedSpec = eprj3.getCachedDesignSpec?.(trimmed);
+            const [geometry, verifyReport] = await Promise.all([
+              eprj3.queryGeometry(trimmed),
+              verifyService.verifyProject(trimmed, {
+                ...(cachedSpec ? { designSpec: cachedSpec } : {})
+              })
+            ]);
+            const audit = runQualityAudit(geometry, verifyReport);
+            return JSON.stringify(audit);
           }
         })
       ];

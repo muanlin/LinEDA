@@ -14,8 +14,10 @@ import { rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
+import * as nodeSea from "node:sea";
+import { fileURLToPath } from "node:url";
 import { parseEnv } from "node:util";
-import { runBootstrap } from "lincode/host";
+import { runBootstrap, type ApplicationHostOptions } from "lincode/host";
 import { resolveLinEdaPackageRoot } from "../src/eda/shared/package-root.ts";
 import {
   BAILIAN_SHARED_DEFAULTS,
@@ -29,6 +31,29 @@ import { APP_VERSION } from "../src/version.ts";
 const applicationRootDir = resolveLinEdaPackageRoot(import.meta.url);
 const require_ = createRequire(import.meta.url);
 
+interface SeaRuntimeLike {
+  isSea?: () => boolean;
+  getAsset?: (key: string, encoding?: string) => string | ArrayBuffer;
+}
+
+function isSeaRuntime(): boolean {
+  try {
+    const api = nodeSea as unknown as SeaRuntimeLike;
+    return typeof api.isSea === "function" && api.isSea() === true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveLinEdaHomeDir(): string {
+  const explicit = process.env["LINEDA_HOME_DIR"]?.trim() || process.env["LINCODE_HOME_DIR"]?.trim();
+  const dir = explicit || resolve(homedir(), ".lineda");
+  if (!process.env["LINCODE_HOME_DIR"]?.trim()) {
+    process.env["LINCODE_HOME_DIR"] = dir;
+  }
+  return dir;
+}
+
 function readJsonRecord(path: string): Record<string, unknown> {
   const parsed: unknown = JSON.parse(readFileSync(path, "utf-8"));
   return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
@@ -37,6 +62,19 @@ function readJsonRecord(path: string): Record<string, unknown> {
 }
 
 function installedLinCodeVersion(): string {
+  if (isSeaRuntime()) {
+    try {
+      const api = nodeSea as unknown as SeaRuntimeLike;
+      const raw = api.getAsset?.("lincode-package.json", "utf8");
+      if (raw !== undefined) {
+        const text = typeof raw === "string" ? raw : Buffer.from(raw).toString("utf-8");
+        const pkg = JSON.parse(text) as { version?: unknown };
+        if (typeof pkg.version === "string" && pkg.version.trim() !== "") return pkg.version.trim();
+      }
+    } catch {
+      // 回退常规解析
+    }
+  }
   try {
     const pkg = readJsonRecord(require_.resolve("lincode/package.json"));
     return typeof pkg["version"] === "string" ? pkg["version"] : "unknown";
@@ -45,10 +83,22 @@ function installedLinCodeVersion(): string {
   }
 }
 
+const KNOWN_PROVIDER_API_KEY_ENVS = [
+  BAILIAN_SHARED_DEFAULTS.apiKeyEnvName,
+  "DASHSCOPE_API_KEY",
+  BAILIAN_SHARED_DEFAULTS.searchApiKeyEnvName,
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "ZHIPU_API_KEY",
+  "GLM_API_KEY",
+  "XFYUN_API_KEY"
+] as const;
+
 function loadModelCredentials(): boolean {
+  const linedaHomeDir = resolveLinEdaHomeDir();
   const envFiles = new Set([resolve(".env"), resolve(applicationRootDir, ".env")]);
   const credentialsPath = process.env["LINCODE_CREDENTIALS_PATH"] ||
-    resolve(homedir(), ".lincode", "credentials.json");
+    resolve(linedaHomeDir, "credentials.json");
   const credentials = (() => {
     try {
       return readJsonRecord(credentialsPath);
@@ -56,7 +106,7 @@ function loadModelCredentials(): boolean {
       return {};
     }
   })();
-  for (const name of [BAILIAN_SHARED_DEFAULTS.apiKeyEnvName, BAILIAN_SHARED_DEFAULTS.searchApiKeyEnvName]) {
+  for (const name of KNOWN_PROVIDER_API_KEY_ENVS) {
     if (process.env[name]?.trim()) continue;
     for (const path of envFiles) {
       if (!existsSync(path)) continue;
@@ -71,8 +121,11 @@ function loadModelCredentials(): boolean {
       if (typeof key === "string" && key.trim()) process.env[name] = key.trim();
     }
   }
-  // 百炼与 DeepSeek 原厂属于不同凭据域，禁止自动交叉代用。
-  return Boolean(process.env[BAILIAN_SHARED_DEFAULTS.apiKeyEnvName]?.trim());
+  // 兼容旧版 LinEDA 的 BAILIAN_API_KEY，自动映射到 LinCode 内置 bailian 提供商的 DASHSCOPE_API_KEY（同属阿里云百炼凭据域，不跨厂商代用）
+  if (!process.env["DASHSCOPE_API_KEY"]?.trim() && process.env[BAILIAN_SHARED_DEFAULTS.apiKeyEnvName]?.trim()) {
+    process.env["DASHSCOPE_API_KEY"] = process.env[BAILIAN_SHARED_DEFAULTS.apiKeyEnvName]!.trim();
+  }
+  return KNOWN_PROVIDER_API_KEY_ENVS.some((name) => Boolean(process.env[name]?.trim()));
 }
 
 function printProductHelp(): void {
@@ -126,7 +179,12 @@ async function runPackageUpdate(apply: boolean): Promise<void> {
   }
 }
 
-async function main(): Promise<void> {
+export interface RunLinEdaMainOptions {
+  readonly extraBuiltinPlugins?: ApplicationHostOptions["extraBuiltinPlugins"];
+}
+
+export async function runLinEdaMain(options: RunLinEdaMainOptions = {}): Promise<void> {
+  resolveLinEdaHomeDir();
   const argv = process.argv.slice(2);
   if (argv.includes("--version") || argv.includes("-v")) {
     console.log(`LinEDA v${APP_VERSION} (LinCode runtime v${installedLinCodeVersion()})`);
@@ -148,30 +206,43 @@ async function main(): Promise<void> {
     }
     argv.splice(frameworkFiles, 1, "--patch", resolve(applicationRootDir, "configs/framework-files.json"));
   }
-  const hasBailianCredential = loadModelCredentials();
+  const hasAnyCredential = loadModelCredentials();
   if (argv.includes("--web") && !argv.includes("--no-update-check") && process.stderr.isTTY && !process.env["CI"] &&
-      installedPrefix(applicationRootDir) && hasProductUpdateAccess()) {
+      !isSeaRuntime() && installedPrefix(applicationRootDir) && hasProductUpdateAccess()) {
     void checkForUpdate(APP_VERSION).then((release) => {
       if (release) console.error(`LinEDA v${release.version} 可更新。关闭 Web 工作台后运行 lineda --update 确认安装。`);
     }).catch(() => {});
   }
   const persistedModel = readPersistedBailianModel();
-  const profile = resolveLinEdaProfile(process.env["LINEDA_DEFAULT_PROFILE"], hasBailianCredential, persistedModel);
-  const defaultConfigPath = profile === "bailian-pro"
+  const explicitProfile = process.env["LINEDA_DEFAULT_PROFILE"]?.trim();
+  // 默认装配 LinCode 统一 model-manager（独立存储于 ~/.lineda/models.json 与 credentials.json），支持无凭据启动后通过 /models 或 Web 面板在线配置任意提供商；仅显式 LINEDA_DEFAULT_PROFILE=mock 时进入纯 Mock 离线预设。
+  const profile = explicitProfile
+    ? resolveLinEdaProfile(explicitProfile, hasAnyCredential, persistedModel)
+    : (persistedModel && /pro/i.test(persistedModel) ? "bailian-pro" : "bailian-flash");
+  const relativeConfigPath = profile === "bailian-pro"
     ? (argv.includes("--web") ? "configs/eda-bailian-pro-web.yaml" : "configs/eda-bailian-pro-tui.yaml")
     : profile === "bailian-flash"
       ? (argv.includes("--web") ? "configs/eda-deepseek-web.yaml" : "configs/eda-deepseek-tui.yaml")
-      : "configs/eda-mock-tui.yaml";
+      : (argv.includes("--web") ? "configs/eda-web.yaml" : "configs/eda-mock-tui.yaml");
+  const defaultConfigPath = isSeaRuntime() ? `sea:${relativeConfigPath}` : relativeConfigPath;
   await runBootstrap({
     argv,
     applicationRootDir,
     workspaceStateDir: ".lineda",
-    defaultConfigPath
+    defaultConfigPath,
+    ...(options.extraBuiltinPlugins ? { extraBuiltinPlugins: options.extraBuiltinPlugins } : {})
   });
 }
 
-main().catch((err: unknown) => {
-  const msg = err instanceof Error ? err.message : String(err);
-  console.error(`[启动失败] ${msg}`);
-  process.exitCode = 1;
-});
+const isDirectEntry =
+  !isSeaRuntime() &&
+  process.argv[1] !== undefined &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectEntry) {
+  runLinEdaMain().catch((err: unknown) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`[启动失败] ${msg}`);
+    process.exitCode = 1;
+  });
+}

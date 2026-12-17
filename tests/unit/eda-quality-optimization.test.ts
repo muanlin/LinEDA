@@ -33,6 +33,7 @@ import edaEprj3Plugin from "../../src/eda/plugins/eprj3.ts";
 import edaVerifyPlugin from "../../src/eda/plugins/verify.ts";
 import { padGapHint } from "../../src/eda/plugins/library.ts";
 import { passiveSearchKeyword, rankAndFilterLibraryItems } from "../../src/eda/cli/library.ts";
+import { prepareTransactionOps } from "../../src/eda/design/route-readback.ts";
 import { autoPlacePcb, findPlacementRepair } from "../../src/eda/design/auto-place.ts";
 import { autoRoutePcbGeometry } from "../../src/eda/design/auto-route.ts";
 import { isRouteTrackCovered, trackSlotConflict, uncoveredRouteSegments, viaSlotConflict } from "../../src/eda/design/route-readback.ts";
@@ -992,9 +993,13 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
       assert.equal(applied, 0);
       const duplicate = { op: "add_track" as const, net: "CLK", layerId: 1, widthMil: 10,
         startX: 120, startY: 180, endX: 200, endY: 180 };
-      await assert.rejects(noRoute.runPcbTransaction!("buck-route", {
-        action: "execute", operations: [duplicate, { ...duplicate, startX: 160, endX: 220 }]
-      }), /同网铜线重合/);
+      const trimmed = prepareTransactionOps(enclosed, [duplicate, { ...duplicate, startX: 160, endX: 220 }]);
+      const trimmedTracks = trimmed.operations.filter((op) => op.op === "add_track");
+      assert.equal(trimmedTracks.length, 2, "同网部分重合走线应自动裁剪为无重叠缺段，而非拒绝整批手动走线");
+      assert.deepEqual(
+        trimmedTracks.map((t) => [t.startX, t.endX]).sort((a, b) => a[0]! - b[0]!),
+        [[120, 200], [200, 220]]
+      );
       assert.equal(applied, 0);
       const incremental: boolean[] = [];
       const blocked = await routeAndReviewDesign(engine, {
@@ -1290,7 +1295,7 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
     const workDir = await mkdtemp(join(tmpdir(), "lineda-token-opt-"));
     const runtime = await startEdaTestRuntime(workDir, [
       { id: "mode-manager", config: { defaultMode: "build" } },
-      { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false } },
+      { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false, additionalReadOnlyTools: ["eda_tool_search"] } },
       { id: "tools", config: {} }
     ], [
       { plugin: edaEprj3Plugin, config: { rootDir: workDir } },
@@ -2116,7 +2121,7 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
     const workDir = await mkdtemp(join(tmpdir(), "lineda-patch-rm-"));
     const runtime = await startEdaTestRuntime(workDir, [
       { id: "mode-manager", config: { defaultMode: "build" } },
-      { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false } },
+      { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false, additionalReadOnlyTools: ["eda_tool_search"] } },
       { id: "tools", config: {} }
     ], [
       { plugin: edaEprj3Plugin, config: { rootDir: workDir } }
@@ -2239,7 +2244,7 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
     const workDir = await mkdtemp(join(tmpdir(), "lineda-manual-place-"));
     const runtime = await startEdaTestRuntime(workDir, [
       { id: "mode-manager", config: { defaultMode: "build" } },
-      { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false } },
+      { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false, additionalReadOnlyTools: ["eda_tool_search"] } },
       { id: "tools", config: {} }
     ], [
       { plugin: edaEprj3Plugin, config: { rootDir: workDir } }
@@ -2297,9 +2302,11 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
           draftId: first.draftId,
           patch: { pcb: { place: [{ ref: "C1", xMil: 1200, yMil: 600, angle: 0, locked: true }] } }
         })
-      })).output) as { ok: boolean; draftId?: string; outcome?: { nextStep?: string } };
+      })).output) as { ok: boolean; draftId?: string; rejected?: string; error?: string; outcome?: { code?: string; nextStep?: string } };
       assert.equal(second.ok, false);
-      assert.match(second.outcome?.nextStep ?? "", /无效重复提交|与上一轮完全相同/, "第 2 次重复错误应明确警告不要重复发相同 patch");
+      assert.equal(second.rejected, "no-op-patch");
+      assert.equal(second.outcome?.code, "NO_OP_PATCH");
+      assert.match(second.error ?? "", /无效重复提交/, "第 2 次无改动重复 patch 应直接短回路拒绝");
 
       // 仅传 C1 的新坐标，验证按 ref 增量合并：保留 R1 原锁位，更新 C1 到 R1 附近，自动排布 R2，PRE009 通过
       const fixed = JSON.parse((await executor.execute({
@@ -2337,7 +2344,7 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
     const workDir = await mkdtemp(join(tmpdir(), "lineda-autowire-nogroup-"));
     const runtime = await startEdaTestRuntime(workDir, [
       { id: "mode-manager", config: { defaultMode: "build" } },
-      { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false } },
+      { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false, additionalReadOnlyTools: ["eda_tool_search"] } },
       { id: "tools", config: {} }
     ], [
       { plugin: edaEprj3Plugin, config: { rootDir: workDir } }
@@ -2496,7 +2503,7 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
     const workDir = await mkdtemp(join(tmpdir(), "lineda-noop-pre010-"));
     const runtime = await startEdaTestRuntime(workDir, [
       { id: "mode-manager", config: { defaultMode: "build" } },
-      { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false } },
+      { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false, additionalReadOnlyTools: ["eda_tool_search"] } },
       { id: "tools", config: {} }
     ], [
       { plugin: edaEprj3Plugin, config: { rootDir: workDir } }
@@ -2544,10 +2551,13 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
           draftId: first.draftId,
           patch: { nets: { VLOAD: ["R1.1"], ENV1: ["R1.2", "R7.1"] } }
         })
-      })).output) as { ok: boolean; draftId?: string; noOpPatch?: boolean; outcome?: { nextStep?: string } };
+      })).output) as { ok: boolean; draftId?: string; rejected?: string; noOpPatch?: boolean; error?: string; previousErrorSummary?: string; outcome?: { code?: string; nextStep?: string } };
       assert.equal(noOp.ok, false);
+      assert.equal(noOp.rejected, "no-op-patch");
       assert.equal(noOp.noOpPatch, true);
-      assert.match(noOp.outcome?.nextStep ?? "", /无效重复提交.*R7\.2/);
+      assert.equal(noOp.draftId, first.draftId, "无改动 patch 不应轮换 draftId");
+      assert.match(noOp.error ?? "", /无效重复提交/);
+      assert.match(noOp.previousErrorSummary ?? "", /R7\.2/);
 
       // 把 R7.2 加入 VLOAD 后一次通过
       const fixed = JSON.parse((await executor.execute({
@@ -2562,6 +2572,167 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
       assert.ok(fixed.planId);
     } finally {
       await runtime.shutdown();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("eda_tool_search 支持空格拼接多意图词一次检出多个专项工具", async () => {
+    const { ToolRegistryKey } = await import("lincode/sdk");
+    const { edaToolSearchPlugin } = await import("../../src/eda/plugins/tool-search.ts");
+    const workDir = await mkdtemp(join(tmpdir(), "lineda-tool-search-or-"));
+    const runtime = await startEdaTestRuntime(workDir, [
+      { id: "mode-manager", config: { defaultMode: "build" } },
+      { id: "policy-mode", config: { rootDir: workDir, requireApprovalInBuild: false, additionalReadOnlyTools: ["eda_tool_search"] } },
+      { id: "tools", config: {} }
+    ], [
+      { plugin: edaToolSearchPlugin, config: {} }
+    ]);
+    try {
+      const reg = runtime.getService(ToolRegistryKey);
+      reg.register({ name: "eda_pcb_pour", description: "PCB 铺铜 pour", parameters: { type: "object", properties: {} }, execute: async () => "{}" });
+      reg.register({ name: "eda_delivery_report", description: "生成交付报告 delivery report", parameters: { type: "object", properties: {} }, execute: async () => "{}" });
+      reg.register({ name: "eda_render_screenshot", description: "导出画布截图 screenshot", parameters: { type: "object", properties: {} }, execute: async () => "{}" });
+      const executor = runtime.getService(ToolExecutorKey);
+      const res = JSON.parse((await executor.execute({
+        id: "ts-or",
+        name: "eda_tool_search",
+        rawArguments: JSON.stringify({ query: "铺铜 pour 交付报告 delivery report 截图 screenshot" })
+      })).output) as { ok: boolean; tools: Array<{ name: string }> };
+      assert.equal(res.ok, true);
+      const names = new Set(res.tools.map((t) => t.name));
+      assert.ok(names.has("eda_pcb_pour"), "应命中 eda_pcb_pour");
+      assert.ok(names.has("eda_delivery_report"), "应命中 eda_delivery_report");
+      assert.ok(names.has("eda_render_screenshot"), "应命中 eda_render_screenshot");
+    } finally {
+      await runtime.shutdown();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("质量自检与精修闭环：runQualityAudit 识别 L007/共线碎段/多余过孔，planPolishTracks 合并碎段并消除冗余过孔桥，polishSchematicLabelsInPlace 原地消警不碰 PCB", async () => {
+    const { runQualityAudit } = await import("../../src/eda/verify/quality-audit.ts");
+    const { planPolishTracks } = await import("../../src/eda/design/pcb-optimize.ts");
+    const { polishSchematicLabelsInPlace } = await import("../../src/eda/design/sch-polish.ts");
+
+    const { asPcbMil } = await import("../../src/eda/eprj3/units.ts");
+    // 1) 构造含共线碎段 + 无障碍 L2 过孔桥的最小 PCB，验证 audit 与 polish_tracks
+    const pcb: Parameters<typeof planPolishTracks>[0] = {
+      pcbName: "PolishTestPcb",
+      relPath: "pcb/PolishTestPcb.epcb2",
+      outline: {
+        recordId: "ol1",
+        bbox: { minX: 0, minY: 0, maxX: 1200, maxY: 800 },
+        widthMil: asPcbMil(1200),
+        heightMil: asPcbMil(800),
+        polygon: [
+          pcbPoint(0, 0),
+          pcbPoint(1200, 0),
+          pcbPoint(1200, 800),
+          pcbPoint(0, 800)
+        ]
+      },
+      components: [
+        {
+          recordId: "c1",
+          designator: "R1",
+          value: "10k",
+          footprintName: "R0603",
+          footprintUuid: "fp1",
+          layerId: 1,
+          locked: false,
+          origin: pcbPoint(200, 400),
+          angle: 0,
+          isBottomLayer: false,
+          bbox: { minX: 160, minY: 370, maxX: 240, maxY: 430 },
+          pads: [{ padId: "p1", number: "1", local: pcbPoint(0, 0), pcbAt: pcbPoint(200, 400), layerId: 1, width: asPcbMil(32), height: asPcbMil(32), netName: "SIG1" }]
+        },
+        {
+          recordId: "c2",
+          designator: "R2",
+          value: "10k",
+          footprintName: "R0603",
+          footprintUuid: "fp2",
+          layerId: 1,
+          locked: false,
+          origin: pcbPoint(900, 400),
+          angle: 0,
+          isBottomLayer: false,
+          bbox: { minX: 860, minY: 370, maxX: 940, maxY: 430 },
+          pads: [{ padId: "p2", number: "1", local: pcbPoint(0, 0), pcbAt: pcbPoint(900, 400), layerId: 1, width: asPcbMil(32), height: asPcbMil(32), netName: "SIG1" }]
+        }
+      ],
+      tracks: [
+        // 两段共线碎段 (200->300->400) + 无障碍 L2 过孔桥 (400->700) + L1 段 (700->900)
+        { recordId: "t1", netName: "SIG1", layerId: 1, width: asPcbMil(10), start: pcbPoint(200, 400), end: pcbPoint(300, 400), locked: false },
+        { recordId: "t2", netName: "SIG1", layerId: 1, width: asPcbMil(10), start: pcbPoint(300, 400), end: pcbPoint(400, 400), locked: false },
+        { recordId: "t3", netName: "SIG1", layerId: 2, width: asPcbMil(10), start: pcbPoint(400, 400), end: pcbPoint(700, 400), locked: false },
+        { recordId: "t4", netName: "SIG1", layerId: 1, width: asPcbMil(10), start: pcbPoint(700, 400), end: pcbPoint(900, 400), locked: false }
+      ],
+      vias: [
+        { recordId: "v1", netName: "SIG1", center: pcbPoint(400, 400), holeDiameter: asPcbMil(12), viaDiameter: asPcbMil(24), locked: false },
+        { recordId: "v2", netName: "SIG1", center: pcbPoint(700, 400), holeDiameter: asPcbMil(12), viaDiameter: asPcbMil(24), locked: false }
+      ],
+      slots: [],
+      hasPours: false,
+      hasBottomLayerComponents: false,
+      warnings: []
+    };
+
+    const fakeGeom = { projectName: "PolishTest", projectDir: "polish", sheets: [], pcbs: [pcb] };
+    const fakeVerify = {
+      ok: true,
+      projectName: "PolishTest",
+      projectDir: "polish",
+      gatesExecuted: ["lint", "drc"] as const,
+      errorCount: 0,
+      warningCount: 1,
+      infoCount: 0,
+      verifiedLocally: [],
+      mustVerifyInClient: [],
+      countsByGate: {
+        format: { errors: 0, warnings: 0 },
+        erc: { errors: 0, warnings: 0 },
+        lint: { errors: 0, warnings: 1 },
+        intent: { errors: 0, warnings: 0 },
+        netlist: { errors: 0, warnings: 0 },
+        drc: { errors: 0, warnings: 0 }
+      },
+      findings: [
+        {
+          gate: "lint" as const,
+          code: "L007",
+          severity: "warning" as const,
+          message: "原理图文字 'R1' 压在导线上",
+          objects: ["R1"],
+          fixHint: "平移文字"
+        }
+      ],
+      offlineScopeNotice: "",
+      clientRequiredNotice: ""
+    };
+
+    const audit = runQualityAudit(fakeGeom, fakeVerify);
+    assert.equal(audit.summary.l007Count, 1);
+    assert.equal(audit.summary.collinearMergeablePairs, 1);
+    assert.equal(audit.summary.excessViaNetCount, 1);
+    assert.ok(audit.topTargets.some((t) => t.kind === "sch_polish"));
+    assert.ok(audit.topTargets.some((t) => t.kind === "pcb_reroute_nets" && t.targets.includes("SIG1")));
+
+    const polished = planPolishTracks(pcb, { clearanceMil: 6.5 });
+    assert.equal(polished.improved, true, polished.summary);
+    assert.equal(polished.after.viaCount, 0, "无障碍 L2 过孔桥应被消除，过孔归零");
+    assert.equal(polished.after.trackCount, 1, "共线碎段合并并消孔后应合并为单条 L1 直线");
+    assert.equal(polished.after.drcErrors, 0);
+
+    // 2) 验证 polishSchematicLabelsInPlace 在离线工程上可正常执行且不触碰 PCB 文件
+    const workDir = await mkdtemp(join(tmpdir(), "lineda-sch-polish-"));
+    try {
+      const engine = createEprj3EngineService(workDir);
+      const built = await engine.buildDesign(buildBuckTestSpec(), { projectDir: "sch-polish-demo", mode: "offline" });
+      assert.equal(built.ok, true);
+      const res = await polishSchematicLabelsInPlace(workDir, "sch-polish-demo");
+      assert.equal(res.ok, true);
+    } finally {
       await rm(workDir, { recursive: true, force: true });
     }
   });

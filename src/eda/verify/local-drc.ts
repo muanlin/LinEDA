@@ -263,11 +263,14 @@ export function checkPcbCopperConnectivity(pcb: Eprj3PcbGeometry, flatPads = fla
     if (!anchor) continue;
     const unroutedPads = otherGroups.flat();
     if (unroutedPads.length > 0) {
+      const pouredGround = pcb.hasPours && isGroundNet(netName);
       findings.push({
         gate: "drc",
         code: "D011",
-        severity: "error",
-        message: `网络 '${netName}' 存在未布通飞线：${unroutedPads.map((p) => p.key).join(", ")} 未与 '${anchor.key}' 形成铜层连通`,
+        severity: pouredGround ? "warning" : "error",
+        message: pouredGround
+          ? `地网络 '${netName}' 未由铜线直连全部焊盘（${unroutedPads.map((p) => p.key).join(", ")}），当前板卡已存在铺铜；本地离线引擎不建模铜皮填充，请以客户端飞线为 0 与 DRC 为准`
+          : `网络 '${netName}' 存在未布通飞线：${unroutedPads.map((p) => p.key).join(", ")} 未与 '${anchor.key}' 形成铜层连通`,
         location: {
           file: pcb.relPath,
           x: unroutedPads[0]!.pad.pcbAt.x,
@@ -275,7 +278,9 @@ export function checkPcbCopperConnectivity(pcb: Eprj3PcbGeometry, flatPads = fla
           unit: "pcb_mil"
         },
         objects: [netName, anchor.key, ...unroutedPads.map((p) => p.key)],
-        fixHint: `请为网络 '${netName}' 补全走线或过孔连接上述焊盘（若为地网络且计划铺铜，请在客户端铺铜并复核）`
+        fixHint: pouredGround
+          ? `地网络 '${netName}' 由铺铜汇流，请在嘉立创EDA客户端确认 eda_pcb_ratlines 飞线为 0 且无孤岛`
+          : `请为网络 '${netName}' 补全走线或过孔连接上述焊盘（若为地网络且计划铺铜，请在客户端铺铜并复核）`
       });
     }
   }
@@ -707,6 +712,62 @@ function checkPcbDrc(
           location: { file: pcb.relPath, x, y, unit: "pcb_mil" },
           objects: [ref, fpUuid],
           fixHint: `请使用嘉立创客户端官方实例化模式（importChanges）或标准矢量构建器重新生成 '${ref}' 完整丝印与 3D 封装`
+        });
+      }
+    }
+
+    // D018: 顶层可见位号丝印（Designator）压露铜焊盘或过孔检查
+    for (const rec of loadedPcb.mainDoc.activeList) {
+      if (rec.type !== "ATTR") continue;
+      if (rec.body["key"] !== "Designator" || rec.body["layerId"] !== 3 || rec.body["valueVisible"] !== true) continue;
+      const val = typeof rec.body["value"] === "string" ? rec.body["value"].trim() : "";
+      const ax = typeof rec.body["x"] === "number" ? rec.body["x"] : undefined;
+      const ay = typeof rec.body["y"] === "number" ? rec.body["y"] : undefined;
+      if (!val || ax === undefined || ay === undefined) continue;
+      const fontSize = typeof rec.body["fontSize"] === "number" && rec.body["fontSize"] > 0 ? rec.body["fontSize"] : 32;
+      const angle = typeof rec.body["angle"] === "number" ? ((Math.round(rec.body["angle"]) % 360) + 360) % 360 : 0;
+      const isVertical = angle === 90 || angle === 270;
+      const textLen = Math.max(fontSize, val.length * fontSize * 0.75);
+      const w = isVertical ? fontSize : textLen;
+      const h = isVertical ? textLen : fontSize;
+      const origin = typeof rec.body["origin"] === "string" ? rec.body["origin"].toUpperCase() : "CENTER";
+      const silkBox: BoundingBox2D = origin.startsWith("LEFT_BOTTOM")
+        ? { minX: ax, minY: ay, maxX: ax + w, maxY: ay + h }
+        : { minX: ax - w / 2, minY: ay - h / 2, maxX: ax + w / 2, maxY: ay + h / 2 };
+
+      const hitPad = flatPads.find((fp) => {
+        if (fp.pad.layerId !== 1 && fp.pad.layerId !== 11 && fp.pad.layerId !== 12) return false;
+        const ox = Math.min(silkBox.maxX, fp.box.maxX) - Math.max(silkBox.minX, fp.box.minX);
+        const oy = Math.min(silkBox.maxY, fp.box.maxY) - Math.max(silkBox.minY, fp.box.minY);
+        return ox > 4 && oy > 4;
+      });
+      if (hitPad) {
+        findings.push({
+          gate: "drc",
+          code: "D018",
+          severity: "warning",
+          message: `PCB 位号丝印 '${val}' 压在露铜焊盘 '${hitPad.key}' 上，制板时丝印将被裁剪或污染焊盘`,
+          location: { file: pcb.relPath, x: ax, y: ay, unit: "pcb_mil" },
+          objects: [val, hitPad.key],
+          fixHint: `请平移或旋转位号丝印 '${val}' 至无焊盘/无过孔的阻焊空白区`
+        });
+        continue;
+      }
+      const hitVia = pcb.vias.find((v) => {
+        const r = v.viaDiameter / 2;
+        const ox = Math.min(silkBox.maxX, v.center.x + r) - Math.max(silkBox.minX, v.center.x - r);
+        const oy = Math.min(silkBox.maxY, v.center.y + r) - Math.max(silkBox.minY, v.center.y - r);
+        return ox > 4 && oy > 4;
+      });
+      if (hitVia) {
+        findings.push({
+          gate: "drc",
+          code: "D018",
+          severity: "warning",
+          message: `PCB 位号丝印 '${val}' 压在过孔 '${hitVia.recordId}'(${hitVia.netName}) 上，丝印易残缺不可读`,
+          location: { file: pcb.relPath, x: ax, y: ay, unit: "pcb_mil" },
+          objects: [val, hitVia.recordId],
+          fixHint: `请平移或旋转位号丝印 '${val}' 避开过孔位置`
         });
       }
     }
