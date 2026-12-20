@@ -25,7 +25,8 @@ import { resolveSafeWritePath } from "lincode/workspace";
 import { serializeV3LogRecord } from "../eprj3/log-codec.ts";
 import { summarizeLoadedProject } from "../eprj3/project-loader.ts";
 import { publishEprj3Build } from "../eprj3/project-write.ts";
-import { footprintPadToPcb, pcbPoint, mmToMil, roundCoord } from "../eprj3/units.ts";
+import { estimateLabelBox, groupLabelObstacles } from "../shared/sch-labels.ts";
+import { symbolBoxOnSheet, sheetPoint, symbolPinToSheet, footprintPadToPcb, pcbPoint, mmToMil, roundCoord } from "../eprj3/units.ts";
 import { newProjectOutputDir } from "../shared/project-output.ts";
 import { VIA_DIAMETER_MIL } from "./auto-route.ts";
 import { autoPlacePcb } from "./auto-place.ts";
@@ -265,16 +266,11 @@ export function computeSchAttrPositions(
   y: number,
   pins: readonly DesignPinSpec[],
   rotation = 0,
-  symbolBBox?: BoundingBox2D | undefined
+  symbolBBox?: BoundingBox2D | undefined,
+  isMirror = false
 ): SchAttrPlacement {
-  const rad = (rotation * Math.PI) / 180;
-  const cos = Math.cos(rad);
-  const sin = Math.sin(rad);
-
-  const rotatePt = (lx: number, ly: number): { x: number; y: number } => ({
-    x: x + lx * cos - ly * sin,
-    y: y + lx * sin + ly * cos
-  });
+  const origin = sheetPoint(x, y);
+  const rotatePt = (lx: number, ly: number) => symbolPinToSheet(origin, sheetPoint(lx, ly), rotation, isMirror);
 
   // 1. 优先依据引脚内端（扣除引脚长度）或官方 symbolBBox 推导本体框
   let bodyMinX = Number.POSITIVE_INFINITY;
@@ -310,28 +306,11 @@ export function computeSchAttrPositions(
   }
 
   if (symbolBBox) {
-    const corners = [
-      rotatePt(symbolBBox.minX, symbolBBox.minY),
-      rotatePt(symbolBBox.maxX, symbolBBox.minY),
-      rotatePt(symbolBBox.maxX, symbolBBox.maxY),
-      rotatePt(symbolBBox.minX, symbolBBox.maxY)
-    ];
-    let sbMinX = Number.POSITIVE_INFINITY;
-    let sbMaxX = Number.NEGATIVE_INFINITY;
-    let sbMinY = Number.POSITIVE_INFINITY;
-    let sbMaxY = Number.NEGATIVE_INFINITY;
-    for (const c of corners) {
-      if (c.x < sbMinX) sbMinX = c.x;
-      if (c.x > sbMaxX) sbMaxX = c.x;
-      if (c.y < sbMinY) sbMinY = c.y;
-      if (c.y > sbMaxY) sbMaxY = c.y;
-    }
-    if (Number.isFinite(sbMinX)) {
-      bodyMinX = Number.isFinite(bodyMinX) ? Math.min(bodyMinX, sbMinX) : sbMinX;
-      bodyMaxX = Number.isFinite(bodyMaxX) ? Math.max(bodyMaxX, sbMaxX) : sbMaxX;
-      bodyMinY = Number.isFinite(bodyMinY) ? Math.min(bodyMinY, sbMinY) : sbMinY;
-      bodyMaxY = Number.isFinite(bodyMaxY) ? Math.max(bodyMaxY, sbMaxY) : sbMaxY;
-    }
+    const body = symbolBoxOnSheet(symbolBBox, { x, y, rotation, isMirror });
+    bodyMinX = Math.min(bodyMinX, body.minX);
+    bodyMaxX = Math.max(bodyMaxX, body.maxX);
+    bodyMinY = Math.min(bodyMinY, body.minY);
+    bodyMaxY = Math.max(bodyMaxY, body.maxY);
   }
 
   if (!Number.isFinite(bodyMinX)) {
@@ -387,6 +366,7 @@ export interface SchAttrItemForAvoidance {
   readonly x: number;
   readonly y: number;
   readonly align: string;
+  readonly rotation?: number | undefined;
 }
 
 /**
@@ -397,18 +377,6 @@ export function resolveNonOverlappingSchAttrs(
   items: readonly SchAttrItemForAvoidance[],
   obstaclesByPage: ReadonlyMap<string, readonly BoundingBox2D[]>
 ): readonly SchAttrItemForAvoidance[] {
-  const estimateBox = (x: number, y: number, text: string, align: string): BoundingBox2D => {
-    const w = Math.max(12, Math.min(180, text.length * 5.2));
-    const h = 10;
-    if (align.startsWith("LEFT")) {
-      return { minX: x, maxX: x + w, minY: y - h / 2, maxY: y + h / 2 };
-    }
-    if (align.startsWith("RIGHT")) {
-      return { minX: x - w, maxX: x, minY: y - h / 2, maxY: y + h / 2 };
-    }
-    return { minX: x - w / 2, maxX: x + w / 2, minY: y - h / 2, maxY: y + h / 2 };
-  };
-
   const overlaps = (a: BoundingBox2D, b: BoundingBox2D): boolean =>
     a.minX < b.maxX && a.maxX > b.minX && a.minY < b.maxY && a.maxY > b.minY;
 
@@ -451,13 +419,13 @@ export function resolveNonOverlappingSchAttrs(
     const obs = obstaclesByPage.get(item.pageName) ?? [];
     let bestX = item.x;
     let bestY = item.y;
-    let bestBox = estimateBox(item.x, item.y, item.value, item.align);
+    let bestBox = estimateLabelBox(item.x, item.y, item.value, item.align, item.rotation);
     let bestHits = Number.POSITIVE_INFINITY;
 
     for (const [dx, dy] of offsets) {
       const cx = roundCoord(item.x + dx, 2);
       const cy = roundCoord(item.y + dy, 2);
-      const box = estimateBox(cx, cy, item.value, item.align);
+      const box = estimateLabelBox(cx, cy, item.value, item.align, item.rotation);
       let hits = 0;
       for (const p of placed) {
         if (overlaps(box, p)) hits += 100;
@@ -561,28 +529,22 @@ function buildSheetContent(
   if (!skeletonOnly) {
     const sheetPlaces = spec.sch.place.filter((p) => (p.sheet ?? defaultSheet) === sheetName);
     const rawAttrItems: SchAttrItemForAvoidance[] = [];
-    const sheetObstacles: BoundingBox2D[] = [];
+    const sheetObstacles = (spec.sch.groups ?? [])
+      .filter((g) => (g.sheet ?? defaultSheet) === sheetName).flatMap(groupLabelObstacles);
     for (const place of sheetPlaces) {
       const comp = compByRef.get(place.ref);
       if (!comp) continue;
       const pins = resolveSymbolPins(comp.symbol, comp.customPins);
-      const rad = ((place.rotation ?? 0) * Math.PI) / 180;
-      const cos = Math.cos(rad);
-      const sin = Math.sin(rad);
-      let minX = place.x - 10;
-      let maxX = place.x + 10;
-      let minY = place.y - 10;
-      let maxY = place.y + 10;
-      for (const pin of pins) {
-        const px = place.x + pin.x * cos - pin.y * sin;
-        const py = place.y + pin.x * sin + pin.y * cos;
-        if (px < minX) minX = px;
-        if (px > maxX) maxX = px;
-        if (py < minY) minY = py;
-        if (py > maxY) maxY = py;
-      }
-      sheetObstacles.push({ minX, minY, maxX, maxY });
-      const attrPos = computeSchAttrPositions(place.x, place.y, pins, place.rotation ?? 0);
+      const origin = sheetPoint(place.x, place.y);
+      const tips = pins.map((p) => symbolPinToSheet(origin, sheetPoint(p.x, p.y), place.rotation ?? 0, place.isMirror));
+      const body = comp.symbolBBox && symbolBoxOnSheet(comp.symbolBBox, place);
+      sheetObstacles.push({
+        minX: Math.min(body?.minX ?? place.x - 10, ...tips.map((p) => p.x)),
+        minY: Math.min(body?.minY ?? place.y - 10, ...tips.map((p) => p.y)),
+        maxX: Math.max(body?.maxX ?? place.x + 10, ...tips.map((p) => p.x)),
+        maxY: Math.max(body?.maxY ?? place.y + 10, ...tips.map((p) => p.y))
+      });
+      const attrPos = computeSchAttrPositions(place.x, place.y, pins, place.rotation ?? 0, comp.symbolBBox, place.isMirror);
       const cleanName = formatCleanDisplayName(comp.value, comp.device, comp.ref);
       rawAttrItems.push({
         pageName: sheetName,

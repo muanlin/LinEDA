@@ -669,4 +669,17 @@ describe("autoWire 密集连接器引脚列不产生异网短路", () => {
     }
     assert.deepEqual([...getLastAutoWireUnresolvedPins()], []);
   });
+
+  it("USB 密集引脚的 VBUS 与 CC2 旗标保持可读间距", () => {
+    const wired = autoWireSchematic(validateDesignSpec(makeUsbConnectorSpec()));
+    const cc2 = (wired.sch.flags ?? []).filter((f) => f.net === "CC2");
+    const vbus = (wired.sch.flags ?? []).filter((f) => f.net === "VBUS");
+    assert.ok(cc2.length > 0 && vbus.length > 0);
+    for (const a of cc2) {
+      for (const b of vbus) {
+        assert.ok(Math.hypot(a.x - b.x, a.y - b.y) >= 25,
+          `CC2 与 VBUS 旗标过近: ${JSON.stringify([a, b])}`);
+      }
+    }
+  });
 });

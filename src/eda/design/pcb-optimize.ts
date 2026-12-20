@@ -13,9 +13,9 @@ import type {
   Eprj3PcbViaGeometry
 } from "../contracts/eda.ts";
 import { pcbPoint, roundCoord } from "../eprj3/units.ts";
-import { runLocalDrcGate } from "../verify/local-drc.ts";
+import { getPcbCopperPadGroups, runLocalDrcGate } from "../verify/local-drc.ts";
 import { autoRoutePcbGeometry, type AutoRoutePcbOptions } from "./auto-route.ts";
-import { projectCopper } from "./route-readback.ts";
+import { projectCopper, prepareRouteTracks } from "./route-readback.ts";
 
 export interface PcbOptimizeMetrics {
   readonly trackCount: number;
@@ -53,33 +53,72 @@ function countDrcErrors(pcb: Eprj3PcbGeometry, clearanceMil?: number): number {
   return findings.filter((f) => f.severity === "error").length;
 }
 
+function canRewrite(pcb: Eprj3PcbGeometry, nets: ReadonlySet<string>): boolean {
+  return !pcb.tracks.some((t) => t.netName && nets.has(t.netName) && (t.locked || (t.layerId !== 1 && t.layerId !== 2))) &&
+    !pcb.vias.some((v) => v.netName && nets.has(v.netName) && v.locked);
+}
+
+/** 对实际将要提交的拆线、重建和交点分段结果复核，已有的任一焊盘连通组都不能被拆散。 */
+function preservesConnections(board: Eprj3PcbGeometry, operations: readonly EdaPcbTransactionOp[], clearanceMil?: number): boolean {
+  const projected = projectCopper(board, operations);
+  const after = getPcbCopperPadGroups(projected);
+  const mapped = new Map<object, object>();
+  for (const [pad, group] of getPcbCopperPadGroups(board)) {
+    const next = after.get(pad);
+    if (!next || (mapped.has(group) && mapped.get(group) !== next)) return false;
+    mapped.set(group, next);
+  }
+  return countDrcErrors(projected, clearanceMil) <= countDrcErrors(board, clearanceMil);
+}
+
 function toTransactionOps(
   tracks: readonly Eprj3PcbTrackGeometry[],
-  vias: readonly Eprj3PcbViaGeometry[]
+  vias: readonly Eprj3PcbViaGeometry[],
+  board: Eprj3PcbGeometry,
+  scopeSet: ReadonlySet<string>
 ): readonly EdaPcbTransactionOp[] {
-  const ops: EdaPcbTransactionOp[] = [{ op: "clear_routing" }];
-  for (const t of tracks) {
-    if (!t.netName) continue;
-    ops.push({
-      op: "add_track",
-      net: t.netName,
-      layerId: t.layerId,
+  const scopedVias = vias.filter((v) => v.netName && scopeSet.has(v.netName));
+  const scopedRawTracks = tracks
+    .filter((t) => t.netName && scopeSet.has(t.netName))
+    .map((t) => ({
+      net: t.netName!,
+      layerId: (t.layerId === 2 ? 2 : 1) as 1 | 2,
       startX: roundCoord(t.start.x, 2),
       startY: roundCoord(t.start.y, 2),
       endX: roundCoord(t.end.x, 2),
       endY: roundCoord(t.end.y, 2),
       widthMil: roundCoord(t.width, 2)
-    });
-  }
-  for (const v of vias) {
-    if (!v.netName) continue;
+    }));
+  const viaInputs = scopedVias.map((v) => ({
+    net: v.netName!,
+    xMil: roundCoord(v.center.x, 2),
+    yMil: roundCoord(v.center.y, 2),
+    holeMil: roundCoord(v.holeDiameter, 2),
+    diameterMil: roundCoord(v.viaDiameter, 2)
+  }));
+  // 嘉立创EDA 连通性引擎要求：先放过孔、再写入按过孔与正交交点拆分后的走线，避免客户端报 No Connection / Track
+  const ops: EdaPcbTransactionOp[] = [{ op: "delete_net_routing", nets: [...scopeSet] }];
+  const splitTracks = prepareRouteTracks(projectCopper(board, ops), scopedRawTracks, viaInputs);
+  for (const v of viaInputs) {
     ops.push({
       op: "add_via",
-      net: v.netName,
-      xMil: roundCoord(v.center.x, 2),
-      yMil: roundCoord(v.center.y, 2),
-      holeMil: roundCoord(v.holeDiameter, 2),
-      diameterMil: roundCoord(v.viaDiameter, 2)
+      net: v.net,
+      xMil: v.xMil,
+      yMil: v.yMil,
+      holeMil: v.holeMil,
+      diameterMil: v.diameterMil
+    });
+  }
+  for (const t of splitTracks) {
+    ops.push({
+      op: "add_track",
+      net: t.net,
+      layerId: t.layerId,
+      startX: t.startX,
+      startY: t.startY,
+      endX: t.endX,
+      endY: t.endY,
+      widthMil: t.widthMil
     });
   }
   return ops;
@@ -125,6 +164,7 @@ function mergeCollinearTracks(pcb: Eprj3PcbGeometry): Eprj3PcbTrackGeometry[] {
       if (anchorKeys.has(jointKey)) continue;
       const a = current[iA]!;
       const b = current[iB]!;
+      if (!a.netName || a.netName !== b.netName || a.locked || b.locked) continue;
       if (Math.abs(a.width - b.width) > 0.1) continue;
       const aStartsAtJoint = ptKey(a.start.x, a.start.y) === jointKey;
       const bStartsAtJoint = ptKey(b.start.x, b.start.y) === jointKey;
@@ -241,19 +281,24 @@ export function planPolishTracks(
     drcErrors: afterDrc
   };
 
-  const improved =
+  const retained = new Set([...finalTracks, ...finalVias]);
+  const changed = new Set([...pcb.tracks, ...pcb.vias].flatMap((item) =>
+    item.netName && !retained.has(item) ? [item.netName] : []));
+  const operations = changed.size && canRewrite(pcb, changed) ? toTransactionOps(finalTracks, finalVias, pcb, changed) : [];
+  const improved = operations.length > 0 &&
     afterDrc <= beforeDrc &&
-    (after.viaCount < before.viaCount || after.trackCount < before.trackCount || after.totalLengthMil < before.totalLengthMil - 5);
+    (after.viaCount < before.viaCount || after.trackCount < before.trackCount || after.totalLengthMil < before.totalLengthMil - 5) &&
+    preservesConnections(pcb, operations, options?.clearanceMil);
 
   return {
     action: "polish_tracks",
     improved,
     before,
     after,
-    operations: improved ? toTransactionOps(finalTracks, finalVias) : [],
+    operations: improved ? operations : [],
     summary: improved
       ? `走线几何精修可消除 ${before.trackCount - after.trackCount} 段共线碎段与 ${before.viaCount - after.viaCount} 个冗余过孔（DRC 保持 ${afterDrc} 错误）。`
-      : "当前走线已无多余共线碎段或可消除过孔桥，保持原状。"
+      : "没有可安全提交的改善方案，保持原状。"
   };
 }
 
@@ -285,6 +330,10 @@ export function planRerouteNets(
   }
 
   const targetSet = new Set(targets);
+  if (!canRewrite(pcb, targetSet)) {
+    return { action: "reroute_nets", improved: false, targetNets: targets, before, after: before, operations: [],
+      summary: "目标网络含锁定铜线、锁定过孔或内层走线，保留原状。" };
+  }
   let workingPcb: Eprj3PcbGeometry = {
     ...pcb,
     tracks: pcb.tracks.filter((t) => !t.netName || !targetSet.has(t.netName)),
@@ -294,7 +343,7 @@ export function planRerouteNets(
   const failedNets: string[] = [];
   for (const net of targets) {
     const routed = autoRoutePcbGeometry(workingPcb, { ...options, onlyNet: net });
-    if (!routed.ok || routed.unroutedNets.includes(net)) {
+    if (!routed.ok || routed.unroutedNets.includes(net) || !routed.tracks.length) {
       failedNets.push(net);
       break;
     }
@@ -316,7 +365,10 @@ export function planRerouteNets(
     };
   }
 
-  const polishedTracks = mergeCollinearTracks(workingPcb);
+  const polishedTracks = [
+    ...workingPcb.tracks.filter((t) => !t.netName || !targetSet.has(t.netName)),
+    ...mergeCollinearTracks({ ...workingPcb, tracks: workingPcb.tracks.filter((t) => t.netName && targetSet.has(t.netName)) })
+  ];
   const finalPcb: Eprj3PcbGeometry = { ...workingPcb, tracks: polishedTracks };
   const afterDrc = countDrcErrors(finalPcb, options?.clearanceMil);
   const afterLen = roundCoord(finalPcb.tracks.reduce((acc, t) => acc + segLen(t), 0), 1);
@@ -329,10 +381,12 @@ export function planRerouteNets(
 
   // 使用综合布线代价（总长 + 180 mil/过孔），避免为拒绝微增过孔而放弃缩短数千 mil 跨板绕行的明显更优方案
   const routeCost = (m: PcbOptimizeMetrics): number => m.totalLengthMil + m.viaCount * 180;
+  const operations = toTransactionOps(finalPcb.tracks, finalPcb.vias, pcb, targetSet);
   const improved =
     afterDrc <= beforeDrc &&
     (routeCost(after) < routeCost(before) * 0.96 ||
-      (after.viaCount < before.viaCount && after.totalLengthMil <= before.totalLengthMil * 1.03));
+      (after.viaCount < before.viaCount && after.totalLengthMil <= before.totalLengthMil * 1.03)) &&
+    preservesConnections(pcb, operations, options?.clearanceMil);
 
   return {
     action: "reroute_nets",
@@ -340,7 +394,7 @@ export function planRerouteNets(
     targetNets: targets,
     before,
     after,
-    operations: improved ? toTransactionOps(finalPcb.tracks, finalPcb.vias) : [],
+    operations: improved ? operations : [],
     summary: improved
       ? `局部重布 ${targets.join("、")} 成功改善走线：过孔 ${before.viaCount} → ${after.viaCount}，总长 ${before.totalLengthMil} → ${after.totalLengthMil} mil（DRC ${afterDrc} 错误）。`
       : `局部重布 ${targets.join("、")} 未严格优于当前结果（过孔 ${before.viaCount}→${after.viaCount}，总长 ${before.totalLengthMil}→${after.totalLengthMil} mil，DRC ${afterDrc}），已保留原走线。`

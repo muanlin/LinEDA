@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serializeV3LogRecord } from "../../src/eda/eprj3/log-codec.ts";
 import { loadEprj3Project } from "../../src/eda/eprj3/project-loader.ts";
+import { extractProjectGeometry } from "../../src/eda/eprj3/geometry.ts";
+import { runErcAndLint } from "../../src/eda/verify/erc-lint.ts";
 import { polishSchematicLabelsInPlace } from "../../src/eda/design/sch-polish.ts";
 import { autoWireSchematic } from "../../src/eda/design/auto-wire.ts";
 import { checkPcbCopperConnectivity } from "../../src/eda/verify/local-drc.ts";
@@ -50,17 +52,30 @@ describe("Schematic polish, group boxes, D011 GND pour & manual routing ops", ()
         serializeV3LogRecord(
           { type: "ATTR", ticket: 13, id: "attr_name_c2" },
           { parentId: "comp_c2", key: "Name", value: "10uF", valueVisible: true, x: 565, y: 307, align: "CENTER_MIDDLE" }
-        )
+        ),
+        serializeV3LogRecord({ type: "ATTR", ticket: 14, id: "nc1" },
+          { parentId: "comp_c2-p1", key: "NO_CONNECT", value: "yes" }),
+        serializeV3LogRecord({ type: "ATTR", ticket: 15, id: "nc2" },
+          { parentId: "comp_c2-p2", key: "NO_CONNECT", value: "no" }),
+        serializeV3LogRecord({ type: "WIRE", ticket: 16, id: "w1" }, {}),
+        serializeV3LogRecord({ type: "ATTR", ticket: 17, id: "net1" },
+          { parentId: "w1", key: "NET", value: "OUT2", valueVisible: true, x: 100, y: 100, align: "LEFT_BOTTOM" }),
+        serializeV3LogRecord({ type: "TEXT", ticket: 18, id: "title" },
+          { x: 105, y: 105, value: "输出", align: "LEFT_BOTTOM" })
       ];
       await writeFile(join(schDir, "P1.esch2"), `${lines.join("\n")}\n`, "utf-8");
 
-      const first = await polishSchematicLabelsInPlace(dir, ".");
+      const first = await polishSchematicLabelsInPlace(dir, ".", { refs: ["C2"] });
       assert.equal(first.ok, true);
       assert.equal(first.attrsMoved, 1);
       assert.equal(first.changes[0]?.ref, "C2");
       assert.equal(first.changes[0]?.key, "Name");
 
       // 再次运行必须识别到已移动并保持 0 改动（此前写入 docIndex=0 会导致反复报告同一改动）
+      const labels = await polishSchematicLabelsInPlace(dir, ".");
+      assert.equal(labels.attrsMoved, 1);
+      assert.equal(labels.changes[0]?.key, "NET");
+      assert.equal(labels.changes[0]?.align, "LEFT_TOP");
       const second = await polishSchematicLabelsInPlace(dir, ".");
       assert.equal(second.attrsMoved, 0);
 
@@ -70,6 +85,10 @@ describe("Schematic polish, group boxes, D011 GND pour & manual routing ops", ()
       const updatedName = reloaded.sheets[0]?.mainDoc.activeRecords.get("attr_name_c2");
       assert.ok(updatedName);
       assert.notEqual(updatedName.body["y"], 307);
+      const net = reloaded.sheets[0]?.mainDoc.activeRecords.get("net1")?.body;
+      assert.deepEqual([net?.["x"], net?.["y"], net?.["value"], net?.["parentId"]], [100, 100, "OUT2", "w1"]);
+      const { ercFindings } = runErcAndLint(extractProjectGeometry(reloaded), undefined, reloaded);
+      assert.deepEqual(ercFindings.filter((f) => f.code === "E001").map((f) => f.objects), [["C2.2"]]);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -341,6 +360,17 @@ describe("Schematic polish, group boxes, D011 GND pour & manual routing ops", ()
       const mfgPower = createEdaManufactureService(dir, stubCli, {
         queryGeometry: async () => ({ projectName: "demo", projectDir: dir, sheets: [], pcbs: [powerBoard] })
       } as unknown as Eprj3EngineService);
+      const overlap = { op: "move_component" as const, ref: "C2", xMil: 120, angle: 90 };
+      const projected = projectCopper(powerBoard, [overlap]);
+      assert.equal(projected.components[1]?.pads[0]?.pcbAt.x, 120);
+      assert.equal(powerBoard.components[1]?.pads[0]?.pcbAt.x, 420);
+      const dry = await mfgPower.runPcbTransaction!(".", { action: "execute", dryRun: true, operations: [overlap] });
+      assert.equal(dry.ok, false);
+      assert.match(dry.errors.join(" "), /D013/);
+      await assert.rejects(mfgPower.runPcbTransaction!(".", { action: "execute", operations: [overlap] }), /D013/);
+      await assert.rejects(mfgPower.runPcbTransaction!(".", {
+        action: "execute", operations: [{ ...overlap, xMil: 595 }]
+      }), /D014/);
       const routedDry = await mfgPower.runPcbTransaction!(".", {
         action: "execute",
         dryRun: true,

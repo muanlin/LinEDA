@@ -232,6 +232,8 @@ export interface DesignComponentSpec {
   readonly ncPins?: readonly string[] | undefined;
   readonly customPins?: readonly DesignPinSpec[] | undefined;
   readonly customPads?: readonly DesignPadSpec[] | undefined;
+  /** 符号局部外框，原理图单位为 10 mil。 */
+  readonly symbolBBox?: BoundingBox2D | undefined;
   /** 可选：来自官方封装几何的真实外框包围盒（mil），用于连通性布局防大端子/电感压丝印 */
   readonly footprintBBox?: BoundingBox2D | undefined;
 }
@@ -321,6 +323,8 @@ export interface DesignIntentRule {
 export interface DesignPcbAutoPlaceOptions {
   /** 仅在无预布铜的新双层板上对候选落点进行离线试布。 */
   readonly trialRoute?: boolean | undefined;
+  /** 未硬性锁定机械外形时，按器件总占板面积自动收缩过大板框至合理紧凑尺寸（2 层板目标占板率 ~24%–32%）。 */
+  readonly compactBoard?: boolean | undefined;
   /** 试布与正式布线共用，区别于器件外框间距 clearanceMil。 */
   readonly routeClearanceMil?: number | undefined;
   readonly trackRules?: readonly EdaPcbTrackRuleSpec[] | undefined;
@@ -422,6 +426,13 @@ export interface ConnectivityIssue {
 }
 
 export interface Eprj3PlanReport {
+  readonly chargingEstimate?: {
+    readonly ref: string;
+    readonly programmingOhms: number;
+    readonly formulaCurrentMa: number;
+    readonly cellMaxChargeCurrentMa: number;
+    readonly note: string;
+  } | undefined;
   readonly placementTrials?: readonly {
     readonly marginMil: number;
     readonly gapMil: number;
@@ -643,11 +654,38 @@ export interface JlcCliFormatValidateResult {
   readonly message: string;
 }
 
+export interface JlcCliCandidate {
+  readonly path: string;
+  readonly source: string;
+}
+
+export interface JlcCliConfigSnapshot {
+  readonly configuredPath?: string | undefined;
+  readonly envPath?: string | undefined;
+  readonly effectivePath?: string | undefined;
+  readonly source: "configured" | "env" | "detected" | "none";
+  readonly configFilePath: string;
+}
+
+export interface JlcCliSetPathResult {
+  readonly ok: boolean;
+  readonly report: JlcCliDoctorReport;
+  readonly persisted: boolean;
+  readonly configFilePath: string;
+  readonly warning?: string | undefined;
+}
+
 export interface JlcCliService {
   /** 仅约束模型提交的任意脚本，不影响制造服务内部的受控回读。 */
   registerInvokeGuard?(guard: (projectPath?: string) => void): () => void;
   doctor(options?: { readonly bootIfDisconnected?: boolean | undefined }): Promise<JlcCliDoctorReport>;
-  openHeadlessSession(projectDir?: string): Promise<JlcCliSessionInfo>;
+  /** 获取当前 CLI 路径配置快照（含持久化配置、环境变量与实际生效路径） */
+  getCliConfig?(): Promise<JlcCliConfigSnapshot>;
+  /** 热更新并持久化 CLI 可执行文件路径（传 null 表示清除自定义路径并恢复自动探测） */
+  setCliPath?(cliPath: string | null): Promise<JlcCliSetPathResult>;
+  /** 扫描本机可用嘉立创EDA CLI 候选路径（支持多盘符、Windows 注册表与 PATH） */
+  detectCliCandidates?(): Promise<readonly JlcCliCandidate[]>;
+  openHeadlessSession(projectDir?: string, options?: { readonly visible?: boolean }): Promise<JlcCliSessionInfo>;
   attachOrOpenVisibleSession(projectDir: string): Promise<JlcCliSessionInfo>;
   invokeSession(
     sessionId: string,
@@ -844,6 +882,8 @@ export interface EdaVerifyOptions {
   readonly gates?: readonly EdaVerifyGate[] | undefined;
   /** 可选 DesignSpec，用于逐脚网表审计（Design ↔ SCH ↔ PCB）与 Design Intent 检查 */
   readonly designSpec?: unknown;
+  /** 工程已有设计，用于检查临时设计是否遗漏原有意图。 */
+  readonly baselineDesignSpec?: DesignSpec | undefined;
   /** ERC 的有意悬空引脚，按实际原理图位号和引脚号填写。 */
   readonly ncPins?: Readonly<Record<string, readonly string[]>> | undefined;
   /** 可选 DRC 制造规则覆写 */

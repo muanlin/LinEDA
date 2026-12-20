@@ -375,7 +375,7 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       await buildEprj3Project(dir, spec, { projectDir: "FourLayerBoard", overwrite: true });
 
       const tinyPngB64 =
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAGElEQVR4nGNgwAH+4wC41I9qGNUwDDQAAOpJfpCp6deeAAAAAElFTkSuQmCC";
       const seenScripts: string[] = [];
 
       const mockCli: JlcCliService = {
@@ -822,11 +822,15 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
               dmt_EditorControl: { openDocument: async () => "tab-1" },
               pcb_PrimitiveLine: {
                 create: async () => a["name"] === "missing_primitive" ? undefined : createdTrack,
+                delete: async () => { throw new Error("意外执行部分删除"); },
                 getAll: async () => a["name"] === "residual_after_rollback"
                   ? rollbackDone ? [createdTrack] : []
                   : a["name"] === "missing_primitive" ? [] : [createdTrack]
               },
-              pcb_PrimitiveVia: { getAll: async () => [] },
+              pcb_PrimitiveVia: {
+                getAll: async () => [],
+                delete: async () => { throw new Error("意外执行删除"); }
+              },
               pcb_PrimitiveComponent: {
                 getAll: async () => [{ getState_PrimitiveId: () => "r1", getState_Designator: () => "R1" }],
                 modify: async () => { modifiedParts += 1; }
@@ -944,6 +948,15 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       assert.equal(txFail.rolledBack, true);
       assert.equal(txFail.rollbackConfirmed, true);
       assert.equal(txFail.diskConfirmed, true);
+      for (const op of ["delete_via", "delete_track"] as const) {
+        const stale = await mfg.runPcbTransaction!("FullNativeProj", {
+          action: "execute",
+          operations: [{ op, ids: op === "delete_track" ? ["mock-track", "missing-id"] : ["missing-id"] }]
+        });
+        assert.equal(stale.ok, false);
+        assert.equal(stale.rollbackConfirmed, true);
+        assert.match(stale.errors.join(" "), new RegExp(op + ".*missing-id"));
+      }
       const noRollback = await mfg.runPcbTransaction!("FullNativeProj", {
         action: "execute", name: "fail_rollback", operations: [{ op: "move_component", ref: "missing", xMil: 500 }]
       });

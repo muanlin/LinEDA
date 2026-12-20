@@ -63,7 +63,7 @@ const EXPECTATIONS: readonly ConfigExpectation[] = [
   { file: "eda-deepseek-web.yaml", edaPlugins: 9, hasWebPanel: true, mode: "build", permission: "auto-safe", sessionDir: ".lineda/sessions" },
   { file: "eda-bailian-pro-tui.yaml", edaPlugins: 8, hasWebPanel: false, mode: "build", permission: "auto-safe", sessionDir: ".lineda/sessions" },
   { file: "eda-bailian-pro-web.yaml", edaPlugins: 9, hasWebPanel: true, mode: "build", permission: "auto-safe", sessionDir: ".lineda/sessions" },
-  { file: "eda-benchmark.yaml", edaPlugins: 6, hasWebPanel: false, mode: "build", permission: "allow-all", sessionDir: ".lineda/benchmark-sessions" }
+  { file: "eda-benchmark.yaml", edaPlugins: 7, hasWebPanel: false, mode: "build", permission: "allow-all", sessionDir: ".lineda/benchmark-sessions" }
 ];
 
 function ensureDistBuilt(): void {
@@ -306,8 +306,20 @@ for (const expectation of EXPECTATIONS) {
         assert.equal((manager?.config as Record<string, unknown>)["exportDir"], ".lineda/exports");
       }
       const toolRegistry = runtime.getService(ToolRegistryKey);
+      if (expectation.file === "eda-mock-tui.yaml") {
+        const mock = runtime.getService(ModelProviderKey);
+        await runtime.getService(AgentRunnerKey).runTurn("检查初始工具列表");
+        assert.ok("recordedRequests" in mock && Array.isArray(mock.recordedRequests));
+        const request: unknown = mock.recordedRequests[0];
+        assert.ok(request && typeof request === "object" && "tools" in request && Array.isArray(request.tools));
+        const names = request.tools.map((t: { name: string }) => t.name);
+        assert.ok(names.includes("eda_tool_search") && names.includes("eda_design_plan"));
+        assert.ok(!names.includes("eda_pcb_transaction") && toolRegistry.get("eda_pcb_transaction"));
+        assert.ok(JSON.stringify(request.tools).length < JSON.stringify(toolRegistry.listSpecs()).length / 2);
+      }
       assert.ok(toolRegistry.get("web_search")?.parameters.properties["maxResults"]);
       assert.ok(toolRegistry.get("web_fetch"));
+      assert.ok(toolRegistry.get("eda_tool_search"));
       assert.ok(toolRegistry.get("eda_project_retry_publish"));
       for (const name of ["eda_project_patch", "eda_skill_run", "run_command", "write_file", "edit_file"]) {
         assert.equal(toolRegistry.get(name), undefined, `${expectation.file} 不应注册绕开客户端的 ${name}`);
@@ -337,6 +349,17 @@ for (const expectation of EXPECTATIONS) {
       for (const name of ["read_tool_output", "discover_tools"]) {
         assert.equal((await policy.evaluate(name, {})).decision, "allow", name);
       }
+      if (expectation.file.includes("deepseek") || expectation.file.includes("bailian-pro") || expectation.file.includes("benchmark")) {
+        const context = appConfig.plugins.find((plugin) => plugin.id === "context-basic")?.config as Record<string, unknown>;
+        assert.equal(context["maxTotalChars"], 85000);
+        assert.equal(context["recentToolGroups"], 3);
+        assert.equal(context["historicalToolChars"], 400);
+        assert.equal(context["historicalToolArgChars"], 360);
+        assert.equal(context["historicalReasoningChars"], 240);
+        assert.equal(context["historicalBatchSize"], 4);
+        assert.equal(context["maxToolOutputChars"], expectation.file.includes("benchmark") ? 14000 : 16000);
+      }
+
       if (expectation.file.includes("bailian-pro")) {
         // 结果超过上下文的单工具限额时，必须在投影前生成可回取的引用。
         const executor = runtime.getService(ToolExecutorKey);

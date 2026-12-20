@@ -13,6 +13,7 @@ import type {
   EdaVerifyReport,
   EdaVerifyService
 } from "../contracts/eda.ts";
+import { isDeepStrictEqual } from "node:util";
 import { validateDesignSpec } from "../design/spec-validator.ts";
 import { extractProjectGeometry } from "../eprj3/geometry.ts";
 import { readDesignSnapshot } from "../eprj3/project-metadata.ts";
@@ -60,8 +61,9 @@ export function createEdaVerifyService(workspaceRoot: string): EdaVerifyService 
 
       const loaded = await loadEprj3Project(workspaceRoot, projectDir);
       const geometry = extractProjectGeometry(loaded);
+      const baseline = options.baselineDesignSpec ?? await readDesignSnapshot(workspaceRoot, loaded);
       const spec: DesignSpec | undefined =
-        options.designSpec !== undefined ? validateDesignSpec(options.designSpec) : await readDesignSnapshot(workspaceRoot, loaded);
+        options.designSpec !== undefined ? validateDesignSpec(options.designSpec) : baseline;
 
       const findings: EdaVerifyFinding[] = [];
 
@@ -88,6 +90,18 @@ export function createEdaVerifyService(workspaceRoot: string): EdaVerifyService 
         }
         if (gateSet.has("intent")) {
           findings.push(...runDesignIntentGate(geometry, netlist, spec));
+          if (options.designSpec !== undefined && baseline && spec) {
+            for (const rule of baseline.intent ?? []) {
+              const retained = spec.intent?.some((candidate) => candidate.kind === rule.kind &&
+                isDeepStrictEqual(candidate.refs, rule.refs) && isDeepStrictEqual(candidate.params, rule.params));
+              if (!retained) findings.push({
+                gate: "intent", code: "I012", severity: "error",
+                message: `临时设计未保留工程原有意图 '${rule.kind}'（${rule.refs.join(", ")}），意图校验不完整`,
+                objects: [...rule.refs],
+                fixHint: "请保留原有意图重新校验，或通过设计构建流程明确更新工程意图"
+              });
+            }
+          }
         }
       }
 

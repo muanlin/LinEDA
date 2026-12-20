@@ -1,8 +1,10 @@
 # LinEDA
 
+`#ai-hardware-tool-ecosystem` `#嘉立创EDA AI生态热身赛`
+
 基于 **LinCode**「牢固的基础框架 + 可插拔的业务插件」理念构建的本地 TypeScript **AI EDA Agent**，面向 **嘉立创EDA专业版 CLI（`lceda-pro` / `easyeda-pro`）** 与 **`.eprj3` 文件夹工程格式**，覆盖原理图设计、PCB 布局布线、多级电气与规则校验、多模态视觉自检与制造文件导出全流程。
 
-> **当前版本：1.3.0**。LinEDA 以「应用包 + LinCode 运行时依赖」形态发布：唯一运行时依赖为 `lincode`，九个 EDA 插件经 `lineda/eda/plugins/*` 公开子路径由 LinCode 宿主装配。两套 TUI 配置通过 [LinEDA Logo 插件](src/tui/plugins/logo.ts) 加载欢迎页标志。已提供 `.eprj3` 离线引擎、嘉立创EDA CLI 桥接、六项离线校验、制造导出与 Web EDA 面板。可用样板见 [基准目录](docs/benchmarks/README.md) 与 [Type-C LDO 基准](examples/08-typec-ldo-benchmark/design.spec.json)，客户端和制造交付结果按每次运行的证据验收。
+> **当前版本：1.3.1**。LinEDA 以「应用包 + LinCode 运行时依赖」形态发布：唯一运行时依赖为 `lincode`，九个 EDA 插件经 `lineda/eda/plugins/*` 公开子路径由 LinCode 宿主装配。两套 TUI 配置通过 [LinEDA Logo 插件](src/tui/plugins/logo.ts) 加载欢迎页标志。已提供 `.eprj3` 离线引擎、嘉立创EDA CLI 桥接、六项离线校验、制造导出与 Web EDA 面板。可用样板见 [基准目录](docs/benchmarks/README.md) 与 [Type-C LDO 基准](examples/08-typec-ldo-benchmark/design.spec.json)，客户端和制造交付结果按每次运行的证据验收。
 
 ## 核心设计理念
 
@@ -101,7 +103,7 @@ lineda --patch .\my-framework.json       # 自选插件及规则；路径相对�
 
 维护内置预设时，只改 [scripts/sync-configs.mjs](scripts/sync-configs.mjs)，然后运行 `npm run configs:sync`。七个 YAML 仍可原样用于 `--config`；构建会检查它们与源文件是否同步。自定义预设请另存为新文件，不要编辑生成的 YAML。
 
-百炼 Pro 默认关闭思考，非思考模式使用 temperature=0.3。compactTools=true 只向模型常驻展示常用工具，其他工具可以用 discover_tools 发现并启用。自定义配置若不用 LinCode tool-web，可单独设置 eda-workflow.standaloneWeb=true，两种实现不可同时注册。
+百炼 Pro 预设使用 `model-manager` 的 `thinkingLevel: high`。各预设通过 `agent-loop.initialTools` 控制首轮工具，使用 `eda_tool_search(names)` 或 `discover_tools` 按需加载本轮专项工具，原有审批规则仍生效。基准预设只使用 `discover_tools`。自定义配置若不用 LinCode tool-web，可单独设置 eda-workflow.standaloneWeb=true，两种实现不可同时注册。
 
 工程和制造产物放在 output。会话原始记录放在 .lineda/sessions，默认导出路径为 .lineda/exports。/export md 导出当前会话为 Markdown，手动指定导出路径优先。
 
@@ -150,6 +152,37 @@ PCB 事务的每项操作用 `op` 指明类型，例如 `add_via` 的外径字�
 
 规则驱动布线写入、原生清线重布和 PCB 批量事务需要客户端提供命令组的开启、提交与回滚 API。工具会在 API 不可用时返回明确的失败信息。
 
+## 实时观战模式（Live Watch）
+
+如需在嘉立创EDA专业版客户端中实时观看模型画原理图、摆 PCB 封装、45° 自动布线、双层铺铜与 DRC 检查，无需手动新建空工程：
+
+1. 启动嘉立创EDA专业版客户端（`>= V4.1.94`）与 LinEDA；
+2. 在 LinEDA 对话框发送 `/eda-watch on`（或启动前设置环境变量 `EDA_LIVE_WATCH=1`），发送 `/eda-watch status` 可查看状态；
+3. 直接发送电路需求即可。构建阶段会在可见窗口中实时展示原理图符号/连线与 PCB 导入摆件，发布后自动保持最终工程窗口打开，后续布线、铺铜、过孔、丝印调整与 DRC 均直接附着该窗口实时执行。
+
+## 目标验收表（嘉立创 AI 硬件工具生态热身赛）
+
+| 验收维度 | 输入与执行环节 | 自动化校验与工具 | 验收标准（本地离线 vs 客户端实机） |
+| :--- | :--- | :--- | :--- |
+| **真实器件库绑定** | 自然语言需求 → 选型与料号核验 | `eda_lib_search`、`eda_lib_resolve`、`eda_circuit_blocks` | 100% 绑定嘉立创官方真实符号/封装/3D 模型，零伪造空壳占位件 |
+| **设计预检门禁** | `DesignSpec` 逐脚网表与参数 | `eda_design_plan`（PRE001–PRE022） | 0 预检错误，充电/电源拓扑、LED 极性、NC 引脚与接口朝向全部核验通过 |
+| **原理图可读性** | PMARS/Sugiyama 拓扑排序 + 三档单页自适应排版 | `eda_verify_all`（ERC/Lint/Intent）、`eda_sch_polish` | 单页紧凑分区、左入右出信号流、0 ERC 错误、文字无重叠压线 |
+| **PCB 布局与规则布线** | 连通性驱动短走线布局 + 45° 倒角双层规则布线 | `eda_route_design`、`eda_pcb_pour`、`eda_pcb_ratlines` | 连接器自动贴板边且开口朝外、去耦电容紧贴电源脚、同网重影走线自动去重、**0 飞线** |
+| **客户端真实 DRC 与丝印** | 嘉立创EDA专业版实机核验 | `eda_client_drc`、`eda_quality_audit`、`eda_render_screenshot` | 客户端原理图 & PCB 真实 **DRC 0 Error**；位号丝印防 `(0,0)` 堆积且避让焊盘/过孔 |
+| **可制造交付物** | 一键归档制造与交付报告 | `eda_export_mfg`、`eda_delivery_report(saveReport=true)` | 完整输出 Gerber、钻孔、BOM、贴片坐标、原理图 PDF 与交付报告（投产前仍需人工复核） |
+
+## 参赛可复现测试案例模板
+
+建议按以下 3 个跨领域梯度案例复现验证（覆盖基础电源、模拟+锂电充电、数字/接口系统，验证底层引擎与提示词的通用性）：
+
+| 编号 | 测试案例 | 参考提示词（可直接复制到 LinEDA 执行） | 覆盖能力与验收重点 | 演示视频 / 产物位置 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Case 1** | **Type-C 5V→3.3V LDO 稳压电源板**（基础电源基准） | `设计一块 USB Type-C 5V 输入转 3.3V 稳压电源板，带 CC1/CC2 独立 5.1k 下拉电阻、输入输出滤波电容和 3.3V 电源指示灯，完成布局布线、双层铺铜、DRC 检查并导出制造文件。` | USB-C 受电规范（I001 门禁）、LDO 最小电源回路、基准参考见 [examples/08-typec-ldo-benchmark/design.spec.json](examples/08-typec-ldo-benchmark/design.spec.json) | `output/<projectDir>/`（待填入视频链接） |
+| **Case 2** | **锂电池供电 Type-C 充电 555 呼吸灯板**（模拟 + 充放电） | `做一块锂电池供电的 555 呼吸灯板，支持 Type-C 充电（TP4056 + 充电指示）、充电与电池供电切换，主呼吸灯突出展示，完成原理图、PCB 布线铺铜、DRC 0 错误并导出制造文件。` | 多模块单页紧凑排版、电池充放电安全门禁、主功能区视觉布局、45° 倒角布线与丝印防重 | `output/<projectDir>/`（待填入视频链接） |
+| **Case 3** | **USB-C 转串口 / MCU 最小系统板**（数字 + 接口通用性） | `设计一块基于 CH340N（或 STM32/ESP32）的 USB-C 转 TTL 串口调试模块，包含 Type-C 5.1k 下拉、3.3V LDO、收发指示灯与 4P 排针输出，完成布局布线、双层铺铜、DRC 校验并导出制造文件。` | 跨领域数字/接口通用性、多电源域与信号总线、排针板边朝向与制造文件归档 | `output/<projectDir>/`（待填入视频链接） |
+
+> **录屏复现小贴士**：演示时建议采用「左侧 LinEDA 桌面端 + 右侧嘉立创EDA专业版客户端」左右分屏，开场先输入 `/eda-watch on`，再发送上方任意一条提示词；视频标题与简介带上 `#ai-hardware-tool-ecosystem` `#嘉立创EDA AI生态热身赛`。
+
 ## 文档导航
 
 - 总体方案与实施计划：[docs/DESIGN_PROPOSAL.md](docs/DESIGN_PROPOSAL.md)
@@ -157,5 +190,7 @@ PCB 事务的每项操作用 `op` 指明类型，例如 `add_via` 的外径字�
 - 安全策略：[SECURITY.md](SECURITY.md)
 
 ## License
+
+`#ai-hardware-tool-ecosystem` `#嘉立创EDA AI生态热身赛`
 
 [MIT](LICENSE)

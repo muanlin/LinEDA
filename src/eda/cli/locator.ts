@@ -8,9 +8,10 @@
  */
 
 import { execFile, spawn } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import type { JlcCliCandidate } from "../contracts/eda.ts";
 
 export const MIN_JLC_CLI_VERSION = "4.1.94";
 
@@ -188,21 +189,182 @@ export function createNodeCliRunner(): CliProcessRunner {
   };
 }
 
-function getPlatformInstallCandidates(platform: NodeJS.Platform): readonly string[] {
+function resolveLinEdaHomeDir(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env["LINCODE_HOME_DIR"]?.trim() || env["LINEDA_HOME_DIR"]?.trim();
+  if (override) {
+    return resolve(override);
+  }
+  return join(homedir(), ".lineda");
+}
+
+/** 获取用户级嘉立创EDA CLI 配置文件路径（默认 ~/.lineda/eda-cli.json） */
+export function resolveCliConfigFilePath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(resolveLinEdaHomeDir(env), "eda-cli.json");
+}
+
+function readRawCliConfigFile(env: NodeJS.ProcessEnv = process.env): Record<string, unknown> {
+  try {
+    if (env["NODE_TEST_CONTEXT"] !== undefined && !env["LINEDA_HOME_DIR"]) {
+      return {};
+    }
+    const filePath = resolveCliConfigFilePath(env);
+    if (!existsSync(filePath)) {
+      return {};
+    }
+    const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
+    return isRecord(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/** 读取用户持久化的嘉立创EDA CLI 路径（读取失败或未配置时返回 undefined） */
+export function readSavedCliPath(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const raw = readRawCliConfigFile(env)["cliPath"];
+  return typeof raw === "string" && raw.trim() !== "" ? raw.trim() : undefined;
+}
+
+/** 读取用户持久化的实时观战模式（Live Watch）开关 */
+export function readSavedLiveWatch(env: NodeJS.ProcessEnv = process.env): boolean | undefined {
+  const raw = readRawCliConfigFile(env)["liveWatch"];
+  return typeof raw === "boolean" ? raw : undefined;
+}
+
+/**
+ * 若用户传入的是嘉立创EDA安装目录（如 `F:\嘉立创EDA\lceda-pro`），自动补全其中的可执行文件路径。
+ */
+export function normalizeCliExecutablePath(inputPath: string, platform: NodeJS.Platform = process.platform): string {
+  const trimmed = inputPath.trim().replace(/^["']|["']$/g, "");
+  if (!trimmed || !isAbsolute(trimmed)) {
+    return trimmed;
+  }
+  try {
+    if (existsSync(trimmed) && statSync(trimmed).isDirectory()) {
+      const exeNames =
+        platform === "win32"
+          ? ["lceda-pro.exe", "easyeda-pro.exe", "lceda-pro", "easyeda-pro"]
+          : ["lceda-pro", "easyeda-pro"];
+      for (const name of exeNames) {
+        const candidate = join(trimmed, name);
+        if (existsSync(candidate)) {
+          return candidate;
+        }
+      }
+    }
+  } catch {
+    // 忽略 stat 异常，保留原路径
+  }
+  return trimmed;
+}
+
+/** 持久化保存或清除用户配置的嘉立创EDA CLI 路径（受限环境自动降级，不抛致命异常） */
+export function saveCliPathConfig(
+  cliPath: string | null,
+  env: NodeJS.ProcessEnv = process.env
+): { readonly persisted: boolean; readonly configFilePath: string; readonly warning?: string | undefined } {
+  const configFilePath = resolveCliConfigFilePath(env);
+  try {
+    const dir = dirname(configFilePath);
+    if (!existsSync(dir)) {
+      mkdirSync(dir, { recursive: true });
+    }
+    const existing = readRawCliConfigFile(env);
+    const payload: Record<string, unknown> = {
+      ...existing,
+      cliPath: cliPath && cliPath.trim() !== "" ? cliPath.trim() : null,
+      updatedAt: new Date().toISOString()
+    };
+    writeFileSync(configFilePath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+    return { persisted: true, configFilePath };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      persisted: false,
+      configFilePath,
+      warning: `无法写入配置文件 ${configFilePath}（仅在当前会话生效）: ${msg}`
+    };
+  }
+}
+
+/** 持久化保存用户设置的实时观战模式（Live Watch）偏好 */
+export function saveLiveWatchConfig(
+  enabled: boolean,
+  env: NodeJS.ProcessEnv = process.env
+): { readonly persisted: boolean; readonly configFilePath: string; readonly warning?: string | undefined } {
+  const configFilePath = resolveCliConfigFilePath(env);
+  if (env["NODE_TEST_CONTEXT"] !== undefined && !env["LINEDA_HOME_DIR"]) {
+    return { persisted: false, configFilePath };
+  }
+  try {
+    const dir = dirname(configFilePath);
+    if (!existsSync(dir)) {
+      mkdirSync(dir, { recursive: true });
+    }
+    const existing = readRawCliConfigFile(env);
+    const payload: Record<string, unknown> = {
+      ...existing,
+      liveWatch: enabled,
+      updatedAt: new Date().toISOString()
+    };
+    writeFileSync(configFilePath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+    return { persisted: true, configFilePath };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      persisted: false,
+      configFilePath,
+      warning: `无法写入观战配置 ${configFilePath}（仅在当前会话生效）: ${msg}`
+    };
+  }
+}
+
+function getPlatformInstallCandidates(platform: NodeJS.Platform, env: NodeJS.ProcessEnv = process.env): readonly string[] {
   if (platform === "win32") {
-    const localAppData = process.env["LOCALAPPDATA"];
-    return [
+    const localAppData = env["LOCALAPPDATA"];
+    const programFiles = env["ProgramFiles"] ?? env["PROGRAMFILES"];
+    const programFilesX86 = env["ProgramFiles(x86)"] ?? env["PROGRAMFILES(X86)"];
+    const drives = ["C", "D", "E", "F"];
+    const list: string[] = [
       "C:\\Program Files\\lceda-pro\\lceda-pro.exe",
       "C:\\Program Files\\lceda-pro\\lceda-pro",
       "C:\\Program Files\\EasyEDA Pro\\easyeda-pro.exe",
-      "C:\\Program Files\\easyeda-pro\\easyeda-pro.exe",
-      ...(localAppData
-        ? [
-            join(localAppData, "Programs", "lceda-pro", "lceda-pro.exe"),
-            join(localAppData, "Programs", "EasyEDA Pro", "easyeda-pro.exe")
-          ]
-        : [])
+      "C:\\Program Files\\easyeda-pro\\easyeda-pro.exe"
     ];
+    if (programFiles) {
+      list.push(
+        join(programFiles, "lceda-pro", "lceda-pro.exe"),
+        join(programFiles, "EasyEDA Pro", "easyeda-pro.exe"),
+        join(programFiles, "easyeda-pro", "easyeda-pro.exe")
+      );
+    }
+    if (programFilesX86) {
+      list.push(
+        join(programFilesX86, "lceda-pro", "lceda-pro.exe"),
+        join(programFilesX86, "EasyEDA Pro", "easyeda-pro.exe"),
+        join(programFilesX86, "easyeda-pro", "easyeda-pro.exe")
+      );
+    }
+    if (localAppData) {
+      list.push(
+        join(localAppData, "Programs", "lceda-pro", "lceda-pro.exe"),
+        join(localAppData, "Programs", "EasyEDA Pro", "easyeda-pro.exe"),
+        join(localAppData, "lceda-pro", "lceda-pro.exe"),
+        join(localAppData, "EasyEDA Pro", "easyeda-pro.exe")
+      );
+    }
+    for (const d of drives) {
+      list.push(
+        `${d}:\\Program Files\\lceda-pro\\lceda-pro.exe`,
+        `${d}:\\Program Files\\EasyEDA Pro\\easyeda-pro.exe`,
+        `${d}:\\Program Files (x86)\\lceda-pro\\lceda-pro.exe`,
+        `${d}:\\Program Files (x86)\\EasyEDA Pro\\easyeda-pro.exe`,
+        `${d}:\\lceda-pro\\lceda-pro.exe`,
+        `${d}:\\EasyEDA Pro\\easyeda-pro.exe`,
+        `${d}:\\LCEDA-Pro\\lceda-pro.exe`,
+        `${d}:\\Software\\lceda-pro\\lceda-pro.exe`
+      );
+    }
+    return Array.from(new Set(list));
   }
   if (platform === "darwin") {
     return [
@@ -218,19 +380,122 @@ function getPlatformInstallCandidates(platform: NodeJS.Platform): readonly strin
   ];
 }
 
+/** 扫描 Windows 卸载注册表项中记录的嘉立创EDA专业版安装目录（静默容错，超时 4s） */
+async function discoverWindowsRegistryCandidates(runner: CliProcessRunner): Promise<readonly string[]> {
+  const roots = [
+    "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+    "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+    "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+  ];
+  const found = new Set<string>();
+  for (const root of roots) {
+    const out = await runner
+      .exec("reg", ["query", root, "/s", "/f", "lceda-pro", "/d"], { timeoutMs: 4_000 })
+      .catch(() => null);
+    if (out && out.exitCode === 0 && out.stdout) {
+      for (const match of out.stdout.matchAll(/([A-Za-z]:\\[^\r\n"]*?(?:lceda-pro|easyeda-pro)(?:\.exe)?)/gi)) {
+        const rawPath = match[1]?.trim().replace(/,\d+$/, "");
+        if (!rawPath) continue;
+        if (rawPath.toLowerCase().endsWith(".exe")) {
+          if (existsSync(rawPath)) found.add(rawPath);
+        } else {
+          for (const exe of ["lceda-pro.exe", "easyeda-pro.exe"]) {
+            const p = join(rawPath, exe);
+            if (existsSync(p)) found.add(p);
+          }
+        }
+      }
+    }
+  }
+  return Array.from(found);
+}
+
 export interface LocateCliOptions {
   readonly explicitPath?: string | undefined;
   readonly env?: NodeJS.ProcessEnv | undefined;
   readonly platform?: NodeJS.Platform | undefined;
   readonly runner?: CliProcessRunner | undefined;
+  /** 跳过持久化配置文件 ~/.lineda/eda-cli.json（内部清除或测试隔离使用） */
+  readonly skipSavedConfig?: boolean | undefined;
+}
+
+function shouldReadSavedConfig(options: LocateCliOptions): boolean {
+  if (options.skipSavedConfig) return false;
+  if (options.env === undefined) return true;
+  return Boolean(options.env["LINCODE_HOME_DIR"] || options.env["USERPROFILE"] || options.env["HOME"]);
+}
+
+/**
+ * 扫描并列出本机可用的嘉立创EDA专业版 CLI 候选路径（用于设置页一键自动探测）。
+ */
+export async function discoverJlcCliCandidates(options: LocateCliOptions = {}): Promise<readonly JlcCliCandidate[]> {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const runner = options.runner ?? createNodeCliRunner();
+  const seen = new Set<string>();
+  const results: JlcCliCandidate[] = [];
+
+  const addIfNew = (candidatePath: string, source: string): void => {
+    const key = platform === "win32" ? candidatePath.toLowerCase() : candidatePath;
+    if (seen.has(key)) return;
+    seen.add(key);
+    results.push({ path: candidatePath, source });
+  };
+
+  if (options.explicitPath && options.explicitPath.trim() !== "") {
+    const p = options.explicitPath.trim();
+    if (!isAbsolute(p) || existsSync(p)) {
+      addIfNew(p, "当前配置");
+    }
+  }
+
+  if (shouldReadSavedConfig(options)) {
+    const saved = readSavedCliPath(env);
+    if (saved && (!isAbsolute(saved) || existsSync(saved))) {
+      addIfNew(saved, "用户已保存配置");
+    }
+  }
+
+  for (const key of ["LCEDA_PRO_CLI", "EASYEDA_PRO_CLI"] as const) {
+    const val = env[key];
+    if (typeof val === "string" && val.trim() !== "") {
+      const trimmed = val.trim();
+      if (!isAbsolute(trimmed) || existsSync(trimmed)) {
+        addIfNew(trimmed, `环境变量 ${key}`);
+      }
+    }
+  }
+
+  for (const candidate of getPlatformInstallCandidates(platform, env)) {
+    if (existsSync(candidate)) {
+      addIfNew(candidate, "常见安装目录");
+    }
+  }
+
+  if (platform === "win32") {
+    for (const regPath of await discoverWindowsRegistryCandidates(runner)) {
+      addIfNew(regPath, "Windows 注册表");
+    }
+  }
+
+  for (const cmd of ["lceda-pro", "easyeda-pro"] as const) {
+    const probe = await runner.exec(cmd, ["--help"], { timeoutMs: 8_000 });
+    if (probe.exitCode === 0) {
+      addIfNew(cmd, "系统 PATH");
+    }
+  }
+
+  return results;
 }
 
 /**
  * 按优先级自动探测嘉立创EDA专业版 CLI：
  * 1. 配置显式路径 `explicitPath`；
- * 2. 环境变量 `LCEDA_PRO_CLI` / `EASYEDA_PRO_CLI`；
- * 3. 当前操作系统标准安装目录；
- * 4. 系统 `PATH` 中的 `lceda-pro` / `easyeda-pro`。
+ * 2. 用户持久化配置 `~/.lineda/eda-cli.json`；
+ * 3. 环境变量 `LCEDA_PRO_CLI` / `EASYEDA_PRO_CLI`；
+ * 4. 当前操作系统常见安装目录（含多盘符）；
+ * 5. Windows 注册表卸载项（仅 win32）；
+ * 6. 系统 `PATH` 中的 `lceda-pro` / `easyeda-pro`。
  */
 export async function locateJlcCli(options: LocateCliOptions = {}): Promise<string | null> {
   const env = options.env ?? process.env;
@@ -239,15 +504,24 @@ export async function locateJlcCli(options: LocateCliOptions = {}): Promise<stri
 
   const candidates: string[] = [];
   if (options.explicitPath && options.explicitPath.trim() !== "") {
-    candidates.push(options.explicitPath.trim());
+    const normalized = normalizeCliExecutablePath(options.explicitPath, platform);
+    if (normalized) {
+      candidates.push(normalized);
+    }
+  }
+  if (shouldReadSavedConfig(options)) {
+    const saved = readSavedCliPath(env);
+    if (saved) {
+      candidates.push(normalizeCliExecutablePath(saved, platform));
+    }
   }
   for (const key of ["LCEDA_PRO_CLI", "EASYEDA_PRO_CLI"] as const) {
     const val = env[key];
     if (typeof val === "string" && val.trim() !== "") {
-      candidates.push(val.trim());
+      candidates.push(normalizeCliExecutablePath(val, platform));
     }
   }
-  candidates.push(...getPlatformInstallCandidates(platform));
+  candidates.push(...getPlatformInstallCandidates(platform, env));
   candidates.push("lceda-pro", "easyeda-pro");
 
   for (const candidate of candidates) {
@@ -260,6 +534,13 @@ export async function locateJlcCli(options: LocateCliOptions = {}): Promise<stri
     const probe = await runner.exec(candidate, ["--help"], { timeoutMs: 10_000 });
     if (probe.exitCode === 0) {
       return candidate;
+    }
+  }
+
+  if (platform === "win32" && !options.runner) {
+    const regCandidates = await discoverWindowsRegistryCandidates(runner);
+    if (regCandidates[0]) {
+      return regCandidates[0];
     }
   }
 

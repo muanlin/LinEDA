@@ -489,6 +489,8 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
         limit: 4
       });
       assert.equal(ranked[0]?.supplierId, "C12891");
+      assert.deepEqual(rankAndFilterLibraryItems(noisy.slice(0, 1), { requireLcsc: true, limit: 2 }), []);
+      assert.equal(rankAndFilterLibraryItems(noisy.slice(0, 1), { requireLcsc: false, limit: 2 }).length, 1);
 
       // (b) 磁盘持久化缓存跨实例零 CLI 调用复用
       const cacheFile = join(dir, ".lineda", "cache", "lcsc-geometry-cache.json");

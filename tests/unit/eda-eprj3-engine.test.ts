@@ -485,7 +485,9 @@ test("Phase 2: DesignSpec 校验、写盘前连通性预检、构建、几何提
           name: "eda_design_plan",
           rawArguments: JSON.stringify({ design: badNetlist })
         });
-        assert.equal(failedPlan.ok, true, failedPlan.output);
+        assert.equal(failedPlan.ok, false, failedPlan.output);
+        assert.equal(failedPlan.outcome?.category, "business");
+        assert.equal(failedPlan.outcome?.retryAdvice, "correct-input");
         assert.match(failedPlan.output, /"fieldPath":"nets"/);
         assert.match(failedPlan.output, /"relatedNets":\[/);
         assert.match(failedPlan.output, /"status":"failed"/);
@@ -521,7 +523,7 @@ test("Phase 2: DesignSpec 校验、写盘前连通性预检、构建、几何提
             name: "eda_design_plan",
             rawArguments: JSON.stringify({ design: badNetlist })
           });
-          assert.equal(repeated.ok, true, repeated.output);
+          assert.equal(repeated.ok, false, repeated.output);
           if (attempt === 2) {
             assert.match(repeated.output, /convergence-stop/);
           }

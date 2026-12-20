@@ -141,6 +141,16 @@ export function aabbGap(a: BoundingBox2D, b: BoundingBox2D): number {
   return Math.hypot(dx, dy);
 }
 
+/** 把库符号外框变换到图页，保留偏心原点、旋转和镜像。 */
+export function symbolBoxOnSheet(
+  box: BoundingBox2D,
+  place: { x: number; y: number; rotation?: number | undefined; isMirror?: boolean | undefined }
+): BoundingBox2D {
+  const origin = sheetPoint(place.x, place.y);
+  return computeBBox([box.minX, box.maxX].flatMap((x) => [box.minY, box.maxY].map((y) =>
+    symbolPinToSheet(origin, sheetPoint(x, y), place.rotation ?? 0, place.isMirror))));
+}
+
 /** 计算二维点集的轴对齐包围盒（AABB） */
 export function computeBBox(
   points: readonly { readonly x: number; readonly y: number }[],

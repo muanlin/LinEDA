@@ -1,11 +1,11 @@
 /**
  * LinEDA - 原理图原地无损排版精修引擎 (sch-polish)
  *
- * 仅针对 `.esch2` 中的可见元件文字属性（Designator / Name）执行原地避让平移，
- * 消除 L007 文字压线/压件警告，**完全不触碰 `.epcb2` 与已布线铜皮**。
+ * 平移可见元件文字，调整网络名的显示对齐方式，不移动导线、网络锚点或 PCB。
  */
 
 import { writeFile } from "node:fs/promises";
+import { chooseNetLabelAlign, estimateLabelBox, groupLabelObstacles } from "../shared/sch-labels.ts";
 import type { BoundingBox2D } from "../contracts/eda.ts";
 import { appendRecordsToDocument } from "../eprj3/log-codec.ts";
 import { buildAttrIndex, getAttrString, loadEprj3Project } from "../eprj3/project-loader.ts";
@@ -15,7 +15,8 @@ import { resolveNonOverlappingSchAttrs, type SchAttrItemForAvoidance } from "./p
 export interface SchPolishChange {
   readonly sheet: string;
   readonly ref: string;
-  readonly key: "Designator" | "Name";
+  readonly key: "Designator" | "Name" | "NET";
+  readonly align?: string;
   readonly from: { readonly x: number; readonly y: number };
   readonly to: { readonly x: number; readonly y: number };
 }
@@ -39,6 +40,11 @@ export async function polishSchematicLabelsInPlace(
   const refFilter = options?.refs?.length ? new Set(options.refs.map((r) => r.trim()).filter(Boolean)) : undefined;
 
   const rawItems: SchAttrItemForAvoidance[] = [];
+  const pendingBySheet = new Map<
+    number,
+    Array<{ readonly type: string; readonly id: string; readonly body: Readonly<Record<string, unknown>> }>
+  >();
+  const changes: SchPolishChange[] = [];
   const obstaclesByPage = new Map<string, BoundingBox2D[]>();
   const attrRecordMap = new Map<
     string,
@@ -70,9 +76,28 @@ export async function polishSchematicLabelsInPlace(
       }
     }
 
-    // 2) 全部原理图导线线段（带 5 单位安全边距）纳入障碍
+    for (const rec of sheet.mainDoc.activeList) {
+      const { dotX1, dotX2, dotY1, dotY2, x, y, value, align, rotation } = rec.body;
+      if (rec.type === "RECT" && !rotation && typeof dotX1 === "number" && typeof dotX2 === "number" &&
+          typeof dotY1 === "number" && typeof dotY2 === "number") {
+        obsList.push(...groupLabelObstacles({
+          x: Math.min(dotX1, dotX2), y: Math.min(dotY1, dotY2), title: "",
+          width: Math.abs(dotX2 - dotX1), height: Math.abs(dotY2 - dotY1)
+        }));
+      }
+      if (rec.type === "TEXT" && typeof value === "string" && typeof x === "number" && typeof y === "number") {
+        obsList.push(estimateLabelBox(x, y, value, typeof align === "string" ? align : "LEFT_BOTTOM",
+          typeof rotation === "number" ? rotation : 0));
+      }
+    }
+    // 网络名锚点接触导线，只有器件文字需要额外的导线安全边距。
+    const labelObstacles = [...obsList];
     for (const wire of sheetGeom.wires) {
       for (const seg of wire.segments) {
+        labelObstacles.push({
+          minX: Math.min(seg.start.x, seg.end.x), minY: Math.min(seg.start.y, seg.end.y),
+          maxX: Math.max(seg.start.x, seg.end.x), maxY: Math.max(seg.start.y, seg.end.y)
+        });
         obsList.push({
           minX: Math.min(seg.start.x, seg.end.x) - 5,
           minY: Math.min(seg.start.y, seg.end.y) - 5,
@@ -93,17 +118,18 @@ export async function polishSchematicLabelsInPlace(
       if (!val || ax === undefined || ay === undefined) continue;
       const align = typeof netAttr.body["align"] === "string" ? netAttr.body["align"].toUpperCase() : "CENTER_MIDDLE";
       const rot = typeof netAttr.body["rotation"] === "number" ? ((Math.round(netAttr.body["rotation"]) % 360) + 360) % 360 : 0;
-      const isVertical = rot === 90 || rot === 270;
-      const rawW = Math.max(10, Math.min(140, val.length * 4.8));
-      if (isVertical) {
-        obsList.push({ minX: ax - 5, maxX: ax + 5, minY: ay - rawW / 2, maxY: ay + rawW / 2 });
-      } else if (align.startsWith("LEFT")) {
-        obsList.push({ minX: ax, maxX: ax + rawW, minY: ay - 5, maxY: ay + 5 });
-      } else if (align.startsWith("RIGHT")) {
-        obsList.push({ minX: ax - rawW, maxX: ax, minY: ay - 5, maxY: ay + 5 });
-      } else {
-        obsList.push({ minX: ax - rawW / 2, maxX: ax + rawW / 2, minY: ay - 5, maxY: ay + 5 });
+      const next = refFilter || rot || netAttr.body["locked"] === true ? align
+        : chooseNetLabelAlign(ax, ay, val, align, labelObstacles);
+      if (next !== align) {
+        const list = pendingBySheet.get(si) ?? [];
+        list.push({ type: "ATTR", id: netAttr.id, body: { ...netAttr.body, align: next } });
+        pendingBySheet.set(si, list);
+        changes.push({ sheet: pageName, ref: `WIRE:${rec.id}`, key: "NET", align: next,
+          from: { x: ax, y: ay }, to: { x: ax, y: ay } });
       }
+      const box = estimateLabelBox(ax, ay, val, next, rot);
+      labelObstacles.push(box);
+      obsList.push(box);
     }
 
     obstaclesByPage.set(pageName, obsList);
@@ -123,7 +149,12 @@ export async function polishSchematicLabelsInPlace(
         const ay = typeof attr.body["y"] === "number" ? attr.body["y"] : undefined;
         if (!val || ax === undefined || ay === undefined) continue;
         const align = typeof attr.body["align"] === "string" ? attr.body["align"] : "CENTER_MIDDLE";
-        rawItems.push({ pageName, designator: ref, key, value: val, x: ax, y: ay, align });
+        const rotation = typeof attr.body["rotation"] === "number" ? attr.body["rotation"] : 0;
+        if (attr.body["locked"] === true || (refFilter && !refFilter.has(ref))) {
+          obsList.push(estimateLabelBox(ax, ay, val, align, rotation));
+          continue;
+        }
+        rawItems.push({ pageName, designator: ref, key, value: val, x: ax, y: ay, align, rotation });
         attrRecordMap.set(`${pageName}::${ref}::${key}`, {
           sheetIndex: si,
           id: attr.id,
@@ -136,14 +167,8 @@ export async function polishSchematicLabelsInPlace(
   }
 
   const resolved = resolveNonOverlappingSchAttrs(rawItems, obstaclesByPage);
-  const pendingBySheet = new Map<
-    number,
-    Array<{ readonly type: string; readonly id: string; readonly body: Readonly<Record<string, unknown>> }>
-  >();
-  const changes: SchPolishChange[] = [];
 
   for (const item of resolved) {
-    if (refFilter && !refFilter.has(item.designator)) continue;
     const orig = attrRecordMap.get(`${item.pageName}::${item.designator}::${item.key}`);
     if (!orig) continue;
     if (Math.hypot(item.x - orig.x, item.y - orig.y) < 0.5) continue;
@@ -180,6 +205,6 @@ export async function polishSchematicLabelsInPlace(
     message:
       changes.length > 0
         ? `已在原理图原地无损微调 ${changes.length} 处文字属性（影响 ${sheetsUpdated} 页），未触碰 PCB 走线与铺铜。`
-        : "所有原理图可见文字已处于无碰撞位置，无需移动。"
+        : "未找到可自动调整的文字位置，请以 L007 和客户端截图复核为准。"
   };
 }

@@ -70,7 +70,7 @@ export function checkDesignPolarity(
         const kNet = netOf(cathode);
         // 电源/地拓扑判据仅适用于 LED：续流/钳位二极管的 A 接地或 K 接电源是合法拓扑
         const isLed =
-          /^LED\d/i.test(ref) ||
+          /^LED(?:\d|_)/i.test(ref) ||
           /\bLED\b|LED\d{4}|发光/i.test(
             [comp?.symbol ?? "", comp?.footprint ?? "", comp?.value ?? "", comp?.device ?? ""].join(" ")
           );
@@ -94,7 +94,7 @@ export function checkDesignPolarity(
           const aMembers = spec.nets[aNet] ?? [];
           const kMembers = spec.nets[kNet] ?? [];
           const parallelRes = spec.components.find((other) => {
-            if (other.ref === ref || !/^R\d/i.test(other.ref)) return false;
+            if (other.ref === ref || !/^R(?:\d|_)/i.test(other.ref)) return false;
             const oPins = pinsByRef.get(other.ref);
             if (!oPins || oPins.length !== 2) return false;
             const n0 = netByEndpoint.get(`${other.ref}.${oPins[0]!.number}`);
@@ -150,7 +150,7 @@ export function checkDesignPolarity(
             if (otherMembers.length === 1) {
               const [otherRef, otherPin] = otherMembers[0]!.split(".");
               const otherPins = otherRef ? pinsByRef.get(otherRef) : undefined;
-              if (otherRef && /^R\d/i.test(otherRef) && otherPins?.length === 2) {
+              if (otherRef && /^R(?:\d|_)/i.test(otherRef) && otherPins?.length === 2) {
                 const farPin = otherPins.find((p) => p.number !== otherPin);
                 const farNet = farPin ? netByEndpoint.get(`${otherRef}.${farPin.number}`) : undefined;
                 if (farNet) return [farNet];
@@ -165,7 +165,7 @@ export function checkDesignPolarity(
             for (const dn of driveNets) {
               for (const member of spec.nets[dn] ?? []) {
                 const [mRef, mPin] = member.split(".");
-                if (!mRef || !mPin || mRef === ref || /^R\d/i.test(mRef)) continue;
+                if (!mRef || !mPin || mRef === ref || /^R(?:\d|_)/i.test(mRef)) continue;
                 const mComp = compByRef.get(mRef);
                 const mPins = pinsByRef.get(mRef);
                 const pinMeta = mPins?.find((p) => p.number === mPin);
@@ -195,7 +195,7 @@ export function checkDesignPolarity(
               // 检查该开漏/低侧节点上是否同时挂有上拉至电源轨的电阻（如 VBUS - R4 - CHRG_N - LED2 - GND：反逻辑分流接法）
               const pullupRes = (spec.nets[aNet] ?? [])
                 .map((m) => m.split("."))
-                .filter(([mRef]) => Boolean(mRef && /^R\d/i.test(mRef)))
+                .filter(([mRef]) => Boolean(mRef && /^R(?:\d|_)/i.test(mRef)))
                 .find(([mRef, mPin]) => {
                   const rPins = mRef ? pinsByRef.get(mRef) : undefined;
                   if (!rPins || rPins.length !== 2) return false;

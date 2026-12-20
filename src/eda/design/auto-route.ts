@@ -188,6 +188,47 @@ function buildPadMstEdges(
  * 此类冗余段经客户端同网重叠铜合并/规范化后，精确共线回读会误判缺失并触发整批回滚（零走线）。
  * 仅合并同网同层且沿轴重叠的段，不会误并distinct平行走线。
  */
+/**
+ * 去除同层同网中完全重合、被更长同向线段完全覆盖，或紧贴平行重叠的冗余重复铜线段（保留最宽/最长段）。
+ */
+export function deduplicateRedundantSameNetTracks(segs: readonly RoutedTrackSegment[]): RoutedTrackSegment[] {
+  const valid = segs.filter((s) => Math.hypot(s.endX - s.startX, s.endY - s.startY) >= 0.1);
+  const ordered = [...valid].sort((a, b) => {
+    const la = Math.hypot(a.endX - a.startX, a.endY - a.startY);
+    const lb = Math.hypot(b.endX - b.startX, b.endY - b.startY);
+    if (b.widthMil !== a.widthMil) return b.widthMil - a.widthMil;
+    return lb - la;
+  });
+  const kept: RoutedTrackSegment[] = [];
+  for (const s of ordered) {
+    const sx = s.endX - s.startX;
+    const sy = s.endY - s.startY;
+    const sLen = Math.hypot(sx, sy);
+    const sUx = sx / sLen;
+    const sUy = sy / sLen;
+    let redundant = false;
+    for (const k of kept) {
+      if (k.net !== s.net || k.layerId !== s.layerId || k.widthMil + 1e-6 < s.widthMil) continue;
+      const kx = k.endX - k.startX;
+      const ky = k.endY - k.startY;
+      const kLen = Math.hypot(kx, ky);
+      const kUx = kx / kLen;
+      const kUy = ky / kLen;
+      const parallel = Math.abs(sUx * kUy - sUy * kUx) <= 0.04;
+      if (!parallel) continue;
+      const dStart = pointToSegmentDist(s.startX, s.startY, k.startX, k.startY, k.endX, k.endY);
+      const dEnd = pointToSegmentDist(s.endX, s.endY, k.startX, k.startY, k.endX, k.endY);
+      const coverTol = Math.max(0.6, Math.min(k.widthMil * 0.4, 5));
+      if (dStart <= coverTol && dEnd <= coverTol) {
+        redundant = true;
+        break;
+      }
+    }
+    if (!redundant) kept.push(s);
+  }
+  return kept;
+}
+
 export const NEAR_COLLINEAR_TOL = 3;
 export function mergeNearCollinearSameNet(segs: readonly RoutedTrackSegment[]): RoutedTrackSegment[] {
   const out: RoutedTrackSegment[] = [];
@@ -898,6 +939,9 @@ function routeOnGrid(
     return { blocked, viaBlocked, sameNet, haloCost };
   };
 
+  // 双层板 GND 平面感知标志：提前计算供 A* 层代价与过孔代价共享，尽量将信号留在顶层、保持底层地平面完整
+  const gndPlaneActive = options?.gndPlanePourPlanned === true && !options?.onlyNet && !pcb.hasBottomLayerComponents;
+
   const routePadPair = (
     net: string,
     a: FlatPad,
@@ -977,8 +1021,16 @@ function routeOnGrid(
         if (nxI < 0 || nxI >= nx || nyI < 0 || nyI >= ny) continue;
         const nIdx = nodeIdx(layer, nxI, nyI);
         if (blocked[nIdx] !== 0) continue;
-        const preferred = (layer === 0 && dir === 1) || (layer === 1 && dir === 2);
-        let moveCost = sameNet[nIdx] !== 0 ? 0.25 : preferred ? 1.0 : 1.35;
+        let moveCost: number;
+        if (sameNet[nIdx] !== 0) {
+          moveCost = 0.25;
+        } else if (gndPlaneActive) {
+          // 双层板底层为完整 GND 平面：顶层全向 1.0 自由走线，底层显著加权（2.6）仅作极短过桥，避免切碎地平面
+          moveCost = layer === 0 ? 1.0 : 2.6;
+        } else {
+          const preferred = (layer === 0 && dir === 1) || (layer === 1 && dir === 2);
+          moveCost = preferred ? 1.0 : 1.35;
+        }
         if (haloCost[nIdx] !== 0 && sameNet[nIdx] === 0) {
           moveCost += haloCost[nIdx] === 2 ? 7.5 : 3.5;
         }
@@ -1000,8 +1052,9 @@ function routeOnGrid(
         const otherLayer: 0 | 1 = layer === 0 ? 1 : 0;
         const vIdx = nodeIdx(otherLayer, ix, iy);
         if (blocked[vIdx] === 0) {
-          // 首轮优先留在同层，细网格补线沿用原换层代价，保留拥挤区域逃逸能力。
-          const candG = curG + (fine ? 12 : 32);
+          // 双层板 GND 平面模式下抬高过孔代价，减少无谓穿孔与底层割裂；细网格补线保留逃逸能力。
+          const viaPenalty = gndPlaneActive ? (fine ? 22 : 52) : (fine ? 12 : 32);
+          const candG = curG + viaPenalty;
           if (candG < gScore[vIdx]!) {
             gScore[vIdx] = candG;
             cameFrom[vIdx] = cur;
@@ -1181,18 +1234,19 @@ function routeOnGrid(
         if (!improved) break;
       }
     }
-    // 在分支接入前只修饰连续路径内部的长直角，保留焊盘扇出和换层点；且不切掉已有同网分支拐点，也不横穿同层同网走线/过孔。
-    if (!fine) {
+    // 在分支接入前对常规与细网格路径的内部直角均执行安全 45° 倒角，保留焊盘扇出和换层点；
+    // 不切掉已有同网分支拐点，也不横穿同层同网走线/过孔，所有倒角均经精确 DRC 净距校验。
+    {
       const sameNetTracks = allCurrentTracks().filter((t) => t.net === net);
       const sameNetVias = [...allCurrentVias(), ...vias].filter((v) => v.net === net);
-      const minCut = Math.max(widthMil, 12);
+      const minCut = Math.max(8, Math.round(widthMil * 0.6));
       for (let i = 1; i < cleanedSegs.length; i++) {
         const a = cleanedSegs[i - 1]!, b = cleanedSegs[i]!;
         const x = a.endX, y = a.endY;
         if (a.layerId !== b.layerId || x !== b.startX || y !== b.startY) continue;
         const ax = a.startX - x, ay = a.startY - y, bx = b.endX - x, by = b.endY - y;
         if (ax * ay || bx * by || ax * bx + ay * by !== 0) continue;
-        const maxCut = Math.min(30, Math.floor(Math.min(Math.hypot(ax, ay), Math.hypot(bx, by)) / 2));
+        const maxCut = Math.min(36, Math.floor(Math.min(Math.hypot(ax, ay), Math.hypot(bx, by)) * 0.45));
         if (maxCut < minCut) continue;
         const layerTracks = sameNetTracks.filter((t) => t.layerId === a.layerId);
         const cornerPinned =
@@ -1290,7 +1344,6 @@ function routeOnGrid(
   };
 
   // 3. 按工程优先级逐网布线（SW 开关热回路 -> BOOT 自举 -> VIN/VOUT 功率轨 -> FB/EN 敏感控制 -> 普通信号 -> GND）
-  const gndPlaneActive = options?.gndPlanePourPlanned === true && !options?.onlyNet && !pcb.hasBottomLayerComponents;
   const skipNetSet = new Set((options?.skipNets ?? []).map((n) => n.trim().toUpperCase()));
   if (gndPlaneActive) {
     for (const netName of padsByNet.keys()) {
@@ -1398,40 +1451,54 @@ function routeOnGrid(
     }
   }
 
-  // 协商拥塞拆线重布：若首轮全部布通但仍有高绕行网络（实际长度 >= 2.25× 曼哈顿下界），将最差网络前置重排一次择优
+  // 协商拥塞拆线重布：若首轮全部布通但仍有高绕行网络（>= 1.38× 曼哈顿下界）或短网多过孔，将最差网络前置重排最多 2 轮择优
   if (!options?.onlyNet && passResult.unroutedNets.length === 0 && bestOrder.length >= 3) {
     const mstLen = (pads: readonly FlatPad[]): number => {
       const edges = buildPadMstEdges(pads, existingGroups);
       return edges.reduce((acc, [u, v]) =>
         acc + Math.abs(pads[u]!.pad.pcbAt.x - pads[v]!.pad.pcbAt.x) + Math.abs(pads[u]!.pad.pcbAt.y - pads[v]!.pad.pcbAt.y), 0);
     };
-    const netLenMap = new Map<string, number>();
-    for (const seg of newTracks) {
-      netLenMap.set(seg.net, (netLenMap.get(seg.net) ?? 0) + Math.hypot(seg.endX - seg.startX, seg.endY - seg.startY));
-    }
-    const detourNets = bestOrder
-      .map(([name, pads]) => {
-        const lower = mstLen(pads);
-        const actual = netLenMap.get(name) ?? 0;
-        return { name, actual, ratio: lower >= 60 ? actual / lower : 1 };
-      })
-      .filter((item) => !isGroundNet(item.name) && item.actual >= 280 && item.ratio >= 2.25)
-      .sort((a, b) => b.ratio - a.ratio)
-      .slice(0, 3)
-      .map((item) => item.name);
-    if (detourNets.length > 0) {
+    const costOf = (tList: readonly RoutedTrackSegment[], vList: readonly RoutedVia[]): number =>
+      tList.reduce((acc, s) => acc + Math.hypot(s.endX - s.startX, s.endY - s.startY) * (gndPlaneActive && s.layerId === 2 ? 2.2 : 1), 0) +
+      vList.length * (gndPlaneActive ? 260 : 180);
+
+    for (let ripIter = 0; ripIter < 2; ripIter += 1) {
+      const netLenMap = new Map<string, number>();
+      for (const seg of newTracks) {
+        netLenMap.set(seg.net, (netLenMap.get(seg.net) ?? 0) + Math.hypot(seg.endX - seg.startX, seg.endY - seg.startY));
+      }
+      const netViaMap = new Map<string, number>();
+      for (const via of newVias) {
+        netViaMap.set(via.net, (netViaMap.get(via.net) ?? 0) + 1);
+      }
+      const detourNets = bestOrder
+        .map(([name, pads]) => {
+          const lower = mstLen(pads);
+          const actual = netLenMap.get(name) ?? 0;
+          const vias = netViaMap.get(name) ?? 0;
+          const ratio = lower >= 50 ? actual / lower : 1;
+          const score = ratio + (pads.length <= 4 && vias >= 2 ? 0.45 * vias : 0);
+          return { name, actual, ratio, vias, padsCount: pads.length, score };
+        })
+        .filter((item) => !isGroundNet(item.name) && (
+          (item.actual >= 160 && item.ratio >= 1.38) ||
+          (item.padsCount <= 4 && item.vias >= 2)
+        ))
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 5)
+        .map((item) => item.name);
+      if (detourNets.length === 0) break;
       const detourSet = new Set(detourNets);
       const reordered = [
         ...bestOrder.filter(([n]) => detourSet.has(n)),
         ...bestOrder.filter(([n]) => !detourSet.has(n))
       ];
-      const costOf = (tList: readonly RoutedTrackSegment[], vList: readonly RoutedVia[]): number =>
-        tList.reduce((acc, s) => acc + Math.hypot(s.endX - s.startX, s.endY - s.startY), 0) + vList.length * 180;
+      if (reordered.every((entry, idx) => entry === bestOrder[idx])) break;
       const prevTracks = newTracks.slice();
       const prevVias = newVias.slice();
       const prevCost = costOf(prevTracks, prevVias);
       const candRes = runPass(reordered);
-      if (candRes.unroutedNets.length === 0 && costOf(newTracks, newVias) < prevCost * 0.96) {
+      if (candRes.unroutedNets.length === 0 && costOf(newTracks, newVias) < prevCost * 0.985) {
         bestOrder = reordered;
         passResult = candRes;
       } else {
@@ -1439,29 +1506,60 @@ function routeOnGrid(
         newVias.length = 0;
         for (const s of prevTracks) newTracks.push(s);
         for (const v of prevVias) newVias.push(v);
+        break;
       }
     }
   }
 
-  // 双层板 GND 平面感知模式：在非地网络布通后，为尚未就近接地的 SMD 地焊盘簇补打低阻抗缝合地过孔，辅助双面覆铜汇流
-  if (gndPlaneActive && passResult.unroutedNets.length === 0) {
+  const runGndStitchingPass = (): void => {
+    if (!gndPlaneActive || passResult.unroutedNets.length !== 0) return;
     for (const [netName, pads] of padsByNet.entries()) {
       if (!isGroundNet(netName)) continue;
+      // 同一芯片的地脚与散热焊盘之间可能铺不进花焊盘辐条，优先在空闲直线上接铜。
+      for (const ep of pads) {
+        if (ep.pad.layerId !== 1 || ep.pad.holeDiameter || !classifyThermalPad(ep.pad, ep.pad.width * ep.pad.height) ||
+            !pcb.components.some((c) => c.designator === ep.compRef && c.pads.length >= 5)) continue;
+        const rule = netRuleMap.get(netName.toUpperCase());
+        const widthMil = Math.max(rule?.minMil ?? 0, rule?.defaultMil ?? 12);
+        for (const pin of pads) {
+          if (pin === ep || pin.compRef !== ep.compRef || pin.pad.layerId !== 1 || pin.pad.holeDiameter) continue;
+          const { x, y } = pin.pad.pcbAt;
+          const ex = ep.pad.pcbAt.x, ey = ep.pad.pcbAt.y;
+          const endX = x > ep.box.minX + widthMil / 2 && x < ep.box.maxX - widthMil / 2 ? x : ex;
+          const endY = y > ep.box.minY + widthMil / 2 && y < ep.box.maxY - widthMil / 2 ? y : ey;
+          if ((x !== endX && y !== endY) || (x === endX && y === endY) ||
+              !isSegmentClear(netName, 1, widthMil, x, y, endX, endY)) continue;
+          newTracks.push({ net: netName, layerId: 1, widthMil, startX: x, startY: y, endX, endY });
+        }
+      }
+      const gndRule = netRuleMap.get(netName.toUpperCase());
+      const gndFanoutWidthMil = Math.max(10, gndRule?.minMil ?? 12);
       for (const fp of pads) {
         if (fp.pad.holeDiameter !== undefined && fp.pad.holeDiameter > 0) continue;
+        // 仅当存在同网 GND 过孔在 120 mil 内且顶层连线不被异网走线/焊盘阻隔时，才视为已就近连通到底层地平面；
+        // 避免顶层信号走线把 SMD 地焊盘围成红铜孤岛导致 GND 飞线。
         const alreadyAnchored = allCurrentVias().some(
-          (v) => v.net === netName && Math.hypot(v.xMil - fp.pad.pcbAt.x, v.yMil - fp.pad.pcbAt.y) <= 160
+          (v) =>
+            v.net === netName &&
+            Math.hypot(v.xMil - fp.pad.pcbAt.x, v.yMil - fp.pad.pcbAt.y) <= 120 &&
+            isSegmentClear(netName, 1, gndFanoutWidthMil, fp.pad.pcbAt.x, fp.pad.pcbAt.y, v.xMil, v.yMil)
         );
         if (alreadyAnchored) continue;
         const offsets: readonly (readonly [number, number])[] = [
           [0, -40], [0, 40], [40, 0], [-40, 0],
           [35, -35], [-35, -35], [35, 35], [-35, 35],
-          [0, -60], [0, 60], [60, 0], [-60, 0]
+          [0, -55], [0, 55], [55, 0], [-55, 0],
+          [48, -48], [-48, -48], [48, 48], [-48, 48],
+          [0, -72], [0, 72], [72, 0], [-72, 0]
         ];
+        let placed = false;
         for (const [dx, dy] of offsets) {
           const vx = roundCoord(fp.pad.pcbAt.x + dx, 1);
           const vy = roundCoord(fp.pad.pcbAt.y + dy, 1);
-          if (isViaClear(netName, vx, vy, false)) {
+          if (
+            isViaClear(netName, vx, vy, false) &&
+            isSegmentClear(netName, 1, gndFanoutWidthMil, fp.pad.pcbAt.x, fp.pad.pcbAt.y, vx, vy)
+          ) {
             newVias.push({
               net: netName,
               xMil: vx,
@@ -1469,12 +1567,39 @@ function routeOnGrid(
               holeMil: effectiveViaHoleMil,
               diameterMil: effectiveViaDiameterMil
             });
+            newTracks.push({
+              net: netName,
+              layerId: 1,
+              widthMil: gndFanoutWidthMil,
+              startX: roundCoord(fp.pad.pcbAt.x, 2),
+              startY: roundCoord(fp.pad.pcbAt.y, 2),
+              endX: vx,
+              endY: vy
+            });
+            placed = true;
             break;
+          }
+        }
+        if (!placed) {
+          for (const [dx, dy] of offsets) {
+            const vx = roundCoord(fp.pad.pcbAt.x + dx, 1);
+            const vy = roundCoord(fp.pad.pcbAt.y + dy, 1);
+            if (isViaClear(netName, vx, vy, false)) {
+              newVias.push({
+                net: netName,
+                xMil: vx,
+                yMil: vy,
+                holeMil: effectiveViaHoleMil,
+                diameterMil: effectiveViaDiameterMil
+              });
+              break;
+            }
           }
         }
       }
     }
-  }
+  };
+  runGndStitchingPass();
 
   // 合并同网同层共线重叠段（消除跨 MST 边共线 0° 重叠造成的 D012 假锐角与冗余铜线）
   const dedupOverlappingSameNet = (segs: readonly RoutedTrackSegment[]): RoutedTrackSegment[] => {
@@ -1592,9 +1717,10 @@ function routeOnGrid(
     }
 
     // 近共线合并会平移中心线或扩宽局部铜线，不能沿用合并前的间距结论。
-    const compact = mergeNearCollinearSameNet(merged);
+    const deduped = deduplicateRedundantSameNetTracks(merged);
+    const compact = deduplicateRedundantSameNetTracks(mergeNearCollinearSameNet(deduped));
     return compact.every((s) => isSegmentClear(s.net, s.layerId, s.widthMil,
-      s.startX, s.startY, s.endX, s.endY)) ? compact : merged;
+      s.startX, s.startY, s.endX, s.endY)) ? compact : deduped;
   };
 
   // 同网完全重合过孔去重（保留精确复用，避免重复创建同点过孔）
@@ -1634,10 +1760,28 @@ function routeOnGrid(
       passResult.routedNets.push(onlyNet);
       passResult.unroutedNets.splice(passResult.unroutedNets.indexOf(onlyNet), 1);
     }
+    // 细网格补齐全部残网后，同步最终铜线与过孔基线并补跑双层板 GND 缝合地过孔，防止跳过缝合导致顶层 SMD 地焊盘孤岛
+    if (gndPlaneActive && passResult.unroutedNets.length === 0) {
+      newTracks.length = 0;
+      for (const t of tracks) newTracks.push(t);
+      newVias.length = 0;
+      for (const v of dedupVias) newVias.push(v);
+      const prevTrackCount = newTracks.length;
+      const prevViaCount = newVias.length;
+      runGndStitchingPass();
+      if (newTracks.length > prevTrackCount) {
+        tracks.push(...newTracks.slice(prevTrackCount));
+      }
+      for (const v of newVias.slice(prevViaCount)) {
+        if (!dedupVias.some((ev) => ev.net === v.net && Math.hypot(ev.xMil - v.xMil, ev.yMil - v.yMil) <= 0.5)) {
+          dedupVias.push(v);
+        }
+      }
+    }
   }
   return {
     ok: passResult.unroutedNets.length === 0,
-    tracks,
+    tracks: deduplicateRedundantSameNetTracks(tracks),
     vias: dedupVias,
     routedNets: passResult.routedNets,
     unroutedNets: passResult.unroutedNets,

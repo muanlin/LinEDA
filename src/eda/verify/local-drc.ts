@@ -731,8 +731,11 @@ function checkPcbDrc(
       const w = isVertical ? fontSize : textLen;
       const h = isVertical ? textLen : fontSize;
       const origin = typeof rec.body["origin"] === "string" ? rec.body["origin"].toUpperCase() : "CENTER";
+      // LEFT_BOTTOM 锚点随文字旋转，90° 时字高占据锚点左侧。
+      const x = angle === 90 || angle === 180 ? ax - w : ax;
+      const y = angle === 180 || angle === 270 ? ay - h : ay;
       const silkBox: BoundingBox2D = origin.startsWith("LEFT_BOTTOM")
-        ? { minX: ax, minY: ay, maxX: ax + w, maxY: ay + h }
+        ? { minX: x, minY: y, maxX: x + w, maxY: y + h }
         : { minX: ax - w / 2, minY: ay - h / 2, maxX: ax + w / 2, maxY: ay + h / 2 };
 
       const hitPad = flatPads.find((fp) => {

@@ -64,13 +64,17 @@ import { checkPcbCopperConnectivity, checkPourEvidence, checkTrackViaClearance, 
 import { parseBoardOutline } from "../eprj3/geometry.ts";
 import { annotateRatlines } from "../design/ratline-annotation.ts";
 import { renderOfflinePcbPng, renderOfflineSchematicPng } from "./offline-preview.ts";
+import { hasVisiblePngContent } from "./png-check.ts";
 
-/** 使用独立无头会话执行（避免 Live Watch 附着未刷新的桌面窗口导致旧画布覆盖磁盘或截图阻塞） */
+/** 默认使用独立无头会话执行；但若已开启 Live Watch（可见窗口已打开同一工程），改为复用附着会话避免双开同一 .eprj3 导致截图/导出阻塞超时 */
 async function runIsolatedHeadless<T>(
   cli: JlcCliService,
   projectDir: string,
   fn: (session: { readonly sessionId: string }) => Promise<T>
 ): Promise<T> {
+  if (typeof cli.isLiveWatchEnabled === "function" && cli.isLiveWatchEnabled()) {
+    return cli.withHeadlessSession(projectDir, fn);
+  }
   const session = await cli.openHeadlessSession(projectDir);
   try {
     return await fn(session);
@@ -261,31 +265,42 @@ async function waitList(fn) {
   return [];
 }
 async function openAndActivateDoc(uuid, expectedDocType) {
+  const isTargetActive = async () => {
+    if (
+      expectedDocType === undefined ||
+      !eda.dmt_SelectControl ||
+      typeof eda.dmt_SelectControl.getCurrentDocumentInfo !== "function"
+    ) {
+      return null;
+    }
+    const info = await eda.dmt_SelectControl.getCurrentDocumentInfo().catch(() => null);
+    if (info && info.documentType === expectedDocType && (!uuid || info.uuid === uuid)) {
+      return info.tabId || true;
+    }
+    return null;
+  };
+  // 若可见观战窗口已停留在目标文档页，直接返回，避免 waitForDocumentReady 空等 15s×6
+  const alreadyActive = await isTargetActive();
+  if (alreadyActive) return alreadyActive;
+
   let lastTabId = null;
-  for (let attempt = 0; attempt < 6; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     const tabId = await eda.dmt_EditorControl.openDocument(uuid).catch(() => null);
     if (tabId) {
       lastTabId = tabId;
+      const activeNow = await isTargetActive();
+      if (activeNow) return tabId || activeNow;
       if (typeof eda.dmt_EditorControl.waitForDocumentReady === "function") {
         await Promise.race([
           eda.dmt_EditorControl.waitForDocumentReady(tabId).catch(() => {}),
-          new Promise((r) => setTimeout(r, 15_000))
+          new Promise((r) => setTimeout(r, 4_000))
         ]);
       }
     }
-    await new Promise((r) => setTimeout(r, 400));
-    if (
-      expectedDocType !== undefined &&
-      eda.dmt_SelectControl &&
-      typeof eda.dmt_SelectControl.getCurrentDocumentInfo === "function"
-    ) {
-      const info = await eda.dmt_SelectControl.getCurrentDocumentInfo().catch(() => null);
-      if (info && info.documentType === expectedDocType && (!uuid || info.uuid === uuid)) {
-        return tabId || info.tabId || true;
-      }
-    } else if (tabId) {
-      return tabId;
-    }
+    await new Promise((r) => setTimeout(r, 350));
+    const activeAfter = await isTargetActive();
+    if (activeAfter) return tabId || activeAfter;
+    if (expectedDocType === undefined && tabId) return tabId;
   }
   return lastTabId;
 }
@@ -869,14 +884,16 @@ ${isRouteViaPresent.toString()}
 const lines = eda.pcb_PrimitiveLine;
 const holes = eda.pcb_PrimitiveVia;
 async function readTracks() {
-  return (await lines.getAll()).map((line) => ({
+  const all = await lines.getAll().catch(() => null);
+  return (Array.isArray(all) ? all : []).map((line) => ({
     netName: line.getState_Net(), layerId: line.getState_Layer(), width: line.getState_LineWidth(),
     start: { x: line.getState_StartX(), y: line.getState_StartY() },
     end: { x: line.getState_EndX(), y: line.getState_EndY() }
   }));
 }
 async function readVias() {
-  return (await holes.getAll()).map((via) => ({
+  const all = await holes.getAll().catch(() => null);
+  return (Array.isArray(all) ? all : []).map((via) => ({
     netName: via.getState_Net(), center: { x: via.getState_X(), y: via.getState_Y() },
     holeDiameter: via.getState_HoleDiameter(), viaDiameter: via.getState_Diameter()
   }));
@@ -1191,6 +1208,16 @@ try {
   else await rollbackGroup(groupId);
   groupOpen = false;
   if (save) {
+    if (
+      eda.pcb_PrimitivePour &&
+      typeof eda.pcb_PrimitivePour.getAll === "function" &&
+      typeof eda.pcb_PrimitivePour.rebuildAllCopperRegions === "function"
+    ) {
+      const existingPours = await eda.pcb_PrimitivePour.getAll().catch(() => []);
+      if (Array.isArray(existingPours) && existingPours.length > 0) {
+        await eda.pcb_PrimitivePour.rebuildAllCopperRegions().catch(() => {});
+      }
+    }
     await requireSuccess("save", document.save);
     await waitForPcbPersist();
     saved = true;
@@ -1666,6 +1693,17 @@ const { action = "execute", name = "LinEDA_Tx", operations = [], rollbackOnError
 ${PCB_COMMAND_GROUP_HELPER}
 ${PCB_COPPER_WRITE_HELPER}
 
+async function readForDeletion(api) {
+  if (typeof api?.getAll !== "function" || typeof api.delete !== "function") {
+    throw new Error("当前客户端无法核对并删除目标图元");
+  }
+  const items = await api.getAll();
+  if (!Array.isArray(items) || items.some((item) => !item?.getState_PrimitiveId?.())) {
+    throw new Error("客户端未返回有效图元列表，未执行删除");
+  }
+  return items;
+}
+
 const errors = [];
 let appliedCount = 0;
 const appliedIndexes = [];
@@ -1725,36 +1763,26 @@ for (const [index, op] of operations.entries()) {
     } else if (op.op === "add_via") {
       primitiveIds.push(await createVia(op));
       vias.push(op);
-    } else if (op.op === "delete_track") {
-      if (!eda.pcb_PrimitiveLine || typeof eda.pcb_PrimitiveLine.delete !== "function") {
-        throw new Error("当前客户端未暴露 eda.pcb_PrimitiveLine.delete");
+    } else if (op.op === "delete_track" || op.op === "delete_via") {
+      const api = op.op === "delete_track" ? eda.pcb_PrimitiveLine : eda.pcb_PrimitiveVia;
+      const existing = await readForDeletion(api);
+      const live = new Set(existing.map((item) => item.getState_PrimitiveId()));
+      const ids = [...new Set(op.ids)];
+      const missing = ids.filter((id) => !live.has(id));
+      if (!ids.length || missing.length) {
+        throw new Error("未找到目标图元 " + missing.slice(0, 3).join(",") + "，先用 eda_geometry_query 核对当前 ID");
       }
-      await requireSuccess("delete_track", () => eda.pcb_PrimitiveLine.delete(op.ids));
-    } else if (op.op === "delete_via") {
-      if (!eda.pcb_PrimitiveVia || typeof eda.pcb_PrimitiveVia.delete !== "function") {
-        throw new Error("当前客户端未暴露 eda.pcb_PrimitiveVia.delete");
-      }
-      await requireSuccess("delete_via", () => eda.pcb_PrimitiveVia.delete(op.ids));
+      await requireSuccess(op.op, () => api.delete(ids));
     } else if (op.op === "delete_net_routing") {
       const netSet = new Set(op.nets || []);
-      const allLines = eda.pcb_PrimitiveLine && typeof eda.pcb_PrimitiveLine.getAll === "function"
-        ? await eda.pcb_PrimitiveLine.getAll().catch(() => [])
-        : [];
-      const lineIds = (allLines || [])
-        .filter((l) => l && typeof l.getState_Net === "function" && netSet.has(String(l.getState_Net() || "")))
-        .map((l) => l.getState_PrimitiveId())
-        .filter(Boolean);
-      if (lineIds.length > 0 && eda.pcb_PrimitiveLine && typeof eda.pcb_PrimitiveLine.delete === "function") {
+      const idsForNet = (items) => items.filter((item) => netSet.has(String(item.getState_Net() || "")))
+        .map((item) => item.getState_PrimitiveId());
+      const lineIds = idsForNet(await readForDeletion(eda.pcb_PrimitiveLine));
+      const viaIds = idsForNet(await readForDeletion(eda.pcb_PrimitiveVia));
+      if (lineIds.length) {
         await requireSuccess("delete_net_tracks", () => eda.pcb_PrimitiveLine.delete(lineIds));
       }
-      const allVias = eda.pcb_PrimitiveVia && typeof eda.pcb_PrimitiveVia.getAll === "function"
-        ? await eda.pcb_PrimitiveVia.getAll().catch(() => [])
-        : [];
-      const viaIds = (allVias || [])
-        .filter((v) => v && typeof v.getState_Net === "function" && netSet.has(String(v.getState_Net() || "")))
-        .map((v) => v.getState_PrimitiveId())
-        .filter(Boolean);
-      if (viaIds.length > 0 && eda.pcb_PrimitiveVia && typeof eda.pcb_PrimitiveVia.delete === "function") {
+      if (viaIds.length) {
         await requireSuccess("delete_net_vias", () => eda.pcb_PrimitiveVia.delete(viaIds));
       }
       for (let i = tracks.length - 1; i >= 0; i -= 1) {
@@ -1785,7 +1813,7 @@ for (const [index, op] of operations.entries()) {
     appliedCount += 1;
     appliedIndexes.push(index);
   } catch (e) {
-    errors.push(String((e && e.message) || e));
+    errors.push("operations[" + index + "] " + op.op + ": " + messageOf(e));
     if (rollbackOnError) break;
   }
 }
@@ -1813,13 +1841,38 @@ if (!committed) {
   } catch (error) {
     errors.push("回滚失败，PCB 状态待核对：" + messageOf(error));
   }
-} else if (save !== false) {
-  try {
-    await requireSuccess("save", document.save);
-    await waitForPcbPersist();
-    saved = true;
-  } catch (error) {
-    errors.push("已提交命令组，但保存失败：" + messageOf(error));
+} else {
+  // 若本批事务改动了铜皮/走线/过孔/器件且板上已有铺铜，提交后自动重建铺铜，避免旧铺铜与新走线产生大面积间距违例
+  const copperChanged = operations.some((op) =>
+    op && (
+      op.op === "add_track" ||
+      op.op === "add_via" ||
+      op.op === "delete_track" ||
+      op.op === "delete_via" ||
+      op.op === "delete_net_routing" ||
+      op.op === "clear_routing" ||
+      op.op === "move_component"
+    )
+  );
+  if (
+    copperChanged &&
+    eda.pcb_PrimitivePour &&
+    typeof eda.pcb_PrimitivePour.getAll === "function" &&
+    typeof eda.pcb_PrimitivePour.rebuildAllCopperRegions === "function"
+  ) {
+    const existingPours = await eda.pcb_PrimitivePour.getAll().catch(() => []);
+    if (Array.isArray(existingPours) && existingPours.length > 0) {
+      await eda.pcb_PrimitivePour.rebuildAllCopperRegions().catch(() => {});
+    }
+  }
+  if (save !== false) {
+    try {
+      await requireSuccess("save", document.save);
+      await waitForPcbPersist();
+      saved = true;
+    } catch (error) {
+      errors.push("已提交命令组，但保存失败：" + messageOf(error));
+    }
   }
 }
 return { ok: committed && errors.length === 0, action: "execute", groupId, appliedCount, appliedIndexes,
@@ -1869,13 +1922,24 @@ return pages.map((p) => ({ name: p.name || "sheet", uuid: p.uuid }));
 const CLIENT_SCREENSHOT_SCH_PAGE_SCRIPT = `
 ${WAIT_LIST_HELPER}
 ${TO_BASE64_HELPER}
-const { pageIndex, region } = __CLI__.args;
+const { pageIndex, pageUuid, region } = __CLI__.args;
 const pages = await waitList(() => eda.dmt_Schematic.getAllSchematicPagesInfo());
-const p = pages[pageIndex || 0];
+const p = pageUuid ? pages.find((page) => page.uuid === pageUuid) : pages[pageIndex || 0];
 if (!p) throw new Error("未找到目标原理图页 (index=" + String(pageIndex || 0) + ")");
 const tabId = await openAndActivateDoc(p.uuid, 1);
+if (!tabId) throw new Error("目标原理图页未打开: " + p.name);
+if (typeof tabId === "string" && typeof eda.dmt_EditorControl.waitForDocumentReady === "function") {
+  await Promise.race([
+    eda.dmt_EditorControl.waitForDocumentReady(tabId),
+    new Promise((_, reject) => setTimeout(() => reject(new Error("原理图页渲染超时")), 12000))
+  ]);
+}
 if (eda.sch_Document && typeof eda.sch_Document.waitForAllDocsConsistent === "function") {
-  await eda.sch_Document.waitForAllDocsConsistent().catch(() => {});
+  await eda.sch_Document.waitForAllDocsConsistent();
+}
+if (eda.dmt_SelectControl && typeof eda.dmt_SelectControl.getCurrentDocumentInfo === "function") {
+  const active = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+  if (!active || active.uuid !== p.uuid || active.documentType !== 1) throw new Error("目标原理图页未激活: " + p.name);
 }
 await new Promise((r) => setTimeout(r, 700));
 let imgData = null;
@@ -1887,10 +1951,12 @@ if (
 ) {
   try {
     const schs = await waitList(() => eda.dmt_Schematic.getAllSchematicsInfo());
-    if (schs.length > 0) {
+    const parentUuid = p.schematicUuid || p.parentSchematicUuid;
+    const sch = parentUuid ? schs.find((s) => s.uuid === parentUuid) : schs.length === 1 ? schs[0] : undefined;
+    if (sch) {
       const rRes = await eda.sch_Document.renderRegion({
-        projectId: schs[0].parentProjectUuid,
-        schematicName: schs[0].name,
+        projectId: sch.parentProjectUuid,
+        schematicName: sch.name,
         pageName: p.name || "P1",
         region: { x: region.minX, y: region.minY, width: region.maxX - region.minX, height: region.maxY - region.minY },
         width: 1800,
@@ -1918,7 +1984,7 @@ if (!imgData) {
   const fallback = await eda.dmt_EditorControl.getCurrentRenderedAreaImage(typeof tabId === "string" ? tabId : undefined).catch(() => null);
   imgData = await toBase64(fallback);
 }
-return { captured: [{ kind: "sch", title: (p.name || "sheet") + (region ? "_region" : ""), base64: imgData }] };
+return { captured: [{ kind: "sch", title: p.name || "sheet", pageUuid: p.uuid, base64: imgData }] };
 `;
 
 const CLIENT_SCREENSHOT_PCB_SCRIPT = `
@@ -2170,6 +2236,7 @@ export function createEdaManufactureService(
   const routeOptionsByProject = new Map<string, AutoRoutePcbOptions>();
   const pendingRoutes = new Map<string, {
     readonly layout: string;
+    readonly planeNet?: string | undefined;
     clientMissingTracks?: number;
     diskMissingBeforeClose?: number;
     readonly relPath: string;
@@ -3288,13 +3355,17 @@ return { imported, saved };
             const k = Number(rawIdx);
             return describeTransactionOp(operations[k], origIndexes[k] ?? k);
           });
-        const previewDrcFindings = runLocalDrcGate(
+        const projectedFindings = runLocalDrcGate(
           { projectName: "", projectDir, sheets: [], pcbs: [projected] },
           { minClearanceMil: copperClearance, checkRouted: false }
-        ).filter(
+        );
+        const moveConflicts = projectedFindings.filter((f) =>
+          f.severity === "error" && ["D013", "D014", "D004", "D002", "D010"].includes(f.code) &&
+          f.objects?.some((id) => moves.has(id.split(".")[0]!)));
+        const previewDrcFindings = projectedFindings.filter(
           (f) =>
-            (f.code === "D002" || f.code === "D010" || f.code === "D012" || f.code === "D017") &&
-            Boolean(f.objects?.some((id) => id.startsWith("operations[")))
+            moveConflicts.includes(f) || ((f.code === "D002" || f.code === "D010" || f.code === "D012" || f.code === "D017") &&
+            Boolean(f.objects?.some((id) => id.startsWith("operations["))))
         );
         const drcNotices = previewDrcFindings.slice(0, 12).map((f) => `[${f.code}] ${enrichOpRefs(f.message)}`);
         if (req.dryRun === true) {
@@ -3314,6 +3385,7 @@ return { imported, saved };
                 : `离线试算发现 ${previewDrcFindings.length} 处新增间距/锐角违例（未写入画布），请按 drcNotices 调整坐标后再提交。`
           };
         }
+        if (moveConflicts.length) throw new Error(`[${moveConflicts[0]!.code}] ${moveConflicts[0]!.message}`);
         const newConflict = checkTrackViaClearance(projected, copperClearance)
           .find((finding) => finding.objects?.some((id) => id.startsWith("operations[")));
         if (newConflict) {
@@ -3488,22 +3560,30 @@ return { imported, saved };
               if (missingTracks || missingVias) {
                 if (waitMs !== waits.at(-1)) continue;
                 resumeSnapshot = transactionGeometrySnapshot(board);
-                disconnected = checkPcbCopperConnectivity(board).map((f) => f.objects?.[0] ?? "");
+                disconnected = checkPcbCopperConnectivity(board).map((f) => f.objects?.[0] ?? "")
+                  .filter((net) => net !== pending.planeNet);
                 gapDetails = pending.plan.tracks.flatMap((t) => uncoveredRouteSegments(t, board.tracks))
                   .filter((t) => !disconnected.length || disconnected.includes(t.net))
                   .slice(0, 3).map((t) =>
                     `磁盘未覆盖 ${t.net} L${t.layerId} (${t.startX},${t.startY}) → (${t.endX},${t.endY})，宽 ${t.widthMil} mil`);
-                // 仅接受已保存、焊盘连通且双重检查通过的替代线形。缺过孔不能用零飞线豁免。
-                if (disconnected.length || missingVias || !pending.savedConfirmed || pending.clientError ||
-                    !pending.plan.ok || geometry.pcbs.length !== 1 || !service.queryClientRatlines ||
-                    !service.runClientPcbDrc || !board.tracks.length) continue;
+                // 仅接受已保存、无缺过孔且客户端真实飞线/DRC 通过的替代线形：
+                // 若启用了双层板 GND 铺铜计划（pending.planeNet），此时尚未铺铜，客户端仅剩 planeNet 飞线
+                // 且所有非 planeNet 信号网（含本地 AABB 误报的 disconnected）在客户端均已 0 飞线，应放行进入后续铺铜与复核。
+                const allowPlaneOnlyRatlines = Boolean(pending.planeNet);
+                if ((!allowPlaneOnlyRatlines && disconnected.length) || missingVias || !pending.savedConfirmed ||
+                    pending.clientError || !pending.plan.ok || geometry.pcbs.length !== 1 ||
+                    !service.queryClientRatlines || !service.runClientPcbDrc || !board.tracks.length) continue;
                 const tooThin = board.tracks.some((t) =>
                   t.width + 0.0001 < (cachedRules?.netTrackWidthsMil?.[t.netName]?.minMil ?? 0));
                 if (tooThin || runLocalDrcGate(geometry, {
-                  checkRouted: true, minClearanceMil: cachedRules?.clearanceMil
+                  checkRouted: !allowPlaneOnlyRatlines, minClearanceMil: cachedRules?.clearanceMil
                 }).some((f) => f.severity === "error")) continue;
-                const lines = await service.queryClientRatlines(projectDir, { limit: 20 });
-                if (!lines.ok || lines.total !== 0 || lines.hasMore || lines.unroutedNets.length) continue;
+                const lines = await service.queryClientRatlines(projectDir, { limit: 100 });
+                const nonPlaneUnrouted = lines.unroutedNets.filter((net) => !pending.planeNet || net !== pending.planeNet);
+                const clientCleared = allowPlaneOnlyRatlines
+                  ? (lines.ok && !lines.hasMore && nonPlaneUnrouted.length === 0)
+                  : (lines.ok && lines.total === 0 && !lines.hasMore && lines.unroutedNets.length === 0);
+                if (!clientCleared) continue;
                 signal?.throwIfAborted();
                 const drc = await service.runClientPcbDrc(projectDir);
                 if (!drc.ok || drc.errorCount || drc.status === "unavailable") continue;
@@ -3515,9 +3595,11 @@ return { imported, saved };
                 pendingRoutes.delete(pendingKey);
                 return {
                   ok: true, saved: true, committed: true, persistence: "saved", strategy: "netclass_astar",
-                  missingTracks, missingVias, ratlinesRemaining: 0, unroutedNets: [],
-                  warnings: [`原计划 ${missingTracks} 段未逐条匹配，按实际铜线复核`],
-                  message: "替代路径通过本地连通性、线宽、客户端飞线及 PCB DRC 复核"
+                  missingTracks, missingVias, ratlinesRemaining: allowPlaneOnlyRatlines ? lines.total : 0, unroutedNets: nonPlaneUnrouted,
+                  warnings: [`原计划 ${missingTracks} 段未逐条匹配，已由客户端真实飞线与 PCB DRC 复核通过`],
+                  message: allowPlaneOnlyRatlines
+                    ? `替代路径已由客户端飞线（仅剩待铺铜 ${pending.planeNet}）与 PCB DRC 复核通过`
+                    : "替代路径通过本地连通性、线宽、客户端飞线及 PCB DRC 复核"
                 };
               }
               if (pending.clientError && !pending.savedConfirmed) {
@@ -3528,7 +3610,8 @@ return { imported, saved };
                   warnings: [pending.clientError], nextStep: "请在客户端复核保存、飞线和 DRC，禁止重发。"
                 };
               }
-              const warnings = checkPcbCopperConnectivity(board).map((finding) => finding.message);
+              const warnings = checkPcbCopperConnectivity(board)
+                .filter((f) => !pending.planeNet || f.objects?.[0] !== pending.planeNet).map((finding) => finding.message);
               const ok = pending.plan.ok && warnings.length === 0 && !pending.clientError && !pending.unconfirmed;
               if (pending.clientError) warnings.push(pending.clientError);
               if (pending.unconfirmed) warnings.push(`客户端有 ${pending.unconfirmed} 项未确认，请复核实际飞线和网表`);
@@ -3538,7 +3621,8 @@ return { imported, saved };
                 ...(pending.unconfirmed ? { unconfirmed: pending.unconfirmed } : {}),
                 persistence: "verified", strategy: "netclass_astar", tracksAdded: pending.plan.tracks.length,
                 viasAdded: pending.plan.vias.length, routedNets: pending.plan.routedNets,
-                unroutedNets: pending.plan.unroutedNets, warnings, message: "规则驱动布线已在磁盘回读确认"
+                unroutedNets: pending.plan.unroutedNets, warnings, message: pending.planeNet
+                  ? `走线已回读，${pending.planeNet} 仍须铺铜后核对飞线和 DRC` : "规则驱动布线已在磁盘回读确认"
               };
             } catch (error: unknown) {
               readbackError = error instanceof Error ? error.message : String(error);
@@ -3691,11 +3775,16 @@ return { imported, saved };
         }
 
         const baseline = clearExisting ? { ...pcb, tracks: [], vias: [] } : pcb;
+        const groundNets = new Set(pcb.components.flatMap((c) => c.pads.flatMap((p) =>
+          p.netName && isGroundNet(p.netName) ? [p.netName] : [])));
+        const planeNet = pendingRoute ? pendingRoute.planeNet
+          : options?.gndPlanePourPlanned && !pcb.hasBottomLayerComponents && !pcb.hasPours && groundNets.size === 1
+            ? [...groundNets][0] : undefined;
         const effectiveRouteOpts =
-          options?.gndPlanePourPlanned === true
+          planeNet
             ? { ...(cachedRules ?? {}), gndPlanePourPlanned: true }
             : cachedRules;
-        const plan = pendingRoute ? recoverRouteGaps(pcb, pendingRoute.plan) : autoRoutePcbGeometry(baseline, effectiveRouteOpts);
+        const plan = pendingRoute ? recoverRouteGaps(pcb, pendingRoute.plan, planeNet) : autoRoutePcbGeometry(baseline, effectiveRouteOpts);
         const routed = pendingRoute ? plan : {
           ...plan, tracks: prepareRouteTracks(baseline, plan.tracks, plan.vias)
         };
@@ -3732,7 +3821,7 @@ return { imported, saved };
             checkRouted: save, minClearanceMil: cachedRules?.clearanceMil
           }).filter((f) => {
             if (f.severity !== "error") return false;
-            if (options?.gndPlanePourPlanned === true && f.code === "D011" && f.objects?.[0] && isGroundNet(f.objects[0])) {
+            if (planeNet && f.code === "D011" && f.objects?.[0] === planeNet) {
               return false;
             }
             return f.code === "D011" || Boolean(f.objects?.some((id) => id.startsWith("operations[")));
@@ -3773,7 +3862,7 @@ return { imported, saved };
         }
 
         const pending: NonNullable<ReturnType<typeof pendingRoutes.get>> = {
-          relPath: pcb.relPath, layout: layoutKey(pcb), plan: routed, previous: resumed
+          relPath: pcb.relPath, layout: layoutKey(pcb), plan: routed, previous: resumed, planeNet
         };
         const code = buildApplyRoutesScript({ tracks: routed.tracks, vias: routed.vias, save, clearExisting });
         try {
@@ -3853,6 +3942,7 @@ return { imported, saved };
 
       const images: EdaScreenshotItem[] = [];
       const seenKeys = new Set<string>();
+      const capturedSheetIndexes = new Set<number>();
       const pushCapturedValue = async (rawVal: unknown, defaultKind: "sch" | "pcb"): Promise<void> => {
         const list: unknown[] =
           isRecord(rawVal) && Array.isArray(rawVal["captured"])
@@ -3877,19 +3967,21 @@ return { imported, saved };
             typeof item["title"] === "string" && item["title"].trim() !== ""
               ? item["title"].trim()
               : `${kind}-${i + 1}`;
-          const dedupKey = `${kind}:${title}`;
+          const pageId = kind === "sch" && typeof item["pageUuid"] === "string" ? item["pageUuid"] : undefined;
+          const dedupKey = `${kind}:${pageId ?? title}`;
           if (seenKeys.has(dedupKey)) continue;
-          const safeName = title.replace(/[^A-Za-z0-9_.-]/g, "_");
+          const safeName = (pageId ? `${title}_${pageId}` : title).replace(/[^A-Za-z0-9_.-]/g, "_");
           const dir = await screenshotDir(kind);
           const filePath = await resolveSafeWritePath(dir, `${kind}_${safeName}.png`);
 
           if (typeof item["base64"] === "string" && item["base64"].trim() !== "") {
             const cleanB64 = item["base64"].replace(/^data:image\/\w+;base64,/, "");
             const buf = Buffer.from(cleanB64, "base64");
-            if (buf.length === 0) continue;
+            if (!hasVisiblePngContent(buf)) continue;
             await writeFile(filePath, buf);
           } else if (typeof item["filePath"] === "string" && item["filePath"].trim() !== "") {
             const clientFilePath = await resolveSafeExistingPath(dir, item["filePath"]);
+            if (!hasVisiblePngContent(await readFile(clientFilePath))) continue;
             seenKeys.add(dedupKey);
             images.push({
               kind,
@@ -3929,23 +4021,33 @@ return { imported, saved };
               const listRes = await cli.invokeSession(sess.sessionId, CLIENT_LIST_SCH_PAGES_SCRIPT, {
                 timeoutMs: 45_000
               });
-              const pageCount =
-                listRes.ok && Array.isArray(listRes.value) && listRes.value.length > 0
-                  ? listRes.value.length
-                  : Math.max(1, geom.sheets.length);
-              for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
-                const pageRes = await cli.invokeSession(sess.sessionId, CLIENT_SCREENSHOT_SCH_PAGE_SCRIPT, {
-                  args: {
-                    pageIndex,
-                    outDir: await screenshotDir("sch"),
-                    ...(options.region ? { region: options.region } : {})
-                  },
-                  timeoutMs: 90_000
-                });
-                if (!pageRes.ok) {
-                  throw new Error(pageRes.error?.message ?? "原理图截图调用失败");
+              if (!listRes.ok || !Array.isArray(listRes.value)) {
+                throw new Error("无法读取客户端原理图页列表");
+              }
+              const matched = new Set<number>();
+              for (let pageIndex = 0; pageIndex < listRes.value.length; pageIndex += 1) {
+                const page: unknown = listRes.value[pageIndex];
+                if (!isRecord(page) || typeof page["uuid"] !== "string") continue;
+                let sheetIndex = geom.sheets.findIndex((s, i) => !matched.has(i) && s.sheetName === page["name"]);
+                if (sheetIndex < 0 && pageIndex < geom.sheets.length && !matched.has(pageIndex)) sheetIndex = pageIndex;
+                if (sheetIndex >= 0) matched.add(sheetIndex);
+                try {
+                  const pageRes = await cli.invokeSession(sess.sessionId, CLIENT_SCREENSHOT_SCH_PAGE_SCRIPT, {
+                    args: {
+                      pageIndex, pageUuid: page["uuid"],
+                      outDir: await screenshotDir("sch"),
+                      ...(options.region ? { region: options.region } : {})
+                    },
+                    timeoutMs: 90_000
+                  });
+                  if (!pageRes.ok) throw new Error(pageRes.error?.message ?? "原理图截图调用失败");
+                  const count = images.length;
+                  await pushCapturedValue(pageRes.value, "sch");
+                  if (images.length > count && sheetIndex >= 0) capturedSheetIndexes.add(sheetIndex);
+                  else schCaptureError = "客户端返回空白或无效的原理图帧";
+                } catch (err: unknown) {
+                  schCaptureError = err instanceof Error ? err.message : String(err);
                 }
-                await pushCapturedValue(pageRes.value, "sch");
               }
             } catch (err: unknown) {
               schCaptureError = err instanceof Error ? err.message : String(err);
@@ -4005,7 +4107,6 @@ return { imported, saved };
       }
 
       // 若客户端无头模式未产出原理图或 PCB 图像，仅对缺失的一侧降级为离线几何渲染 PNG 预览（显式标注来源）
-      const hasSchImg = images.some((img) => img.kind === "sch");
       const hasPcbImg = images.some((img) => img.kind === "pcb");
       const schFallbackNote = schCaptureError
         ? `[离线几何渲染预览（客户端原理图截图不可用: ${schCaptureError}）]`
@@ -4014,8 +4115,9 @@ return { imported, saved };
         ? `[离线几何渲染预览（客户端 PCB 截图不可用: ${pcbCaptureError}）]`
         : "[离线几何渲染预览（无头客户端未返回 PCB 帧，真实丝印/3D/铺铜仍需在客户端复核）]";
 
-      if (wantSch && !hasSchImg) {
-        for (const sheet of geom.sheets) {
+      if (wantSch) {
+        for (const [index, sheet] of geom.sheets.entries()) {
+          if (capturedSheetIndexes.has(index)) continue;
           const safeName = sheet.sheetName.replace(/[^A-Za-z0-9_.-]/g, "_");
           const filePath = await resolveSafeWritePath(await screenshotDir("sch"), `sch_${safeName}_offline.png`);
           await writeFile(filePath, renderOfflineSchematicPng(sheet));

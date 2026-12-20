@@ -45,18 +45,18 @@ export function padGapHint(pads: readonly DesignPadSpec[]) {
   return min < Infinity ? { minPadBoxGapMil: roundCoord(min, 3), padPair: pair } : {};
 }
 
-function summarizeDevice(device: EdaLibraryDeviceItem): Record<string, unknown> {
+function summarizeDevice(device: EdaLibraryDeviceItem, compact = false): Record<string, unknown> {
   const desc = device.description?.trim();
   const clippedDesc = desc && desc.length > 160 ? `${desc.slice(0, 157)}...` : desc;
   return {
     name: device.name,
     ...(device.supplierId && !isOfficialLcscId(device.supplierId) ? { warning: "未确认商城编号，请核实后再选用" } : {}),
     ...(device.supplierId ? { supplierId: device.supplierId } : {}),
-    ...(device.designatorPrefix ? { designatorPrefix: device.designatorPrefix } : {}),
-    ...(device.symbolName ? { symbolName: device.symbolName } : {}),
+    ...(!compact && device.designatorPrefix ? { designatorPrefix: device.designatorPrefix } : {}),
+    ...(!compact && device.symbolName ? { symbolName: device.symbolName } : {}),
     ...(device.footprintName ? { footprintName: device.footprintName } : {}),
-    ...(device.has3DModel !== undefined ? { has3DModel: device.has3DModel } : {}),
-    ...(device.model3dName ? { model3dName: device.model3dName } : {}),
+    ...(!compact && device.has3DModel !== undefined ? { has3DModel: device.has3DModel } : {}),
+    ...(!compact && device.model3dName ? { model3dName: device.model3dName } : {}),
     ...(device.isBasic !== undefined ? { isBasic: device.isBasic } : {}),
     ...(device.manufacturer ? { manufacturer: device.manufacturer } : {}),
     ...(clippedDesc ? { description: clippedDesc } : {})
@@ -163,7 +163,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
               },
               requireLcsc: {
                 type: "boolean",
-                description: "是否优先过滤掉无立创商城 C 编号及社区伪编号（C99xxxxxxx）的噪声项（默认 true）"
+                description: "仅返回有立创商城 C 编号的器件，排除社区编号（默认 true）。如需检索社区库设为 false"
               },
               preferBasic: {
                 type: "boolean",
@@ -238,7 +238,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
                   noMatch: entry.items.length === 0,
                   ...(entry.items.length === 0 && capped[idx] ? { hint: passiveSearchHint(capped[idx]) } : {}),
                   fromCache: entry.fromCache,
-                  items: entry.items.map(summarizeDevice)
+                  items: entry.items.map((item) => summarizeDevice(item, true))
                 }))
               });
             }
@@ -261,7 +261,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
               noMatch: items.length === 0,
               ...(repeatWarning ? { repeatWarning } : {}),
               ...(items.length === 0 && query ? { hint: passiveSearchHint(query) } : {}),
-              items: items.map(summarizeDevice)
+              items: items.map((item) => summarizeDevice(item))
             });
           }
         }),
@@ -344,7 +344,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
                 };
                 return {
                   ok: true,
-                  device: summarizeDevice(entry.geometry.device),
+                  device: summarizeDevice(entry.geometry.device, !includeGeometry),
                   pinCount: entry.geometry.pins.length,
                   padCount: entry.geometry.pads.length,
                   ...(sizeMm ? { footprintSizeMm: sizeMm } : {}),

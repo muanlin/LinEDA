@@ -36,6 +36,7 @@ import {
   resolveComponentSymbolUuid,
   type LoadedEprj3Project
 } from "../eprj3/project-loader.ts";
+import { estimateLabelBox } from "../shared/sch-labels.ts";
 import { roundCoord } from "../eprj3/units.ts";
 
 const SYMBOL_GRAPHIC_TYPES = new Set([
@@ -154,6 +155,7 @@ export function runErcAndLint(
     readonly pin: Eprj3PinGeometry;
     readonly refPin: string;
     readonly nodeKey: string;
+    readonly nativeNc: boolean;
     connected: boolean;
   }
 
@@ -163,6 +165,8 @@ export function runErcAndLint(
   const globalAnchoredSheets = new Map<string, Set<string>>();
 
   for (const sheet of geometry.sheets) {
+    const source = loaded?.sheets.find((s) => s.relPath === sheet.relPath);
+    const nativeAttrs = source && buildAttrIndex(source.mainDoc);
     const regularComps = sheet.components.filter((c) => c.kind === "component");
     const specialComps = sheet.components.filter((c) => c.kind === "power" || c.kind === "port");
 
@@ -201,6 +205,7 @@ export function runErcAndLint(
           pin,
           refPin: `${comp.designator}.${pin.number}`,
           nodeKey: `PIN::${comp.designator}.${pin.number}`,
+          nativeNc: nativeAttrs?.get(`${comp.recordId}-${pin.pinId}`)?.get("NO_CONNECT")?.body["value"] === "yes",
           connected: false
         });
       }
@@ -485,29 +490,6 @@ export function runErcAndLint(
 
   // L006–L009: 基于源码记录执行符号本体非空、可见文字/标签碰撞、超长显示名与 A4 图框边界可读性校验
   if (loaded) {
-    const estimateLabelBox = (
-      x: number,
-      y: number,
-      text: string,
-      align: string,
-      rotationDeg = 0
-    ): { minX: number; minY: number; maxX: number; maxY: number } => {
-      const rawW = Math.max(10, Math.min(180, text.length * 4.8));
-      const rawH = 8;
-      const rot = ((Math.round(rotationDeg) % 360) + 360) % 360;
-      const isVertical = rot === 90 || rot === 270;
-      const w = isVertical ? rawH : rawW;
-      const h = isVertical ? rawW : rawH;
-      const a = align.toUpperCase();
-      if (!isVertical && a.startsWith("LEFT")) {
-        return { minX: x, maxX: x + w, minY: y - h / 2, maxY: y + h / 2 };
-      }
-      if (!isVertical && a.startsWith("RIGHT")) {
-        return { minX: x - w, maxX: x, minY: y - h / 2, maxY: y + h / 2 };
-      }
-      return { minX: x - w / 2, maxX: x + w / 2, minY: y - h / 2, maxY: y + h / 2 };
-    };
-
     for (let si = 0; si < loaded.sheets.length; si += 1) {
       const sheet = loaded.sheets[si]!;
       const sheetGeom = geometry.sheets[si];
@@ -550,7 +532,7 @@ export function runErcAndLint(
                 kind: "flag",
                 x: ax,
                 y: ay,
-                ...estimateLabelBox(ax, ay, val, align)
+                ...estimateLabelBox(ax, ay, val, align, typeof nameAttr.body["rotation"] === "number" ? nameAttr.body["rotation"] : 0)
               });
             }
           }
@@ -615,7 +597,7 @@ export function runErcAndLint(
               kind: "attr",
               x: ax,
               y: ay,
-              ...estimateLabelBox(ax, ay, val, align)
+              ...estimateLabelBox(ax, ay, val, align, typeof aRec.body["rotation"] === "number" ? aRec.body["rotation"] : 0)
             });
           }
         }
@@ -829,7 +811,8 @@ export function runErcAndLint(
     ncPinsByRef.set(ref, confirmed);
   }
   for (const pi of allPins) {
-    const isNc = ncPinsByRef.get(pi.comp.designator)?.has(pi.pin.number) ?? false;
+    // 无快照时按客户端落盘的器件 ID 和引脚 ID 精确匹配，不能用原生标记掩盖设计要求的连线。
+    const isNc = ncPinsByRef.get(pi.comp.designator)?.has(pi.pin.number) || (!spec && pi.nativeNc);
     if (!pi.connected) {
       if (!isNc) {
         ercFindings.push({

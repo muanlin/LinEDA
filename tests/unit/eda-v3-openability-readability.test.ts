@@ -32,7 +32,7 @@ import { createEdaManufactureService } from "../../src/eda/manufacture/service.t
 import { createEdaVerifyService } from "../../src/eda/verify/service.ts";
 
 const TINY_PNG_B64 =
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+  "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAGElEQVR4nGNgwAH+4wC41I9qGNUwDDQAAOpJfpCp6deeAAAAAElFTkSuQmCC";
 
 test("1. .eprj3 官方清单对齐、容器块序、原生 A4 图框、完整 PCB Preamble 与 overwrite 防重", async () => {
   const workDir = await mkdtemp(join(tmpdir(), "lineda-v3-manifest-"));

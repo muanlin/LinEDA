@@ -31,6 +31,7 @@ import {
   pcbPoint,
   roundCoord,
   sheetPoint,
+  symbolBoxOnSheet,
   symbolPinToSheet
 } from "../eprj3/units.ts";
 import { resolveFootprintPads, resolveSymbolPins } from "./presets.ts";
@@ -114,7 +115,8 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
   const compByRef = new Map(spec.components.map((c) => [c.ref, c]));
   const errors: ConnectivityIssue[] = [];
   const warnings: ConnectivityIssue[] = [];
-  for (const { supported, ...failure } of checkDesignBatteryCharging(spec)) {
+  const charging = checkDesignBatteryCharging(spec);
+  for (const { supported, ...failure } of charging.issues) {
     if (!supported) {
       warnings.push({ code: "PRE011", severity: "warning", fieldPath: "batteryCharging", ...failure,
         fixHint: "按实际器件原厂手册与电芯规格独立校核，勿将预检通过视为充电参数已验证。" });
@@ -210,8 +212,17 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
       };
       allPins.push(entry);
       const endpoint = `${comp.ref}.${p.number}`;
+      // 只对充电 IC 强制校验，继电器或开关的 NC 可能表示常闭触点。
+      if (spec.batteryCharging?.chargerRef === comp.ref && declaredPins.has(endpoint) &&
+          /^(?:N\.?C\.?|DNC|NO[ _-]?CONNECT)$/i.test(p.name.trim())) {
+        errors.push({
+          code: "PRE011", severity: "error", sheet, ref: comp.ref, pin: p.number, fieldPath: "nets",
+          message: `充电器 ${endpoint} 的库引脚名为 ${p.name}，却被接入网络`,
+          fixHint: `核对完整订货型号与原厂引脚表。不要把 NC 当成 TEMP 接地。确认悬空后从网络移除并加入 ncPins，库与手册不一致时更换已核实的器件。`
+        });
+      }
       if (requirePinDeclarations && !pinByKey.has(endpoint) && !entry.isNc && !declaredPins.has(endpoint)) {
-        const isTwoPinPassive = /^[RCL]\d/i.test(comp.ref) && symPins.length === 2;
+        const isTwoPinPassive = /^[RCL](?:\d|_)/i.test(comp.ref) && symPins.length === 2;
         errors.push({
           code: "PRE010", severity: "error", sheet, ref: comp.ref, pin: p.number,
           message: `引脚 '${endpoint}'（${p.name}）未出现在设计网表中，也未声明为 NC`,
@@ -227,6 +238,7 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
 
   // 1b. PRE008: 原理图同页器件拥挤预警（在客户端实例化前提前提醒，避免类似 LED 与去耦电容垂直堆叠碰撞）
   interface SchCompFootprint {
+    readonly body?: ReturnType<typeof symbolBoxOnSheet> | undefined;
     readonly ref: string;
     readonly sheet: string;
     readonly minX: number;
@@ -251,9 +263,18 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
       if (pt.y < minY) minY = pt.y;
       if (pt.y > maxY) maxY = pt.y;
     }
+    const local = compByRef.get(place.ref)?.symbolBBox;
+    const body = local && symbolBoxOnSheet(local, place);
+    if (body) {
+      minX = Math.min(minX, body.minX);
+      minY = Math.min(minY, body.minY);
+      maxX = Math.max(maxX, body.maxX);
+      maxY = Math.max(maxY, body.maxY);
+    }
     const padX = 10;
     const padY = 14;
     schBoxes.push({
+      body,
       ref: place.ref,
       sheet,
       minX: roundCoord(minX - padX, 2),
@@ -272,15 +293,51 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
       const ox = Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX);
       const oy = Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY);
       if (ox > 2 && oy > 2) {
-        warnings.push({
+        const hasAutoGroups = (spec.sch.autoPlaceGroups?.length ?? 0) > 0;
+        const overlap = a.body && b.body &&
+          Math.min(a.body.maxX, b.body.maxX) - Math.max(a.body.minX, b.body.minX) > 2 &&
+          Math.min(a.body.maxY, b.body.maxY) - Math.max(a.body.minY, b.body.minY) > 2;
+        (overlap ? errors : warnings).push({
           code: "PRE008",
-          severity: "warning",
+          severity: overlap ? "error" : "warning",
           sheet: a.sheet,
           ref: b.ref,
           coord: { x: b.x, y: b.y, unit: "sheet_10mil" },
-          message: `原理图器件 '${a.ref}' 与 '${b.ref}' 排布过密（留白重叠 ${roundCoord(ox, 1)}×${roundCoord(oy, 1)} 单位），易导致符号/标称值/网络旗标重叠`,
-          fixHint: `建议将 '${b.ref}' 沿 X 平移 >= ${roundCoord(ox + 20, 0)} 或沿 Y 平移 >= ${roundCoord(oy + 20, 0)}（10 mil 单位）留足引脚与标注空间`
+          message: overlap ? `原理图器件 '${a.ref}' 与 '${b.ref}' 的符号外框重叠`
+            : `原理图器件 '${a.ref}' 与 '${b.ref}' 排布过密（留白重叠 ${roundCoord(ox, 1)}×${roundCoord(oy, 1)} 单位），易导致符号/标称值/网络旗标重叠`,
+          fixHint: hasAutoGroups
+            ? `请优先在 sch.autoPlaceGroups 中拆分过大分组或调整同组器件顺序以留足空间（避免仅在 sch.place 中手动固定单颗器件，否则会导致该分组失去自动分区方框）`
+            : `建议将 '${b.ref}' 沿 X 平移 >= ${roundCoord(ox + 20, 0)} 或沿 Y 平移 >= ${roundCoord(oy + 20, 0)}（10 mil 单位）留足引脚与标注空间`
         });
+      }
+    }
+  }
+
+  // 1c. PRE008 扩展：检查原理图器件主体是否跨出所属分区方框边界（构建前拦截穿框排版）
+  if ((spec.sch.groups?.length ?? 0) > 0) {
+    for (const c of schBoxes) {
+      for (const g of spec.sch.groups ?? []) {
+        if ((g.sheet ?? defaultSheet) !== c.sheet) continue;
+        const gMaxX = g.x + g.width;
+        const gMaxY = g.y + g.height;
+        const centerInside = c.x >= g.x && c.x <= gMaxX && c.y >= g.y && c.y <= gMaxY;
+        if (!centerInside) continue;
+        const overflowLeft = Math.max(0, g.x - (c.minX + 10));
+        const overflowRight = Math.max(0, (c.maxX - 10) - gMaxX);
+        const overflowBottom = Math.max(0, g.y - (c.minY + 10));
+        const overflowTop = Math.max(0, (c.maxY - 10) - gMaxY);
+        if (overflowLeft > 5 || overflowRight > 5 || overflowBottom > 5 || overflowTop > 5) {
+          warnings.push({
+            code: "PRE008",
+            severity: "warning",
+            sheet: c.sheet,
+            ref: c.ref,
+            coord: { x: c.x, y: c.y, unit: "sheet_10mil" },
+            message: `原理图器件 '${c.ref}' 逼近或穿出分区框 '${g.title}' 边界，易导致标称值或电源/GND 旗标越框`,
+            fixHint: `建议在 sch.autoPlaceGroups 中拆分过大分组或留出更多分页空间，避免强行压缩单页`
+          });
+        }
+        break;
       }
     }
   }
@@ -308,7 +365,7 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
   }
   // 仅检查两端功能不同的常规阻容/电感；不能把屏蔽脚、并联引脚或连接器误判为短接或非法 NC。
   for (const [ref, pins] of pinsByRef) {
-    if (!/^[RCL]\d/i.test(ref) || pins.length !== 2 || pins[0]!.number === pins[1]!.number) continue;
+    if (!/^[RCL](?:\d|_)/i.test(ref) || pins.length !== 2 || pins[0]!.number === pins[1]!.number) continue;
     const comp = compByRef.get(ref);
     const ncPins = comp?.ncPins ?? [];
     for (const pin of pins) {
@@ -320,7 +377,7 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
         });
       }
     }
-    if (!/^[RC]\d/i.test(ref)) continue;
+    if (!/^[RC](?:\d|_)/i.test(ref)) continue;
     const [a, b] = pins.map((pin) => `${ref}.${pin.number}`);
     const net = netByRefPin.get(a!);
     if (net && net === netByRefPin.get(b!)) {
@@ -341,10 +398,10 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
       if (!threshold || !net || netByRefPin.get(`${ref}.${threshold.number}`) !== net) continue;
       const branches = spec.nets[net]!.filter((id) =>
         id !== `${ref}.${pin.number}` && id !== `${ref}.${threshold.number}`);
-      if (!branches.some((id) => /^C\d/i.test(id))) continue;
+      if (!branches.some((id) => /^C(?:\d|_)/i.test(id))) continue;
       if (!branches.every((id) => {
         const [part, number] = id.split(".");
-        if (!part || !/^[RC]\d/i.test(part)) return false;
+        if (!part || !/^[RC](?:\d|_)/i.test(part)) return false;
         const ends = pinsByRef.get(part);
         const other = ends?.length === 2 && ends.some((p) => p.number === number)
           ? ends.find((p) => p.number !== number) : undefined;
@@ -369,7 +426,7 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
       if (!outNet || !contNet || outNet === contNet) continue;
       const bridgedByR = (spec.nets[outNet] ?? []).some((id) => {
         const [part, num] = id.split(".");
-        if (!part || !/^R\d/i.test(part)) return false;
+        if (!part || !/^R(?:\d|_)/i.test(part)) return false;
         const ends = pinsByRef.get(part);
         const other = ends?.length === 2 ? ends.find((p) => p.number !== num) : undefined;
         return other !== undefined && netByRefPin.get(`${part}.${other.number}`) === contNet;
@@ -1088,6 +1145,7 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
   return {
     ok: errors.length === 0,
     projectName: spec.projectName,
+    ...(charging.estimate ? { chargingEstimate: charging.estimate } : {}),
     errors,
     warnings,
     resolvedPins: resolvedPinsRecord,

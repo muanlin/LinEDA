@@ -9,6 +9,7 @@
 
 import type {
   EdaClientDrcResult,
+  EdaCopperPourResult,
   EdaDeliveryReport,
   EdaDrcRules,
   EdaManufactureService,
@@ -50,7 +51,8 @@ export async function routeAndReviewDesign(
   if (!rules.ok || !trackRules.every((rule) => rules.appliedTrackRules?.includes(rule.name))) {
     return { ok: false, stage: "rules", rules, next: "核对客户端实际应用的网络类规则" };
   }
-  const gndNet = [...knownNets].find((n) => isGroundNet(n));
+  const grounds = [...knownNets].filter(isGroundNet);
+  const gndNet = grounds.length === 1 ? grounds[0] : undefined;
   const useGndPlane =
     Boolean(gndNet) &&
     !before.pcbs[0].hasBottomLayerComponents &&
@@ -105,10 +107,12 @@ export async function routeAndReviewDesign(
     };
   }
   // 双层板 GND 平面感知路由后立即重建双面 GND 覆铜，使后续飞线与 DRC 检查直接基于真实地平面
-  if (useGndPlane && gndNet && route.ok && typeof manufacture.createAndRebuildPour === "function") {
+  let pour: EdaCopperPourResult | undefined;
+  let pourError: string | undefined;
+  if (useGndPlane && gndNet && route.ok && route.saved && typeof manufacture.createAndRebuildPour === "function") {
     signal?.throwIfAborted();
     try {
-      await manufacture.createAndRebuildPour(projectDir, {
+      pour = await manufacture.createAndRebuildPour(projectDir, {
         net: gndNet,
         layers: [1, 2],
         fillMethod: "solid",
@@ -119,8 +123,9 @@ export async function routeAndReviewDesign(
         preserveSilos: false,
         replaceExisting: true
       });
-    } catch {
-      // 铺铜异常不阻断后续只读飞线与 DRC 核查
+      if (!pour.ok || !pour.rebuilt) pourError = pour.message || "未确认铺铜填充";
+    } catch (error) {
+      pourError = error instanceof Error ? error.message : String(error);
     }
   }
   const pcb = (await eprj3.queryGeometry(projectDir)).pcbs[0];
@@ -129,7 +134,7 @@ export async function routeAndReviewDesign(
     const narrowest = tracks.reduce<typeof tracks[number] | undefined>(
       (best, track) => !best || track.width < best.width ? track : best, undefined
     );
-    const coveredByGndPlane = useGndPlane && isGroundNet(net) && tracks.length === 0;
+    const coveredByGndPlane = pour?.ok && pour.rebuilt && net === gndNet && tracks.length === 0;
     return {
       net,
       requiredMil: rule.minMil,
@@ -172,11 +177,14 @@ export async function routeAndReviewDesign(
     drc?.ok === false &&
     drc.violations.length > 0 &&
     drc.violations.every((v) => v.rule === "Import Changes" || v.category === "Netlist Error");
-  const ok = route.ok && ratlinesRemaining === 0 && widths.every((item) => item.ok) && proximity.every((item) => item.ok) && drc?.ok === true;
+  const ok = route.ok && (!useGndPlane || (pour?.ok === true && pour.rebuilt)) &&
+    ratlinesRemaining === 0 && widths.every((item) => item.ok) && proximity.every((item) => item.ok) && drc?.ok === true;
   return {
-    ok, stage: "review", route, widths, proximity, drc, drcError, ratlinesRemaining, ratlineError,
+    ok, stage: "review", route, pour, pourError, widths, proximity, drc, drcError, ratlinesRemaining, ratlineError,
     ...(remainingNets.length ? { remainingNets } : {}),
-    next: ok ? "按目标检查铺铜与导出，铺铜后重查飞线和 DRC" : ratlinesRemaining === undefined
+    next: ok ? "布线已复核，执行 eda_verify_all 并检查截图，勿重复铺铜。" : pourError
+      ? "铺铜未确认，先核对填充和保存状态，禁止重复铺铜或重布。"
+      : ratlinesRemaining === undefined
       ? "飞线状态未知，停止写入并检查客户端连接。"
       : ratlinesRemaining > 0 ? remainingNets.length
         ? `客户端仍有飞线。对 remainingNets 逐网调用 eda_pcb_ratlines，先传 net=${JSON.stringify(remainingNets[0])} 和 planRepair=true，不要重布整板。`
@@ -241,7 +249,22 @@ export function buildHardwareRolePrompt(role: EdaWorkflowRole, taskContext: stri
   }
 }
 
-function renderDeliveryMarkdown(report: Omit<EdaDeliveryReport, "markdown">): string {
+interface DeliveryAuthoritativeCounts {
+  readonly components: number;
+  readonly nets: number;
+  readonly connectedPins: number;
+  readonly tracks: number;
+  readonly vias: number;
+  readonly boardSizeMm?: string | undefined;
+}
+
+function renderDeliveryMarkdown(
+  report: Omit<EdaDeliveryReport, "markdown">,
+  counts?: DeliveryAuthoritativeCounts
+): string {
+  const countsLine = counts
+    ? `- **权威工程统计**（实测回读，最终总结必须以此为准）：元件 ${counts.components} 个 | 网络 ${counts.nets} 个 | 已连接引脚 ${counts.connectedPins} 个 | 走线 ${counts.tracks} 段 | 过孔 ${counts.vias} 个${counts.boardSizeMm ? ` | 板框 ${counts.boardSizeMm}` : ""}`
+    : undefined;
   const lines: string[] = [
     `# LinEDA 工程验证与交付报告 — ${report.projectName}`,
     "",
@@ -249,6 +272,7 @@ function renderDeliveryMarkdown(report: Omit<EdaDeliveryReport, "markdown">): st
     `- **投产状态**：${report.releaseStatus === "blocked" ? "阻塞" : "待人工放行"}`,
     `- **工程目录**：\`${report.projectDir}\``,
     `- **原理图页数**：${report.summary.sheets.length} | **PCB 数量**：${report.summary.pcbs.length}`,
+    ...(countsLine ? [countsLine] : []),
     "",
     "## 1. 本地离线引擎已证明（具确定性工具证据）",
     ...report.verifiedLocally.map((item) => `- [x] ${item}`),
@@ -306,9 +330,11 @@ export function createEdaWorkflowService(deps: {
       }
     ): Promise<EdaDeliveryReport> {
       const summary = await deps.eprj3.inspectProject(projectDir);
-      const spec = options?.designSpec ?? deps.eprj3.getCachedDesignSpec?.(projectDir);
+      const cachedSpec = deps.eprj3.getCachedDesignSpec?.(projectDir);
+      const spec = options?.designSpec ?? cachedSpec;
       const offlineVerify = await deps.verify.verifyProject(projectDir, {
         ...(spec !== undefined ? { designSpec: spec } : {}),
+        ...(options?.designSpec !== undefined && cachedSpec ? { baselineDesignSpec: cachedSpec } : {}),
         drcRules: { checkRouted: true, ...options?.drcRules }
       });
 
@@ -416,9 +442,44 @@ export function createEdaWorkflowService(deps: {
         knownLimitations: KNOWN_LIMITATIONS
       };
 
+      let authoritativeCounts: DeliveryAuthoritativeCounts | undefined;
+      try {
+        const geom = await deps.eprj3.queryGeometry(projectDir);
+        const pcb = geom.pcbs[0];
+        if (pcb) {
+          const netSet = new Set<string>();
+          let connectedPins = 0;
+          for (const comp of pcb.components) {
+            for (const pad of comp.pads) {
+              if (pad.netName && pad.netName.trim() !== "") {
+                netSet.add(pad.netName.trim());
+                connectedPins += 1;
+              }
+            }
+          }
+          let boardSizeMm: string | undefined;
+          const ob = pcb.outline;
+          if (ob && ob.widthMil > 0 && ob.heightMil > 0) {
+            const wMm = Math.round(ob.widthMil * 0.0254 * 10) / 10;
+            const hMm = Math.round(ob.heightMil * 0.0254 * 10) / 10;
+            boardSizeMm = `${wMm} × ${hMm} mm`;
+          }
+          authoritativeCounts = {
+            components: pcb.components.length,
+            nets: netSet.size,
+            connectedPins,
+            tracks: pcb.tracks.length,
+            vias: pcb.vias.length,
+            boardSizeMm
+          };
+        }
+      } catch {
+        // 离线几何回读失败时不阻断交付报告生成
+      }
+
       return {
         ...baseReport,
-        markdown: renderDeliveryMarkdown(baseReport)
+        markdown: renderDeliveryMarkdown(baseReport, authoritativeCounts)
       };
     }
   };

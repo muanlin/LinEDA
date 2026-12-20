@@ -23,7 +23,8 @@ import edaVerifyPlugin from "../../src/eda/plugins/verify.ts";
 import type { EdaEventMap } from "../../src/eda/contracts/events.ts";
 import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
 import { createEdaVerifyService } from "../../src/eda/verify/service.ts";
-import { runNetlistAudit } from "../../src/eda/verify/intent-netlist.ts";
+import { runDesignIntentGate, runNetlistAudit } from "../../src/eda/verify/intent-netlist.ts";
+import { runErcAndLint } from "../../src/eda/verify/erc-lint.ts";
 
 /** 构建干净通过全部 5 级离线门禁的 Type-C 5V->3.3V LDO 基准样板 */
 function buildCleanTypeCLdoSpec(): DesignSpec {
@@ -130,11 +131,52 @@ test("Phase 4: 五级离线校验引擎正反例与 eda-verify 插件集成", as
       assert.ok(report.verifiedLocally.length >= 6);
       assert.ok(report.mustVerifyInClient.some((m) => m.includes("真实 PCB DRC")));
       assert.ok(report.mustVerifyInClient.some((m) => m.includes("铺铜")));
+      const withContext = {
+        ...spec,
+        intent: [{ kind: "led_current_limit" as const, description: "LED 限流", refs: ["U1", "R3", "D1"] }]
+      };
+      const contextual = await verify.verifyProject("clean-ldo", { designSpec: withContext, gates: ["intent"] });
+      assert.equal(contextual.findings.filter((f) => f.code === "I003").length, 0);
+      const incomplete = await verify.verifyProject("clean-ldo", {
+        designSpec: { ...spec, intent: spec.intent?.filter((rule) => rule.kind !== "led_current_limit") },
+        baselineDesignSpec: spec,
+        gates: ["intent"]
+      });
+      assert.equal(incomplete.ok, false);
+      assert.ok(incomplete.findings.some((f) => f.code === "I012" && f.objects?.includes("D1")));
+      const retained = await verify.verifyProject("clean-ldo", {
+        designSpec: spec, baselineDesignSpec: spec, gates: ["intent"]
+      });
+      assert.ok(!retained.findings.some((f) => f.code === "I012"));
+      const wrong = await verify.verifyProject("clean-ldo", {
+        designSpec: { ...withContext, intent: [{ ...withContext.intent[0]!, refs: ["U1", "R1", "D1"] }] },
+        gates: ["intent"]
+      });
+      assert.ok(wrong.findings.some((f) => f.code === "I003"));
       const withoutSpec = await verify.verifyProject("clean-ldo", { gates: ["netlist"] });
       assert.ok(withoutSpec.pendingLocally?.some((message) => message.includes("缺少 DesignSpec")));
       assert.ok(withoutSpec.verifiedLocally.every((message) => !message.includes("DesignSpec")));
 
       const geometry = await eprj3.queryGeometry("clean-ldo");
+      const partNumberSpec: DesignSpec = {
+        ...spec,
+        components: spec.components.map((c) => c.ref === "D1"
+          ? { ...c, value: "RED", symbol: "LTST-C190KRKT", footprint: "LED0603-RD_RED" } : c)
+      };
+      const partNumberGeometry = {
+        ...geometry,
+        sheets: geometry.sheets.map((sheet) => ({
+          ...sheet,
+          components: sheet.components.map((c) => c.designator === "D1"
+            ? { ...c, value: "RED", deviceName: "LTST-C190KRKT" } : c)
+        }))
+      };
+      const { netlist } = runErcAndLint(partNumberGeometry, partNumberSpec);
+      assert.ok(!runDesignIntentGate(partNumberGeometry, netlist, partNumberSpec).some((f) => f.code === "I003"));
+      const brokenNetlist = new Map(netlist.pinToNet);
+      brokenNetlist.delete("R3.2");
+      assert.ok(runDesignIntentGate(partNumberGeometry, { ...netlist, pinToNet: brokenNetlist }, partNumberSpec)
+        .some((f) => f.code === "I003"));
       const pin = geometry.sheets.flatMap((sheet) => sheet.components).find((component) => component.designator === "R1")?.pins[0];
       assert.ok(pin);
       const reverseAudit = runNetlistAudit(geometry, { nets: new Map(), pinToNet: new Map() });

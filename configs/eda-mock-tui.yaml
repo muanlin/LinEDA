@@ -43,6 +43,7 @@ plugins:
         - "eda_render_screenshot"
         - "eda_delivery_report"
         - "eda_design_rules"
+        - "eda_circuit_blocks"
         - "eda_research"
         - "web_search"
         - "web_fetch"
@@ -122,6 +123,23 @@ plugins:
   - id: agent-loop
     config:
       maxSteps: 100
+      initialTools:
+        - "update_plan"
+        - "question"
+        - "read_file"
+        - "eda_workflow_stage"
+        - "eda_design_rules"
+        - "eda_circuit_blocks"
+        - "eda_decision_log"
+        - "eda_research"
+        - "eda_lib_search"
+        - "eda_lib_resolve"
+        - "eda_design_plan"
+        - "eda_project_build"
+        - "eda_project_inspect"
+        - "eda_route_design"
+        - "eda_verify_all"
+      discoveryTool: "eda_tool_search"
       maxToolCalls: 160
   - id: commands
   - id: dialog-selector
@@ -139,4 +157,4 @@ plugins:
   - id: cli-tui
     config:
       productName: "LinEDA"
-      productVersion: "1.3.0"
+      productVersion: "1.3.1"

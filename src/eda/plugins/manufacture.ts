@@ -8,11 +8,12 @@
  */
 
 import { readFile } from "node:fs/promises";
-import { basename, resolve } from "node:path";
+import { basename, isAbsolute, relative, resolve } from "node:path";
 import {
   definePlugin,
   defineRichTool,
   PLUGIN_API_VERSION,
+  TaskPlanServiceKey,
   ToolRegistryKey,
   type PluginDefinition,
   type ToolArtifact,
@@ -22,6 +23,7 @@ import {
   EdaManufactureServiceKey,
   Eprj3EngineServiceKey,
   JlcCliServiceKey,
+  type EdaClientDrcResult,
   type EdaCopperConnectMode,
   type EdaPcbCopperZoneRuleSpec,
   type EdaPcbDiffPairSpec,
@@ -33,7 +35,7 @@ import {
 } from "../contracts/eda.ts";
 import { createEdaManufactureService } from "../manufacture/service.ts";
 import { planPolishTracks, planRerouteNets } from "../design/pcb-optimize.ts";
-import { withEdaOutcome } from "../shared/outcome.ts";
+import { edaToolOutput, withEdaOutcome } from "../shared/outcome.ts";
 
 export interface EdaManufacturePluginConfig {
   readonly rootDir: string;
@@ -41,6 +43,21 @@ export interface EdaManufacturePluginConfig {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** 工具输出仅压缩重复网格项，服务层仍保留完整违规列表。 */
+export function compactClientDrc(result: EdaClientDrcResult) {
+  let gridCount = 0;
+  const violations = result.violations.filter((violation) => {
+    if (![violation.rule, violation.category].some((name) => name?.toUpperCase() === "NETOBJECTONGRID")) {
+      return true;
+    }
+    gridCount += 1;
+    return gridCount <= 3;
+  });
+  return gridCount > 3
+    ? { ...result, violations, gridSummary: { rule: "NETOBJECTONGRID", count: gridCount, examples: 3 } }
+    : result;
 }
 
 function validateConfig(raw: unknown): EdaManufacturePluginConfig {
@@ -199,7 +216,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
     apiVersion: PLUGIN_API_VERSION,
     requires: [JlcCliServiceKey, Eprj3EngineServiceKey],
     provides: [EdaManufactureServiceKey],
-    optionalRequires: [ToolRegistryKey],
+    optionalRequires: [ToolRegistryKey, TaskPlanServiceKey],
     validateConfig,
 
     activate(ctx, config) {
@@ -210,6 +227,21 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
       if (cli.registerInvokeGuard && mfg.assertScriptAllowed) {
         ctx.onDispose(cli.registerInvokeGuard(mfg.assertScriptAllowed));
       }
+
+      const recordArtifactChange = (filePath: string, kind: "create" | "edit", summaryText: string): void => {
+        const taskPlan = ctx.getOptional(TaskPlanServiceKey);
+        if (!taskPlan || !filePath.trim()) return;
+        const abs = isAbsolute(filePath) ? filePath : resolve(config.rootDir, filePath);
+        const rel = relative(config.rootDir, abs).replace(/\\/g, "/");
+        if (!rel || rel.startsWith("..")) return;
+        taskPlan.recordFileChange({
+          path: rel,
+          kind,
+          addedLines: 0,
+          removedLines: 0,
+          diffLines: [`[EDA 产物] ${summaryText}: ${rel}`]
+        });
+      };
 
       const tools = ctx.getOptional(ToolRegistryKey);
       if (!tools) {
@@ -268,21 +300,30 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               ? args["dfmRules"].filter((x): x is string => typeof x === "string" && x.trim() !== "")
               : undefined;
             if (doc === "sch") {
-              return JSON.stringify(await mfg.runClientSchDrc(projectDir));
+              return JSON.stringify(compactClientDrc(await mfg.runClientSchDrc(projectDir)));
             }
-            const importChangesNote = (res: { readonly violations?: readonly { readonly rule?: string | undefined; readonly category?: string | undefined }[] | undefined } | undefined): string | undefined => {
+            const drcDiagnosticNote = (res: { readonly violations?: readonly { readonly rule?: string | undefined; readonly category?: string | undefined; readonly message?: string | undefined }[] | undefined } | undefined): string | undefined => {
+              const notes: string[] = [];
               const hasImportChanges = res?.violations?.some(
                 (v) => v.rule === "Import Changes" || v.category === "Netlist Error"
               );
-              return hasImportChanges
-                ? "检测到客户端 Import Changes / Netlist Error：请先用 eda_verify_netlist 核对逐脚网表并用 eda_pcb_ratlines 核对飞线；若确需同步原理图变更，请用 eda_pcb_import_changes 原地同步（保留已有走线与过孔）。注意按嘉立创 4.1.94+ 已知特性，已布线板卡即使网表完全一致也可能保留该徽章，严禁为此推倒重建工程。"
-                : undefined;
+              if (hasImportChanges) {
+                notes.push("检测到客户端 Import Changes / Netlist Error：请先用 eda_verify_netlist 核对逐脚网表并用 eda_pcb_ratlines 核对飞线；若确需同步原理图变更，请用 eda_pcb_import_changes 原地同步（保留已有走线与过孔）。注意按嘉立创 4.1.94+ 已知特性，已布线板卡即使网表完全一致也可能保留该徽章，严禁为此推倒重建工程。");
+              }
+              const hasCopperPourClearance = res?.violations?.some(
+                (v) => /Copper Region|Pour/i.test(`${v.message ?? ""} ${v.rule ?? ""}`)
+              );
+              if (hasCopperPourClearance) {
+                notes.push("检测到铺铜区（Copper Region）与走线/过孔间距违例：通常是修改走线或过孔后旧铺铜尚未重建导致，请立即调用 eda_pcb_pour 重建铺铜后再复核 DRC（不要去 grep 原始 .epcb2 文件）。");
+              }
+              return notes.length > 0 ? notes.join(" ") : undefined;
             };
             if (doc === "pcb") {
               if (!mfg.runClientPcbDrc) throw new Error("当前服务未启用 runClientPcbDrc");
               const pcb = await mfg.runClientPcbDrc(projectDir);
-              const note = importChangesNote(pcb);
-              return JSON.stringify(note ? { ...pcb, note } : pcb);
+              const note = drcDiagnosticNote(pcb);
+              const compact = compactClientDrc(pcb);
+              return JSON.stringify(note ? { ...compact, note } : compact);
             }
             if (doc === "dfm") {
               if (!mfg.runClientDfm) throw new Error("当前服务未启用 runClientDfm");
@@ -295,14 +336,14 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
             const dfm = mfg.runClientDfm
               ? await mfg.runClientDfm(projectDir, dfmRules ? { rules: dfmRules } : undefined)
               : undefined;
-            const note = importChangesNote(pcb);
+            const note = drcDiagnosticNote(pcb);
             return JSON.stringify({
               ok: sch.ok && pcb?.ok === true && dfm?.available === true && dfm.ok,
               drcPassed: sch.ok && pcb?.ok === true,
               ...(!dfm?.available ? { incomplete: "DFM 不可用，不能确认制造检查通过。分别报告原理图、PCB 与 DFM 结果。" } : {}),
               ...(note ? { note } : {}),
-              sch,
-              ...(pcb ? { pcb } : {}),
+              sch: compactClientDrc(sch),
+              ...(pcb ? { pcb: compactClientDrc(pcb) } : {}),
               ...(dfm ? { dfm } : {})
             });
           }
@@ -694,7 +735,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
           }
         }),
 
-        tools.register({
+        tools.register(defineRichTool({
           name: "eda_pcb_pour",
           description:
             "在嘉立创EDA专业版铺铜管理器中创建指定网络铺铜并重建铜皮填充，支持选择填充方式（solid/45grid/90grid）、焊盘连接方式（发散花焊盘 spoke vs 全连接直连 direct）、通孔/过孔连接方式、花焊盘桥宽、铺铜间距与移除孤岛（需 Build 模式）。",
@@ -794,14 +835,17 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
                 ? { replaceExisting: args["replaceExisting"] }
                 : {})
             });
-            return JSON.stringify(res);
+            return edaToolOutput(withEdaOutcome({ ...res }, {
+              status: res.ok ? "succeeded" : "partial", summary: res.message,
+              nextStep: "复核铺铜填充、飞线和客户端 DRC，未确认状态前不要重复创建铜皮。"
+            }));
           }
-        }),
+        })),
 
-        tools.register({
+        tools.register(defineRichTool({
           name: "eda_pcb_autoroute",
           description:
-            "【底层备选自动布线】仅在用户明确要求自动布线或 verifyOnly/resumePending 回读补线时使用；默认应由模型基于精确焊盘坐标用 eda_pcb_transaction(add_polyline/add_track/add_via) 手动走线，避免机械僵硬的自动布线结果。clearExisting=true 会删除所有已有走线与过孔，仅在用户明确要求整板重布且确认可丢弃铜线时使用；失败后不得用它重试。返回 stalled=true 时停止写入。",
+            "底层自动布线与 verifyOnly/resumePending 回读补线。新建工程优先用 eda_route_design，局部修补用 eda_pcb_transaction。clearExisting=true 会删除所有已有走线与过孔，仅在用户明确要求整板重布且确认可丢弃铜线时使用；失败后不得用它重试。返回 stalled=true 时停止写入。",
           parameters: {
             type: "object",
             properties: {
@@ -851,7 +895,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
                 ? { fanoutFinePitch: args["fanoutFinePitch"] }
                 : {})
             });
-            return JSON.stringify(withEdaOutcome({ ...res }, {
+            return edaToolOutput(withEdaOutcome({ ...res }, {
               status: res.ok ? "succeeded" : res.persistence === "pending" ? "partial" : "failed",
               summary: res.message,
               nextStep: res.nextStep ?? (!save ? "试布不作为已保存工程。" : res.saved || res.ok
@@ -860,7 +904,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               ...(res.stalled ? { code: "convergence-stop" } : {})
             }));
           }
-        }),
+        })),
 
         tools.register(
           defineRichTool({
@@ -959,7 +1003,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               return {
                 output: JSON.stringify({
                   ...res,
-                  hint: "上述 PNG 截图已作为多模态图像直接随本结果呈现，请直接基于图像内容检查接口朝向、丝印、走线与发光区。eda-shot-* 仅为图像附件标识，严禁对其调用 read_tool_output 或 read_file。"
+                  hint: "PNG 已作为图像附件返回，文件位置见 images。具备视觉能力时审查所请求的图面，发现缺陷修复后再截图。若模型无法查看图像，请将文件路径交给用户人工复核，继续以网表、飞线和 DRC 检查电气结果。工程未变化时不要反复截图或用几何查询猜测画面。eda-shot-* 仅为附件标识，不能用 read_tool_output 或 read_file 读取。"
                 }),
                 artifacts,
                 contentParts
@@ -968,7 +1012,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
           })
         ),
 
-        tools.register({
+        tools.register(defineRichTool({
           name: "eda_export_mfg",
           description:
             "导出嘉立创原生制造与图纸交付包（离线审核 BOM CSV + 客户端原生 Gerber / BOM / 坐标文件 CPL，及可选原理图 PDF/SVG、PCB 矢量 PDF、3D STEP 模型与交互式 iBOM，需 Build 模式与人工审批）。",
@@ -1007,9 +1051,16 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               ...(typeof args["includeOdb"] === "boolean" ? { includeOdb: args["includeOdb"] } : {}),
               ...(typeof args["includeIpcD356A"] === "boolean" ? { includeIpcD356A: args["includeIpcD356A"] } : {})
             });
-            return JSON.stringify(res);
+            for (const f of res.exportedFiles) {
+              recordArtifactChange(f, "create", "制造/图纸导出");
+            }
+            return edaToolOutput(withEdaOutcome({ ...res }, {
+              status: res.ok ? "succeeded" : "partial",
+              summary: res.ok ? "制造文件已导出。" : res.warnings.join("；") || "制造产物未全部确认。",
+              nextStep: res.ok ? "核对交付报告中的制造文件。" : "检查 missingArtifacts 和 warnings，勿宣称已完成交付。"
+            }));
           }
-        }),
+        })),
 
         tools.register({
           name: "eda_sch_replace_component",
@@ -1212,10 +1263,10 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
           }
         }),
 
-        tools.register({
+        tools.register(defineRichTool({
           name: "eda_pcb_transaction",
           description:
-            "【主力手工布线与精修工具】基于嘉立创官方命令组事务（beginCommandGroup / commitCommandGroup / rollbackCommandGroup / undoLastCommandGroup / redoLastCommandGroup）执行原子级 PCB 批量编辑（多段折线走线 add_polyline、单段走线 add_track、过孔 add_via、按网删线 delete_net_routing、删指定线/过孔 delete_track/delete_via、微调器件 move_component、平移位号丝印 move_silkscreen 消除 D018），写入前自动离线碰撞预检，出错可一键回滚（需 Build 模式）。",
+            "【PCB 局部修补】全板布线优先用 eda_route_design。用嘉立创命令组执行多段折线 add_polyline、单段走线 add_track、过孔 add_via、按网删线 delete_net_routing、按 ID 删线或过孔 delete_track/delete_via、微调器件 move_component、平移位号丝印 move_silkscreen 消除 D018。支持离线预检、撤销和重做，写入需 Build 模式。",
           parameters: {
             type: "object",
             properties: {
@@ -1276,7 +1327,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               ...(typeof args["save"] === "boolean" ? { save: args["save"] } : {}),
               ...(typeof args["dryRun"] === "boolean" ? { dryRun: args["dryRun"] } : {})
             });
-            return JSON.stringify(withEdaOutcome({ ...res }, {
+            return edaToolOutput(withEdaOutcome({ ...res }, {
               status: res.ok
                 ? "succeeded"
                 : res.dryRun
@@ -1292,15 +1343,15 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
                 : res.ok
                   ? res.drcNotices?.length
                     ? "本批已写入，但 drcNotices 提示存在新增间距/锐角违例，请优先用 delete_net_routing + add_polyline 修正后再继续下一批 1–3 条网络。"
-                    : "本批走线已落盘确认，继续规划并提交下一批 1–3 条网络；全部信号布完后执行铺铜与 DRC。"
+                    : "本批操作已落盘确认。核对飞线和 DRC，只修补剩余问题。信号布完后按设计要求铺铜并执行 eda_verify_all。"
                   : res.rolledBack && res.rollbackConfirmed && res.diskConfirmed
-                    ? "事务已验证恢复到写入前状态；按 errors 中的具体原因修正后再提交。"
+                    ? "事务已恢复至写入前，不要 undo。按 errors 核对操作和参数；若客户端报内部异常，先只读核对对应图元，不要仅换事务名或重复删除。"
                     : res.committed && res.saved
                       ? "其余操作已提交并保存，只有 errors 中列出的走线未能写入。调用 eda_pcb_ratlines 重新获取飞线，用 planRepair=true 对单网试算合法路径；同一条飞线两次未成功则停止并在交付报告中列出。"
                       : "画布或磁盘状态未确认；隔离会话已关闭。先用 eda_geometry_query(detail='routing') 核对实际几何后再补缺段。"
             }));
           }
-        }),
+        })),
 
         tools.register({
           name: "eda_pcb_import_exchange",
@@ -1335,7 +1386,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
           }
         }),
 
-        tools.register({
+        tools.register(defineRichTool({
           name: "eda_pcb_optimize",
           description:
             "PCB 走线精修与无回归局部优化：action='polish_tracks' 执行无损共线碎段合并与冗余过孔桥消除；action='reroute_nets' 仅拆除指定 1–4 条高绕行/多过孔网络并保留其余走线作为障碍局部重布。内置离线 DRC 与严格改善守卫，未变好自动放弃，变好后经官方事务原子提交并保存。",
@@ -1400,7 +1451,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
                 : planPolishTracks(pcb, clearanceMil !== undefined ? { clearanceMil } : undefined);
 
             if (dryRun || !plan.improved) {
-              return JSON.stringify({
+              return edaToolOutput(withEdaOutcome({
                 ok: true,
                 applied: false,
                 dryRun,
@@ -1409,7 +1460,10 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
                 before: plan.before,
                 after: plan.after,
                 summary: plan.summary
-              });
+              }, {
+                status: "succeeded", summary: plan.summary,
+                nextStep: plan.improved ? "仅试算，核对改善指标后决定是否提交。" : "候选无改善，保留原走线。不要重复精修同一网络。"
+              }));
             }
 
             if (!mfg.runPcbTransaction) {
@@ -1422,18 +1476,22 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               rollbackOnError: true,
               save: true
             });
-            return JSON.stringify({
+            return edaToolOutput(withEdaOutcome({
               ok: tx.ok,
               applied: tx.ok,
               action: plan.action,
               improved: plan.improved,
               before: plan.before,
               after: plan.after,
-              summary: tx.ok ? plan.summary : `客户端提交失败并已回滚: ${tx.message}`,
+              summary: tx.ok ? plan.summary : tx.message,
               transaction: tx
-            });
+            }, {
+              status: tx.ok ? "succeeded" : tx.rolledBack && tx.rollbackConfirmed && tx.diskConfirmed ? "failed" : "partial",
+              summary: tx.ok ? plan.summary : tx.message,
+              nextStep: tx.ok ? "复查飞线和客户端 DRC。" : "按事务回执核对回滚和磁盘状态，不要重复提交。"
+            }));
           }
-        })
+        }))
       ];
 
       ctx.onDispose(() => {

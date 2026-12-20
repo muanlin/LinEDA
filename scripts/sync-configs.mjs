@@ -14,7 +14,7 @@ const readOnlyTools = [
   "eda_lib_search", "eda_lib_resolve", "eda_lib_pins", "eda_lib_footprint", "eda_lib_cbb",
   "eda_verify_all", "eda_verify_erc", "eda_verify_netlist", "eda_verify_drc", "eda_quality_audit",
   "eda_client_netlist", "eda_client_drc", "eda_pcb_ratlines", "eda_render_screenshot",
-  "eda_delivery_report", "eda_design_rules", "eda_research", "web_search", "web_fetch",
+  "eda_delivery_report", "eda_design_rules", "eda_circuit_blocks", "eda_research", "web_search", "web_fetch",
   "eda_workflow_stage", "eda_skill_guide", "eda_skill_check"
 ];
 const buildTools = [
@@ -48,10 +48,26 @@ const tools = (maxOutputChars) => plugin("tools", { toolTimeoutMs: 300000, maxOu
 const context = (maxMessages, maxToolOutputChars, maxTotalChars) => plugin("context-basic", {
   maxMessages, maxToolOutputChars, ...(maxTotalChars === undefined ? {} : { maxTotalChars })
 });
+const modelContext = (maxMessages, maxToolOutputChars) => plugin("context-basic", {
+  maxMessages,
+  maxToolOutputChars,
+  maxTotalChars: 85000,
+  recentToolGroups: 3,
+  historicalToolChars: 400,
+  historicalToolArgChars: 360,
+  historicalReasoningChars: 240,
+  historicalBatchSize: 4
+});
 const compaction = (maxContextTokens, thresholdRatio, preserveRecentGroups, maxUncompactedMessages) =>
   plugin("compaction-basic", { maxContextTokens, thresholdRatio, preserveRecentGroups, maxUncompactedMessages });
 const loop = (maxSteps, maxToolCalls, budgetRunwaySteps, workspaceRules) => plugin("agent-loop", {
   maxSteps,
+  initialTools: [
+    "update_plan", "question", "read_file", "eda_workflow_stage", "eda_design_rules", "eda_circuit_blocks",
+    "eda_decision_log", "eda_research", "eda_lib_search", "eda_lib_resolve", "eda_design_plan",
+    "eda_project_build", "eda_project_inspect", "eda_route_design", "eda_verify_all"
+  ],
+  discoveryTool: "eda_tool_search",
   ...(budgetRunwaySteps === undefined ? {} : { budgetRunwaySteps }),
   maxToolCalls,
   ...(workspaceRules === undefined ? {} : { workspaceRules })
@@ -123,7 +139,7 @@ function bailianProfile(profile, isTui, version) {
     storage(), mode(), ...(isTui ? host("approval-tui") : []), policy({ protectedSources: true }),
     tools(16000), plugin("sandbox-local"), ...workspaceTools,
     ...edaTools(pro ? { decisionProfile: "deepseek-v4-pro" } : undefined),
-    context(1000, 16000, 2000000),
+    modelContext(1000, 16000),
     compaction(500000, 0.8, pro ? 3 : 6, 0),
     ...host("task-plan", "trajectory", "hooks", "commands", "loop-guard", ...(isTui ? ["dialog-selector"] : [])),
     sessions, plugin("plugin-manager"), loop(100, 160, pro ? 16 : undefined, false),
@@ -135,8 +151,8 @@ function bailianProfile(profile, isTui, version) {
 const benchmark = [
   plugin("model-manager", { providerId: "deepseek", modelId: "deepseek-flash", thinkingLevel: "low" }),
   storage(".lineda/benchmark-sessions"), mode("allow-all"), policy({ benchmark: true }),
-  tools(14000), plugin("tool-document"), ...["cli", "library", "eprj3", "verify", "manufacture"].map((name) => eda(name)),
-  plugin("tool-web"), eda("workflow"), context(200, 14000), plugin("trajectory"), loop(60, 90)
+  tools(14000), plugin("tool-document"), ...["cli", "library", "eprj3", "verify", "manufacture", "tool-search"].map((name) => eda(name)),
+  plugin("tool-web"), eda("workflow"), modelContext(200, 14000), plugin("trajectory"), loop(60, 90)
 ];
 
 // 只通过显式 --framework-files / --patch 加载，不改七套产品预设。

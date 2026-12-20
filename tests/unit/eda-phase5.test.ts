@@ -324,7 +324,11 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
         name: "eda_pcb_pour",
         rawArguments: JSON.stringify({ projectDir: "demo", net: "GND", layers: [1, 2] })
       });
-      assert.equal(pourRes.ok, true);
+      // 模拟客户端只返回 rebuilt，没有各层填充落盘证据。
+      assert.equal(pourRes.ok, false);
+      assert.equal(pourRes.outcome?.status, "unknown");
+      assert.equal(pourRes.outcome?.retryAdvice, "verify-first");
+      assert.match(pourRes.output, /未取得完整铺铜重建回执/);
       assert.match(pourRes.output, /"rebuilt":\s*true/);
 
       const routeRes = await executor.execute({

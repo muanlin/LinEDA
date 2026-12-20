@@ -13,6 +13,8 @@ import { readdir, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type {
   JlcCliApiDocResult,
+  JlcCliCandidate,
+  JlcCliConfigSnapshot,
   JlcCliDocQueryOptions,
   JlcCliDoctorReport,
   JlcCliFormatValidateProblem,
@@ -24,16 +26,22 @@ import type {
   JlcCliRemoteSession,
   JlcCliServerControlResult,
   JlcCliService,
-  JlcCliSessionInfo
+  JlcCliSessionInfo,
+  JlcCliSetPathResult
 } from "../contracts/eda.ts";
 import { resolveSafeExistingPath } from "lincode/workspace";
 import {
   createNodeCliRunner,
+  discoverJlcCliCandidates,
   ensureCliScratchDir,
   isVersionAtLeast,
   locateJlcCli,
   MIN_JLC_CLI_VERSION,
+  normalizeCliExecutablePath,
   parseCliJsonEnvelope,
+  readSavedCliPath,
+  resolveCliConfigFilePath,
+  saveCliPathConfig,
   type CliProcessRunner
 } from "./locator.ts";
 import { assertNotOfflineDraft } from "../eprj3/project-metadata.ts";
@@ -128,6 +136,7 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
   const autoBootBridge = options.autoBootBridge !== false;
 
   let liveWatchEnabled = options.liveWatch === true;
+  let runtimeCliPathOverride: string | null | undefined;
   let cachedCliPath: string | null | undefined;
   const activeSessions = new Map<string, JlcCliSessionInfo>();
   const destructionPending = new Set<string>();
@@ -151,12 +160,16 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
     if (cachedCliPath !== undefined && cachedCliPath !== null) {
       return cachedCliPath;
     }
-    if (options.cliPath && prefixArgs.length > 0) {
-      cachedCliPath = options.cliPath;
+    const explicitPath =
+      runtimeCliPathOverride !== undefined
+        ? (runtimeCliPathOverride ?? undefined)
+        : options.cliPath;
+    if (explicitPath && prefixArgs.length > 0) {
+      cachedCliPath = explicitPath;
       return cachedCliPath;
     }
     const found = await locateJlcCli({
-      explicitPath: options.cliPath,
+      explicitPath,
       runner
     });
     if (found) {
@@ -175,10 +188,16 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
     const out = await execCli(bin, ["doctor"], { timeoutMs: 30_000 });
     const env = parseCliJsonEnvelope(out.stdout);
     if (!env) {
+      const details = [
+        `exitCode=${out.exitCode}`,
+        out.stderr.trim() ? `stderr=${out.stderr.trim().slice(0, 300)}` : "",
+        out.stdout.trim() ? `stdout=${out.stdout.trim().slice(0, 200)}` : "",
+        out.errorMessage || ""
+      ].filter(Boolean).join(" | ");
       return {
         ok: false,
         connected: false,
-        errorMessage: out.errorMessage || out.stderr || "CLI doctor 未返回合法 JSON 信封"
+        errorMessage: details || "CLI doctor 未返回合法 JSON 信封"
       };
     }
     if (!env.ok || !isRecord(env.value)) {
@@ -279,7 +298,7 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
           minRequiredVersion,
           versionSatisfied: false,
           message:
-            "未检测到嘉立创EDA专业版 CLI（lceda-pro / easyeda-pro）。请安装 >= V4.1.94 客户端，或通过 LCEDA_PRO_CLI 环境变量指定路径。"
+            "未检测到嘉立创EDA专业版 CLI（lceda-pro / easyeda-pro）。请在左下角「设置 → 嘉立创 EDA」中点击「自动探测并配置」或填写实际安装路径（也可设置 LCEDA_PRO_CLI 环境变量，要求客户端 >= V4.1.94）。"
         };
       }
 
@@ -348,11 +367,72 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
       };
     },
 
-    async openHeadlessSession(projectDir?: string): Promise<JlcCliSessionInfo> {
+    async getCliConfig(): Promise<JlcCliConfigSnapshot> {
+      const configFilePath = resolveCliConfigFilePath();
+      const savedPath = readSavedCliPath();
+      const configuredPath =
+        runtimeCliPathOverride !== undefined
+          ? (runtimeCliPathOverride ?? undefined)
+          : (savedPath ?? options.cliPath);
+      const envPath =
+        process.env["LCEDA_PRO_CLI"]?.trim() ||
+        process.env["EASYEDA_PRO_CLI"]?.trim() ||
+        undefined;
+      const effectivePath = (await resolveBin()) ?? undefined;
+      const source: JlcCliConfigSnapshot["source"] = !effectivePath
+        ? "none"
+        : configuredPath && effectivePath === configuredPath
+          ? "configured"
+          : envPath && effectivePath === envPath
+            ? "env"
+            : "detected";
+      return {
+        ...(configuredPath ? { configuredPath } : {}),
+        ...(envPath ? { envPath } : {}),
+        ...(effectivePath ? { effectivePath } : {}),
+        source,
+        configFilePath
+      };
+    },
+
+    async setCliPath(cliPath: string | null): Promise<JlcCliSetPathResult> {
+      const normalized =
+        typeof cliPath === "string" && cliPath.trim() !== ""
+          ? normalizeCliExecutablePath(cliPath)
+          : null;
+      runtimeCliPathOverride = normalized;
+      cachedCliPath = undefined;
+      const saved = saveCliPathConfig(normalized);
+      const report = await service.doctor({ bootIfDisconnected: false });
+      return {
+        ok: report.ok,
+        report,
+        persisted: saved.persisted,
+        configFilePath: saved.configFilePath,
+        ...(saved.warning ? { warning: saved.warning } : {})
+      };
+    },
+
+    async detectCliCandidates(): Promise<readonly JlcCliCandidate[]> {
+      const explicitPath =
+        runtimeCliPathOverride !== undefined
+          ? (runtimeCliPathOverride ?? undefined)
+          : options.cliPath;
+      return discoverJlcCliCandidates({
+        explicitPath,
+        runner
+      });
+    },
+
+    async openHeadlessSession(
+      projectDir?: string,
+      openOpts?: { readonly visible?: boolean }
+    ): Promise<JlcCliSessionInfo> {
       if (drainingSessions) throw new Error("正在释放 CLI 会话，请在清理完成后再打开无头会话");
+      const useVisible = openOpts?.visible === true && projectDir !== undefined && projectDir.trim() !== "";
       const opening = (async () => {
         const { bin } = await ensureReadyCli();
-        const args: string[] = ["open", "--headless", "true"];
+        const args: string[] = useVisible ? ["open"] : ["open", "--headless", "true"];
         let resolvedProjectDir: string | undefined;
         if (projectDir !== undefined && projectDir.trim() !== "") {
           resolvedProjectDir = await resolveEprj3FilePath(options.workspaceRoot, projectDir);
@@ -362,12 +442,14 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
         const out = await execCli(bin, args, { timeoutMs: 60_000 });
         const env = parseCliJsonEnvelope(out.stdout);
         if (!env || !env.ok || !isRecord(env.value) || typeof env.value["sessionId"] !== "string") {
-          throw new Error(`打开无头会话失败: ${env?.error?.message ?? out.errorMessage ?? out.stderr ?? "缺少 sessionId"}`);
+          throw new Error(
+            `${useVisible ? "打开可见构建观战窗口" : "打开无头会话"}失败: ${env?.error?.message ?? out.errorMessage ?? out.stderr ?? "缺少 sessionId"}`
+          );
         }
         const info: JlcCliSessionInfo = {
           sessionId: env.value["sessionId"],
           ...(resolvedProjectDir ? { projectDir: resolvedProjectDir } : {}),
-          headless: true,
+          headless: !useVisible,
           openedAt: Date.now()
         };
         activeSessions.set(info.sessionId, info);

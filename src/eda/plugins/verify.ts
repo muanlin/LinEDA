@@ -105,11 +105,12 @@ export function createEdaVerifyPlugin(): PluginDefinition<EdaVerifyPluginConfig>
         ncPins?: EdaVerifyOptions["ncPins"]
       ): Promise<string> => {
         // 若调用方未重复传 designSpec，自动复用本次会话 eda_project_build 缓存的 DesignSpec（省去数千 Token 且避免重复粘贴出错）
-        const effectiveSpec =
-          designSpec !== undefined ? designSpec : eprj3.getCachedDesignSpec?.(projectDir);
+        const cachedSpec = eprj3.getCachedDesignSpec?.(projectDir);
+        const effectiveSpec = designSpec !== undefined ? designSpec : cachedSpec;
         const report = await verifyService.verifyProject(projectDir, {
           ...(gates ? { gates } : {}),
           ...(effectiveSpec !== undefined ? { designSpec: effectiveSpec } : {}),
+          ...(designSpec !== undefined && cachedSpec ? { baselineDesignSpec: cachedSpec } : {}),
           ...(ncPins !== undefined ? { ncPins } : {}),
           ...(drcRules ? { drcRules } : {})
         });

@@ -35,13 +35,17 @@ import { padGapHint } from "../../src/eda/plugins/library.ts";
 import { passiveSearchKeyword, rankAndFilterLibraryItems } from "../../src/eda/cli/library.ts";
 import { prepareTransactionOps } from "../../src/eda/design/route-readback.ts";
 import { autoPlacePcb, findPlacementRepair } from "../../src/eda/design/auto-place.ts";
-import { autoRoutePcbGeometry } from "../../src/eda/design/auto-route.ts";
+import { autoRoutePcbGeometry, deduplicateRedundantSameNetTracks } from "../../src/eda/design/auto-route.ts";
 import { isRouteTrackCovered, trackSlotConflict, uncoveredRouteSegments, viaSlotConflict } from "../../src/eda/design/route-readback.ts";
 import { parseEngineeringValue } from "../../src/eda/design/spec-validator.ts";
-import { autoWireSchematic } from "../../src/eda/design/auto-wire.ts";
-import { checkTp4056xCharging } from "../../src/eda/design/battery-charging.ts";
+import { autoPlaceSchematic, autoWireSchematic } from "../../src/eda/design/auto-wire.ts";
+import { orderGroupRefsByTopology } from "../../src/eda/design/sch-patterns.ts";
+import { searchCircuitBlocks } from "../../src/eda/design/circuit-blocks.ts";
+import { planPcbDesignators } from "../../src/eda/cli/instantiator.ts";
+import { checkDesignBatteryCharging, checkTp4056xCharging } from "../../src/eda/design/battery-charging.ts";
 import { checkMaterializedDesign, materializeDesignSpec, planDesignSpec, resolveNonOverlappingSchAttrs } from "../../src/eda/design/project-builder.ts";
-import { asPcbMil, pcbPoint } from "../../src/eda/eprj3/units.ts";
+import { asPcbMil, pcbPoint, symbolBoxOnSheet } from "../../src/eda/eprj3/units.ts";
+import { estimateLabelBox } from "../../src/eda/shared/sch-labels.ts";
 import { readEdaSource, searchEdaSources } from "../../src/eda/workflow/research.ts";
 import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
 import { routeAndReviewDesign } from "../../src/eda/workflow/orchestrator.ts";
@@ -167,6 +171,89 @@ function buildBuckTestSpec(): DesignSpec {
 }
 
 describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回归", () => {
+  it("多主控功能组分散使用板面并保持去耦靠近对应供电脚", () => {
+    const pins = [
+      { number: "1", name: "VCC", x: -40, y: 0 },
+      { number: "2", name: "GND", x: 40, y: 0 }
+    ];
+    const spec: DesignSpec = {
+      projectName: "GroupedPlacement",
+      board: { widthMm: 50, heightMm: 35, layers: 2 },
+      components: [1, 2, 3].flatMap((i) => [
+        { ref: `U${i}`, value: "IC", symbol: "IC", footprint: "SOIC8", customPins: pins },
+        { ref: `C${i}`, value: "100nF", symbol: "CAP", footprint: "C0603" }
+      ]),
+      nets: {
+        V1: ["U1.1", "C1.1"], V2: ["U2.1", "C2.1"], V3: ["U3.1", "C3.1"],
+        GND: ["U1.2", "U2.2", "U3.2", "C1.2", "C2.2", "C3.2"]
+      },
+      sch: { place: [], wires: [], autoPlaceGroups: [["U1", "C1"], ["U2", "C2"], ["U3", "C3"]] },
+      pcb: { autoPlace: true, place: [] }
+    };
+    const places = autoPlacePcb(spec).pcb!.place;
+    const byRef = new Map(places.map((p) => [p.ref, p]));
+    const u = [1, 2, 3].map((i) => byRef.get(`U${i}`)!);
+    const span = Math.max(...u.map((p) => p.xMil)) - Math.min(...u.map((p) => p.xMil));
+    assert.ok(span > 800, `主控分区横向跨度应超过 800 mil，实际 ${span}`);
+    for (const i of [1, 2, 3]) {
+      const a = byRef.get(`U${i}`)!;
+      const b = byRef.get(`C${i}`)!;
+      assert.ok(Math.hypot(a.xMil - b.xMil, a.yMil - b.yMil) < 350);
+    }
+  });
+
+  it("分区拉齐避开手摆器件，宽符号按实际外框留白并拦截手摆重叠", () => {
+    const symbolBBox = { minX: -95, minY: -65, maxX: 105, maxY: 75 };
+    const components = ["U1", "U2", "U3"].map((ref) => ({
+      ref, value: "module", symbol: "HDR2", footprint: "HDR2", symbolBBox
+    }));
+    const fixed = { ref: "U3", x: 610, y: 670 };
+    const spec: DesignSpec = {
+      projectName: "WideSymbols", board: { widthMm: 40, heightMm: 25 }, components,
+      nets: { VCC: components.map((c) => c.ref + ".1"), GND: components.map((c) => c.ref + ".2") },
+      sch: { place: [fixed], autoPlaceGroups: [["U1"], ["U2"]], groupTitles: ["前级", "后级"], wires: [] }
+    };
+    const placed = autoPlaceSchematic(spec);
+    assert.deepEqual(placed.sch.place[0], fixed);
+    assert.equal(placed.sch.groups?.length, 2);
+    const body = symbolBoxOnSheet(symbolBBox, fixed);
+    for (const g of placed.sch.groups ?? []) {
+      assert.ok(g.x + g.width <= body.minX || g.x >= body.maxX || g.y + g.height <= body.minY || g.y >= body.maxY);
+    }
+    const report = planDesignSpec({ ...spec, sch: { wires: [], place: [
+      fixed, { ref: "U1", x: 470, y: 670 }, { ref: "U2", x: 270, y: 350 }
+    ] } });
+    assert.ok(report.errors.some((e) => e.code === "PRE008" && e.message.includes("符号外框重叠")));
+    assert.deepEqual(symbolBoxOnSheet(symbolBBox, { x: 0, y: 0, rotation: 90, isMirror: true }),
+      { minX: -75, minY: -105, maxX: 65, maxY: 95 });
+  });
+
+  it("中文与旋转文字占位用于避让，重排后保持稳定", () => {
+    const label = { pageName: "P1", designator: "U1", key: "Name" as const, value: "信号调理", x: 100, y: 200, align: "LEFT_MIDDLE" };
+    const obstacles = new Map([["P1", [{ minX: 129, minY: 198, maxX: 134, maxY: 202 }]]]);
+    const placed = resolveNonOverlappingSchAttrs([label], obstacles);
+    assert.notDeepEqual(placed[0], label);
+    assert.deepEqual(resolveNonOverlappingSchAttrs(placed, obstacles), placed);
+    assert.deepEqual(estimateLabelBox(100, 200, label.value, "LEFT_BOTTOM", 90),
+      { minX: 90, minY: 200, maxX: 100, maxY: 240 });
+  });
+
+  it("跨组共用供电时，两组去耦电容各自靠近所属 IC", () => {
+    const ic = buildBuckTestSpec().components.find((c) => c.ref === "U1")!;
+    const spec: DesignSpec = {
+      projectName: "SharedSupply", board: { widthMm: 46, heightMm: 32, layers: 2 },
+      components: [ic, { ...ic, ref: "U2" }, ...["C1", "C2"].map((ref) =>
+        ({ ref, value: "100nF", symbol: "CAP", footprint: "C0603" }))],
+      nets: { VIN: ["U1.3", "U2.3", "C1.1", "C2.1"], GND: ["U1.1", "U2.1", "C1.2", "C2.2"] },
+      sch: { place: [], wires: [], autoPlaceGroups: [["U1", "C1"], ["U2", "C2"]] },
+      pcb: { autoPlace: true, place: [{ ref: "U1", xMil: 350, yMil: 500 }, { ref: "U2", xMil: 1400, yMil: 500 }] }
+    };
+    const placed = autoPlacePcb(spec).pcb!.place;
+    for (const [ref, x] of [["C1", 350], ["C2", 1400]] as const) {
+      const cap = placed.find((p) => p.ref === ref)!;
+      assert.ok(Math.hypot(cap.xMil - x, cap.yMil - 500) < 300);
+    }
+  });
   it("97d9 铺铜越界、空填充和未保存的填充证据分别判定", () => {
     const box = { minX: 0, minY: 0, maxX: 1968.5, maxY: 1377.95 };
     const inspect = (top: number, fill?: unknown[]) => {
@@ -319,6 +406,8 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
     const input = { ...spec, pcb: { autoPlace: { trialRoute: true, clearanceMil: 24, routeClearanceMil: 8, trackRules } } };
     const trials = planDesignSpec(input).placementTrials ?? [];
     assert.equal(trials.filter((item) => item.selected).length, 1);
+    assert.ok(trials.some((t) => t.angleOffset === 90));
+    assert.ok(trials.some((t) => t.selected && t.vias < 6 && t.lengthMil < 5991 && !t.drcErrors.length && !t.unroutedNets.length));
     assert.ok(trials.length <= 3 && trials.every((item) => item.gapMil >= 24 && item.lengthMil > 0));
     const layout = materializeDesignSpec(input);
     assert.deepEqual(typeof layout.pcb?.autoPlace === "object" && layout.pcb.autoPlace.trackRules, trackRules);
@@ -367,6 +456,33 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
     assert.equal(findPlacementRepair(board, spec, ["X31"], ["SENSE_A"], {}), undefined);
     assert.equal(findPlacementRepair({ ...board, components: parts.map((c) => ({ ...c, locked: true })) },
       spec, ["R72"], ["SENSE_A"], {}), undefined);
+  });
+
+  it("充电器 PROG 电阻决定估算电流，电芯额定上限另列", () => {
+    const spec = buildBuckTestSpec();
+    const charging = checkDesignBatteryCharging({
+      ...spec,
+      batteryCharging: { chargerRef: "U2", cellMaxChargeVoltage: 4.2, cellMaxChargeCurrentMa: 500, usbInputLimitMa: 500 },
+      components: [
+        { ref: "U2", symbol: "TP4056X", value: "TP4056X-42-ESOP8", lcsc: "C2763448", footprint: "ESOP8" },
+        { ref: "R_PROG", symbol: "RES", value: "3.9k", footprint: "R0603" }
+      ],
+      nets: { GND: ["U2.3", "R_PROG.2"], PROG: ["U2.2", "R_PROG.1"] }
+    });
+    assert.deepEqual(charging.issues, []);
+    assert.equal(charging.estimate?.formulaCurrentMa, 282);
+    assert.equal(charging.estimate?.cellMaxChargeCurrentMa, 500);
+  });
+
+  it("客户端省略焊盘中心微段时只去除同层同网冗余铜线，保留真实接入线", () => {
+    const board = { pcbName: "PCB", relPath: "PCB.epcb2", hasBottomLayerComponents: false,
+      warnings: [], components: atY(100), tracks: [], vias: [] };
+    const stub = { net: "VBUS", layerId: 1 as const, widthMil: 8, startX: 47.9, startY: 100, endX: 48, endY: 100 };
+    assert.deepEqual(prepareRouteTracks(board, [stub], []), []);
+    for (const t of [{ ...stub, layerId: 2 as const }, { ...stub, net: "ALT" },
+      { ...stub, startX: 42.9, endX: 43 }, { ...stub, widthMil: 12 }]) {
+      assert.deepEqual(prepareRouteTracks(board, [t], []), [t]);
+    }
   });
 
   it("铜边间隙与焊盘包围盒擦边不能用来删掉原计划接入线", () => {
@@ -622,11 +738,11 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
     const plan = route(round);
     assert.ok(plan.ok);
     const slants = plan.tracks.filter((t) => t.startX !== t.endX && t.startY !== t.endY);
-    assert.deepEqual(slants.map((t) => t.net).sort(), ["CC", "VIN"]);
+    assert.deepEqual([...new Set(slants.map((t) => t.net))].sort(), ["CC", "VIN"]);
     assert.ok(plan.tracks.every((t) => t.widthMil >= (t.net === "VIN" ? 12 : 8) && !trackSlotConflict(t, [round])));
     assert.ok(plan.vias.every((v) => !viaSlotConflict(v, [round])));
-    const vin = slants.find((t) => t.net === "VIN")!;
-    assert.ok(trackSlotConflict(vin, [square]));
+    const vin = slants.find((t) => t.net === "VIN" && trackSlotConflict(t, [square]))!;
+    assert.ok(vin, "VIN 应存在沿圆孔切向出线的 45° 斜线段");
     assert.ok(trackSlotConflict({ ...vin, widthMil: 16 }, [round]));
     assert.deepEqual(route(square).unroutedNets, ["VIN"]);
     assert.deepEqual(route(round, 16).unroutedNets, ["VIN"]);
@@ -870,6 +986,11 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
       assert.match(checkTp4056xCharging("U1", ["TP4056X-435-ESOP8"], "C3294513", charging, 3000) ?? "", /4\.35.*4\.20/);
       assert.match(checkTp4056xCharging("U1", ["TP4056X-42-ESOP8"], "C2763448", charging, 2000) ?? "", /550 mA/);
       assert.equal(checkTp4056xCharging("U1", ["TP4056X-42-ESOP8"], "C2763448", charging, 3000), undefined);
+      const withNc = spec.components.map((c) => c.ref === "U1" && c.customPins
+        ? { ...c, customPins: c.customPins.map((p) => p.number === "1" ? { ...p, name: "NC" } : p) }
+        : c);
+      assert.ok(engine.planDesign({ ...spec, components: withNc, batteryCharging: charging }).errors.some(
+        (issue) => issue.code === "PRE011" && issue.pin === "1" && issue.message.includes("NC")));
       const withoutFeedback = Object.fromEntries(Object.entries(spec.nets).map(([net, pins]) => [net,
         pins.filter((pin) => pin !== "U1.2")
       ]));
@@ -1062,19 +1183,23 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
       mfg.assertScriptAllowed?.(join(workDir, "buck-route"));
       assert.equal(applied, 1);
       // 保存与 DRC 成功仍不能掩盖未连飞线或不可用的查询。
-      for (const remaining of [undefined, 3, 0]) {
+      for (const { remaining, filled } of [{ remaining: undefined, filled: true }, { remaining: 3, filled: true },
+        { remaining: 0, filled: true }, { remaining: 0, filled: false }]) {
         const review = await routeAndReviewDesign({ ...engine, queryGeometry: async () => readback }, {
           ...mfg,
           managePcbRules: async () => ({ action: "configure", ok: true, summary: {}, message: "ok" }),
           runClientAutoRoute: async () => ({ ...verified, ok: true }),
+          createAndRebuildPour: async (_dir, req) => ({ ok: filled, net: req.net,
+            layers: req.layers, rebuilt: true, message: filled ? "ok" : "填充未确认" }),
           runClientPcbDrc: async () => ({ ok: true, errorCount: 0, warningCount: 0, violations: [] }),
           queryClientRatlines: async () => {
             if (remaining === undefined) throw new Error("offline");
-            return { ok: true, total: remaining, hasMore: false, items: [], unroutedNets: remaining ? ["CLK"] : [], message: "ok" };
+            return { ok: true, total: remaining, hasMore: false, items: [], unroutedNets: remaining > 0 ? ["CLK"] : [], message: "ok" };
           }
         }, "buck-route", []);
-        assert.equal(review.ok, remaining === 0);
-        if (remaining) assert.match(review.next ?? "", /net="CLK"/);
+        assert.equal(review.ok, filled && remaining === 0);
+        if (remaining === 3) assert.match(review.next ?? "", /net="CLK"/);
+        if (!filled) assert.match(review.next ?? "", /铺铜未确认/);
       }
       const noChange = autoRoutePcbGeometry(readback.pcbs[0]!);
       assert.equal(noChange.tracks.length, 0);
@@ -1341,7 +1466,7 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
         name: "eda_design_plan",
         rawArguments: JSON.stringify({ design: shortedSpec })
       });
-      assert.equal(failedPlan.ok, true, failedPlan.output);
+      assert.equal(failedPlan.ok, false, failedPlan.output);
       const failedPlanObj = JSON.parse(failedPlan.output) as Record<string, unknown>;
       assert.equal(failedPlanObj["ok"], false);
       assert.equal(failedPlanObj["resolvedPins"], undefined, "失败时默认也应省略全量几何");
@@ -1367,7 +1492,7 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
           planOnly: true
         })
       });
-      assert.equal(failedBuild.ok, true, failedBuild.output);
+      assert.equal(failedBuild.ok, false, failedBuild.output);
       const failedBuildObj = JSON.parse(failedBuild.output) as { plan?: Record<string, unknown> };
       assert.equal(failedBuildObj.plan?.["ok"], false);
       assert.equal(failedBuildObj.plan?.["resolvedPins"], undefined, "构建预检失败时默认也应省略全量几何");
@@ -2723,6 +2848,12 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
     assert.equal(polished.after.viaCount, 0, "无障碍 L2 过孔桥应被消除，过孔归零");
     assert.equal(polished.after.trackCount, 1, "共线碎段合并并消孔后应合并为单条 L1 直线");
     assert.equal(polished.after.drcErrors, 0);
+    assert.deepEqual(polished.operations[0], { op: "delete_net_routing", nets: ["SIG1"] });
+    const other = { ...pcb.tracks[0]!, recordId: "untouched", netName: "OTHER", layerId: 15, locked: true };
+    const scoped = planPolishTracks({ ...pcb, tracks: [...pcb.tracks, other] });
+    assert.deepEqual(scoped.operations, polished.operations);
+    const protectedBoard = { ...pcb, vias: pcb.vias.map((v) => ({ ...v, locked: true })) };
+    assert.deepEqual(planPolishTracks(protectedBoard).operations, []);
 
     // 2) 验证 polishSchematicLabelsInPlace 在离线工程上可正常执行且不触碰 PCB 文件
     const workDir = await mkdtemp(join(tmpdir(), "lineda-sch-polish-"));
@@ -2732,6 +2863,213 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
       assert.equal(built.ok, true);
       const res = await polishSchematicLabelsInPlace(workDir, "sch-polish-demo");
       assert.equal(res.ok, true);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("deduplicateRedundantSameNetTracks 剔除同网同层被包含/近距重复走线与零长残段，保留独立并行线与异网线", () => {
+    const segs = [
+      // 主干宽线 VLOAD (100, 100) -> (100, 300), width 16
+      { net: "VLOAD", layerId: 1, startX: 100, startY: 100, endX: 100, endY: 300, widthMil: 16 },
+      // 被主干完全覆盖的重复同网窄线 (100.5, 140) -> (100.5, 260), width 12（如 U3.10 引脚处重影走线）
+      { net: "VLOAD", layerId: 1, startX: 100.5, startY: 140, endX: 100.5, endY: 260, widthMil: 12 },
+      // 零长退化段
+      { net: "VLOAD", layerId: 1, startX: 100, startY: 100, endX: 100, endY: 100, widthMil: 12 },
+      // 45° 斜线主干及其近距重影
+      { net: "SIG", layerId: 1, startX: 200, startY: 200, endX: 260, endY: 260, widthMil: 10 },
+      { net: "SIG", layerId: 1, startX: 210, startY: 210.4, endX: 250, endY: 250.4, widthMil: 10 },
+      // 同网但距离 > 容差的独立并行分支（必须保留）
+      { net: "VLOAD", layerId: 1, startX: 130, startY: 100, endX: 130, endY: 300, widthMil: 12 },
+      // 异网平行线（必须保留）
+      { net: "OUT", layerId: 1, startX: 101, startY: 140, endX: 101, endY: 260, widthMil: 10 },
+      // 同网异层（必须保留）
+      { net: "VLOAD", layerId: 2, startX: 100, startY: 140, endX: 100, endY: 260, widthMil: 12 }
+    ] as const;
+    const deduped = deduplicateRedundantSameNetTracks(segs);
+    assert.equal(deduped.length, 5, `应剔除 3 条冗余/零长段并保留 5 条有效段，实际=${deduped.length}`);
+    assert.ok(deduped.some((s) => s.net === "VLOAD" && s.layerId === 1 && s.startX === 100 && s.widthMil === 16));
+    assert.ok(deduped.some((s) => s.net === "VLOAD" && s.layerId === 1 && s.startX === 130));
+    assert.ok(deduped.some((s) => s.net === "SIG" && s.startX === 200 && s.endX === 260));
+    assert.ok(deduped.some((s) => s.net === "OUT"));
+    assert.ok(deduped.some((s) => s.net === "VLOAD" && s.layerId === 2));
+  });
+
+  it("PMARS/Sugiyama 拓扑排序与三档密度：6 分区 36 器件原理图锚点居前且紧凑落入单页 P1", () => {
+    const icPins = (count: number) => {
+      const half = Math.ceil(count / 2);
+      const pins: { number: string; name: string; x: number; y: number; side: "left" | "right" }[] = [];
+      for (let i = 0; i < count; i += 1) {
+        const isLeft = i < half;
+        const idx = isLeft ? i : i - half;
+        pins.push({
+          number: String(i + 1),
+          name: `P${i + 1}`,
+          x: isLeft ? -30 : 30,
+          y: (half / 2 - idx) * 10,
+          side: isLeft ? "left" : "right"
+        });
+      }
+      return pins;
+    };
+    const mosPins = [
+      { number: "1", name: "G", x: -20, y: 0, side: "left" as const },
+      { number: "2", name: "D", x: 20, y: 10, side: "right" as const },
+      { number: "3", name: "S", x: 20, y: -10, side: "right" as const }
+    ];
+    const components: DesignSpec["components"][number][] = [
+      { ref: "J1", value: "USB-C", symbol: "USB_C_6P", footprint: "USB-C" },
+      { ref: "R1", value: "5.1k", symbol: "RES", footprint: "R0603" },
+      { ref: "R2", value: "5.1k", symbol: "RES", footprint: "R0603" },
+      { ref: "C1", value: "10uF", symbol: "CAP", footprint: "C0603" },
+      { ref: "U1", value: "CHG_IC", symbol: "IC8", footprint: "SOIC8", customPins: icPins(5) },
+      { ref: "R3", value: "3.9k", symbol: "RES", footprint: "R0603" },
+      { ref: "R4", value: "1k", symbol: "RES", footprint: "R0603" },
+      { ref: "LED1", value: "RED", symbol: "LED", footprint: "LED0603" },
+      { ref: "C2", value: "10uF", symbol: "CAP", footprint: "C0603" },
+      { ref: "J2", value: "PH-2P", symbol: "HDR2", footprint: "PH-2P" },
+      { ref: "U2", value: "PROT_IC", symbol: "IC6", footprint: "SOT23-6", customPins: icPins(4) },
+      { ref: "Q1", value: "DUAL_MOS", symbol: "MOS", footprint: "TSSOP8", customPins: mosPins },
+      { ref: "R5", value: "100R", symbol: "RES", footprint: "R0603" },
+      { ref: "R6", value: "1k", symbol: "RES", footprint: "R0603" },
+      { ref: "C3", value: "100nF", symbol: "CAP", footprint: "C0603" },
+      { ref: "Q2", value: "PMOS", symbol: "PMOS", footprint: "SOT23", customPins: mosPins },
+      { ref: "R7", value: "10k", symbol: "RES", footprint: "R0603" },
+      { ref: "R8", value: "1M", symbol: "RES", footprint: "R0603" },
+      { ref: "C4", value: "10uF", symbol: "CAP", footprint: "C0603" },
+      { ref: "U3", value: "CORE_IC", symbol: "IC14", footprint: "SOIC14", customPins: icPins(9) },
+      { ref: "R9", value: "10k", symbol: "RES", footprint: "R0603" },
+      { ref: "R10", value: "470k", symbol: "RES", footprint: "R0603" },
+      { ref: "R11", value: "100k", symbol: "RES", footprint: "R0603" },
+      { ref: "C5", value: "10uF", symbol: "CAP", footprint: "C0603" },
+      { ref: "C6", value: "100nF", symbol: "CAP", footprint: "C0603" },
+      { ref: "C7", value: "10uF", symbol: "CAP", footprint: "C0603" },
+      { ref: "R12", value: "10k", symbol: "RES", footprint: "R0603" },
+      { ref: "R13", value: "47k", symbol: "RES", footprint: "R0603" },
+      { ref: "C8", value: "10nF", symbol: "CAP", footprint: "C0603" },
+      { ref: "C9", value: "100nF", symbol: "CAP", footprint: "C0603" },
+      { ref: "Q3", value: "NMOS", symbol: "NMOS", footprint: "SOT23", customPins: mosPins },
+      { ref: "R14", value: "180R", symbol: "RES", footprint: "R0603" },
+      { ref: "R15", value: "180R", symbol: "RES", footprint: "R0603" },
+      { ref: "LED2", value: "RED", symbol: "LED", footprint: "LED0603" },
+      { ref: "LED3", value: "RED", symbol: "LED", footprint: "LED0603" },
+      { ref: "C10", value: "100nF", symbol: "CAP", footprint: "C0603" }
+    ];
+    const spec: DesignSpec = {
+      projectName: "SixGroup36PartSinglePage",
+      board: { widthMm: 50, heightMm: 35, layers: 2 },
+      components,
+      nets: {
+        VBUS: ["J1.1", "C1.1", "U1.1", "R4.1", "R7.1"],
+        CC1: ["J1.2", "R1.1"],
+        CC2: ["J1.3", "R2.1"],
+        PROG: ["U1.2", "R3.1"],
+        CHRG: ["U1.3", "LED1.2"],
+        LED1_A: ["R4.2", "LED1.1"],
+        VBAT: ["U1.4", "J2.1", "C2.1", "R5.1", "Q2.1"],
+        VLOAD: ["Q2.2", "C4.1", "U3.1", "R9.1", "R12.1", "R14.1", "R15.1", "C9.1", "C10.1"],
+        GATE: ["R7.2", "R8.1", "Q2.3"],
+        PROT_VDD: ["R5.2", "U2.1", "C3.1"],
+        PROT_CS: ["R6.1", "U2.2"],
+        PROT_G: ["U2.3", "Q1.1"],
+        N_T1: ["U3.2", "R9.2", "R10.1"],
+        N_TH1: ["U3.3", "R10.2", "C5.1"],
+        N_ENV: ["U3.4", "R11.1"],
+        N_ENV_F: ["R11.2", "C7.1", "U3.5"],
+        N_T2: ["U3.6", "R12.2", "R13.1"],
+        N_TH2: ["U3.7", "R13.2", "C8.1"],
+        N_PWM: ["U3.8", "Q3.1"],
+        N_LED2: ["R14.2", "LED2.1"],
+        N_LED3: ["R15.2", "LED3.1"],
+        N_LEDK: ["LED2.2", "LED3.2", "Q3.2"],
+        GND: [
+          "J1.4", "J1.5", "J1.6", "R1.2", "R2.2", "C1.2", "U1.5", "R3.2", "C2.2", "J2.2",
+          "U2.4", "Q1.2", "Q1.3", "R6.2", "C3.2", "R8.2", "C4.2", "U3.9", "C5.2",
+          "C6.1", "C6.2", "C7.2", "C8.2", "C9.2", "Q3.3", "C10.2"
+        ]
+      },
+      sch: {
+        autoWire: true,
+        place: [],
+        wires: [],
+        autoPlaceGroups: [
+          ["R1", "C1", "J1", "R2", "U1", "R3"],
+          ["R4", "LED1", "C2", "J2", "U2", "Q1", "R5", "R6", "C3"],
+          ["R7", "R8", "C4", "Q2"],
+          ["C5", "R9", "U3", "R10", "R11", "C6", "C7"],
+          ["R12", "R13", "C8", "C9"],
+          ["R14", "LED2", "Q3", "R15", "LED3", "C10"]
+        ],
+        groupTitles: ["输入与充电", "电池保护", "电源切换", "主控定时", "高频振荡", "输出驱动"]
+      }
+    };
+
+    // 1) 验证拓扑排序按锚点分簇：J1(锚点0) → 信号电阻 R1/R2 → 去耦电容 C1 → U1(锚点1) → U1 外围电阻 R3
+    const ordered0 = orderGroupRefsByTopology(spec.sch.autoPlaceGroups![0]!, spec, new Set(["VBUS", "GND"]));
+    assert.equal(ordered0[0], "J1", "输入连接器 J1 应排在同组最左侧");
+    assert.ok(ordered0.indexOf("R1") < ordered0.indexOf("C1"), "信号下拉电阻 R1 应排在同簇去耦电容 C1 之前");
+    assert.ok(ordered0.indexOf("U1") < ordered0.indexOf("R3"), "核心 IC U1 应排在其外围电阻 R3 之前");
+
+    // 2) 验证三档密度自适应把 6 分区 36 器件完整排入单页 P1 且不侵入标题栏
+    const placed = autoPlaceSchematic(spec);
+    const sheets = [...new Set(placed.sch.place.map((p) => p.sheet ?? "P1"))];
+    assert.deepEqual(sheets, ["P1"], `6 分区 36 器件应紧凑排入单页 P1，实际 sheets=${JSON.stringify(sheets)}`);
+    assert.equal(placed.sch.groups?.length, 6);
+    for (const g of placed.sch.groups ?? []) {
+      assert.ok(g.x >= 15 && g.y >= 15, `分区 ${g.title} 不应越出图框左下界`);
+      assert.ok(g.x + g.width <= 1140 && g.y + g.height <= 800, `分区 ${g.title} 不应越出 A4 图框右上界`);
+    }
+  });
+
+  it("searchCircuitBlocks 提供通用可复用子电路模块检索", () => {
+    const all = searchCircuitBlocks();
+    assert.ok(all.length >= 6, `应内置至少 6 个通用标准子电路模块，实际=${all.length}`);
+    const usbBlocks = searchCircuitBlocks("USB-C");
+    assert.ok(usbBlocks.some((b) => b.id === "usb-c-power-sink"));
+    const ledBlocks = searchCircuitBlocks("MOSFET LED", "output");
+    assert.ok(ledBlocks.some((b) => b.id === "lowside-mosfet-led-array"));
+    const batteryBlocks = searchCircuitBlocks(undefined, "battery");
+    assert.ok(batteryBlocks.length >= 2);
+  });
+
+  it("planPcbDesignators 在零重叠搜索全部被占满时启用最小代价就近回退，绝不残留原点 (0,0) 堆积", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "lineda-silk-fallback-"));
+    try {
+      const engine = createEprj3EngineService(workDir);
+      // 极小 8mm × 8mm 板上紧密摆放 4 颗器件，制造全区域焊盘/实体密集覆盖，迫使触发回退路径
+      const denseSpec: DesignSpec = {
+        projectName: "SilkFallbackTest",
+        board: { widthMm: 8, heightMm: 8, layers: 2 },
+        components: [
+          { ref: "R1", value: "10k", symbol: "RES", footprint: "R0805" },
+          { ref: "R2", value: "10k", symbol: "RES", footprint: "R0805" },
+          { ref: "R3", value: "10k", symbol: "RES", footprint: "R0805" },
+          { ref: "R4", value: "10k", symbol: "RES", footprint: "R0805" }
+        ],
+        nets: {
+          VCC: ["R1.1", "R2.1", "R3.1", "R4.1"],
+          GND: ["R1.2", "R2.2", "R3.2", "R4.2"]
+        },
+        sch: { autoWire: true, place: [], wires: [], autoPlaceGroups: [["R1", "R2", "R3", "R4"]] },
+        pcb: {
+          place: [
+            { ref: "R1", xMil: 120, yMil: 120, angle: 0, layer: "top" },
+            { ref: "R2", xMil: 210, yMil: 120, angle: 0, layer: "top" },
+            { ref: "R3", xMil: 120, yMil: 200, angle: 0, layer: "top" },
+            { ref: "R4", xMil: 210, yMil: 200, angle: 0, layer: "top" }
+          ]
+        }
+      };
+      const built = await engine.buildDesign(denseSpec, { projectDir: "silk-fallback", mode: "offline" });
+      assert.equal(built.ok, true);
+      const loaded = await loadEprj3Project(workDir, "silk-fallback");
+      const labels = planPcbDesignators(loaded, denseSpec);
+      assert.equal(labels.length, 4, `全部 4 颗器件都应获得就近丝印坐标，不得遗漏归零，实际=${labels.length}`);
+      for (const lbl of labels) {
+        const x = Number(lbl.body["x"] ?? 0);
+        const y = Number(lbl.body["y"] ?? 0);
+        assert.ok(x > 10 && y > 10, `丝印不应停留在板角原点 (0,0)，实际=(${x}, ${y})`);
+      }
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

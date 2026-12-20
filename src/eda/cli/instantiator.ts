@@ -27,12 +27,15 @@ import {
   type WrittenSkeletonInfo
 } from "../design/project-builder.ts";
 import { computeLocalFootprintBox } from "../design/auto-place.ts";
+import { autoRoutePcbGeometry } from "../design/auto-route.ts";
+import { isGroundNet } from "../shared/pcb-geometry.ts";
 import { extractProjectGeometry } from "../eprj3/geometry.ts";
 import { resolveSymbolPins } from "../design/presets.ts";
 import { appendRecordsToDocument } from "../eprj3/log-codec.ts";
 import { buildAttrIndex, getAttrString, loadEprj3Project, type LoadedEprj3Project } from "../eprj3/project-loader.ts";
 import { publishEprj3Build } from "../eprj3/project-write.ts";
-import { computeBBox, roundCoord, sheetPoint, symbolPinToSheet } from "../eprj3/units.ts";
+import { computeBBox, roundCoord, sheetPoint, symbolBoxOnSheet, symbolPinToSheet } from "../eprj3/units.ts";
+import { chooseNetLabelAlign, estimateLabelBox, groupLabelObstacles, simplifySheetWires } from "../shared/sch-labels.ts";
 
 /** 仅在新建工程的顶层重排可见位号。位置使用板坐标，不能跟随封装一起倒转。 */
 export function planPcbDesignators(project: LoadedEprj3Project, spec: DesignSpec) {
@@ -46,11 +49,27 @@ export function planPcbDesignators(project: LoadedEprj3Project, spec: DesignSpec
     const part = spec.components.find((p) => p.ref === c.designator);
     if (part?.footprintBBox || part?.customPads?.length) {
       const box = computeLocalFootprintBox(part, part.customPads ?? [], c.angle, c.layerId, false);
-      bodies.set(c.recordId, { minX: c.origin.x + box.minX, maxX: c.origin.x + box.maxX,
-        minY: c.origin.y + box.minY, maxY: c.origin.y + box.maxY });
+      const padBox: BoundingBox2D = {
+        minX: c.origin.x + box.minX,
+        maxX: c.origin.x + box.maxX,
+        minY: c.origin.y + box.minY,
+        maxY: c.origin.y + box.maxY
+      };
+      bodies.set(
+        c.recordId,
+        c.bbox
+          ? {
+              minX: Math.min(padBox.minX, c.bbox.minX),
+              minY: Math.min(padBox.minY, c.bbox.minY),
+              maxX: Math.max(padBox.maxX, c.bbox.maxX),
+              maxY: Math.max(padBox.maxY, c.bbox.maxY)
+            }
+          : padBox
+      );
     } else if (c.bbox) bodies.set(c.recordId, c.bbox);
   }
   const occupied: BoundingBox2D[] = [...bodies.values(), ...(board.slots ?? []).map((s) => s.bbox)];
+  const padViaOccupied: BoundingBox2D[] = [];
   // 把全部顶层焊盘与过孔扩张框纳入避让区，杜绝丝印压焊盘/压过孔
   for (const c of board.components) {
     if (c.isBottomLayer) continue;
@@ -58,23 +77,43 @@ export function planPcbDesignators(project: LoadedEprj3Project, spec: DesignSpec
       if (pad.layerId !== 1 && pad.layerId !== 11 && pad.layerId !== 12) continue;
       const hw = pad.width / 2 + 6;
       const hh = pad.height / 2 + 6;
-      occupied.push({
+      const box = {
         minX: pad.pcbAt.x - hw,
         minY: pad.pcbAt.y - hh,
         maxX: pad.pcbAt.x + hw,
         maxY: pad.pcbAt.y + hh
-      });
+      };
+      occupied.push(box);
+      padViaOccupied.push(box);
     }
   }
-  for (const v of board.vias) {
-    const r = v.viaDiameter / 2 + 5;
-    occupied.push({
-      minX: v.center.x - r,
-      minY: v.center.y - r,
-      maxX: v.center.x + r,
-      maxY: v.center.y + r
-    });
+  // 新建板的位号先于走线落盘。按导入后的实际封装试布，提前为过孔留白。
+  const rules = spec.pcb?.autoPlace;
+  const planned = typeof rules === "object" && rules.trialRoute && !board.tracks.length && !board.vias.length
+    ? autoRoutePcbGeometry(board, {
+        clearanceMil: rules.routeClearanceMil,
+        netTrackWidthsMil: Object.fromEntries((rules.trackRules ?? []).flatMap((rule) =>
+          rule.nets.map((net) => [net, { minMil: rule.minMil, defaultMil: rule.defaultMil }]))),
+        gndPlanePourPlanned: !board.hasPours && new Set(board.components.flatMap((c) =>
+          c.pads.flatMap((p) => p.netName && isGroundNet(p.netName) ? [p.netName] : []))).size === 1
+      }).vias : [];
+  for (const v of [...board.vias, ...planned]) {
+    const r = ("viaDiameter" in v ? v.viaDiameter : v.diameterMil) / 2 + 5;
+    const center = "center" in v ? v.center : { x: v.xMil, y: v.yMil };
+    const box = {
+      minX: center.x - r,
+      minY: center.y - r,
+      maxX: center.x + r,
+      maxY: center.y + r
+    };
+    occupied.push(box);
+    padViaOccupied.push(box);
   }
+  const boxOverlapArea = (a: BoundingBox2D, b: BoundingBox2D): number => {
+    const ox = Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX);
+    const oy = Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY);
+    return ox > 0 && oy > 0 ? ox * oy : 0;
+  };
   const edits = [];
   const attrs = pcb.mainDoc.activeList.filter((r) => r.type === "ATTR" && r.body["key"] === "Designator" &&
     r.body["layerId"] === 3 && r.body["valueVisible"] === true);
@@ -87,12 +126,13 @@ export function planPcbDesignators(project: LoadedEprj3Project, spec: DesignSpec
     const cx = (box.minX + box.maxX) / 2, cy = (box.minY + box.maxY) / 2;
     const nearLeft = box.minX - edge.minX < 90;
     const nearRight = edge.maxX - box.maxX < 90;
-    search: for (const h of [38, 32, 26, 22]) {
+    let placed = false;
+    search: for (const h of [32, 26, 22]) {
       for (const angle of [0, 90] as const) {
         const textLen = Math.ceil(String(body["value"]).length * h * 0.85);
         const w = angle === 0 ? textLen : h;
         const bh = angle === 0 ? h : textLen;
-        for (const offset of [0, -20, 20, -40, 40, -65, 65, -95, 95, -130, 130]) {
+        for (const offset of [0, -20, 20, -40, 40, -65, 65]) {
           const candidates: readonly (readonly [number, number])[] = nearLeft
             ? [
                 [box.maxX + 10, cy - bh / 2 + offset],
@@ -118,11 +158,56 @@ export function planPcbDesignators(project: LoadedEprj3Project, spec: DesignSpec
                 x + w > edge.maxX - edgeMargin || y + bh > edge.maxY - edgeMargin ||
                 occupied.some((o) => x < o.maxX + 6 && x + w > o.minX - 6 && y < o.maxY + 6 && y + bh > o.minY - 6)) continue;
             occupied.push({ minX: x, minY: y, maxX: x + w, maxY: y + bh });
-            edits.push({ type: "ATTR", id, body: { ...body, x: roundCoord(x, 2), y: roundCoord(y, 2),
+            edits.push({ type: "ATTR", id, body: { ...body, x: roundCoord(angle === 90 ? x + h : x, 2), y: roundCoord(y, 2),
               origin: "LEFT_BOTTOM", angle, fontSize: h } });
+            placed = true;
             break search;
           }
         }
+      }
+    }
+    // 兜底：若局部极度拥挤未能找到零碰撞空位，仍在器件紧邻区域按最小冲突代价落位，绝不遗留在板角 (0, 0) 堆叠
+    if (!placed) {
+      const h = 22;
+      let best: { x: number; y: number; angle: 0 | 90; w: number; bh: number; cost: number } | undefined;
+      for (const angle of [0, 90] as const) {
+        const textLen = Math.ceil(String(body["value"]).length * h * 0.85);
+        const w = angle === 0 ? textLen : h;
+        const bh = angle === 0 ? h : textLen;
+        for (const offset of [0, -25, 25, -55, 55, -90, 90]) {
+          const pts: readonly (readonly [number, number])[] = [
+            [cx - w / 2 + offset, box.maxY + 8],
+            [cx - w / 2 + offset, box.minY - bh - 8],
+            [box.maxX + 8, cy - bh / 2 + offset],
+            [box.minX - w - 8, cy - bh / 2 + offset]
+          ];
+          for (const [rawX, rawY] of pts) {
+            const x = Math.max(edge.minX + edgeMargin, Math.min(edge.maxX - edgeMargin - w, rawX));
+            const y = Math.max(edge.minY + edgeMargin, Math.min(edge.maxY - edgeMargin - bh, rawY));
+            const cand: BoundingBox2D = { minX: x, minY: y, maxX: x + w, maxY: y + bh };
+            let cost = Math.hypot(x + w / 2 - cx, y + bh / 2 - cy) * 0.2;
+            for (const pv of padViaOccupied) cost += boxOverlapArea(cand, pv) * 25;
+            for (const o of occupied) cost += boxOverlapArea(cand, o) * 5;
+            if (!best || cost < best.cost) {
+              best = { x, y, angle, w, bh, cost };
+            }
+          }
+        }
+      }
+      if (best) {
+        occupied.push({ minX: best.x, minY: best.y, maxX: best.x + best.w, maxY: best.y + best.bh });
+        edits.push({
+          type: "ATTR",
+          id,
+          body: {
+            ...body,
+            x: roundCoord(best.angle === 90 ? best.x + h : best.x, 2),
+            y: roundCoord(best.y, 2),
+            origin: "LEFT_BOTTOM",
+            angle: best.angle,
+            fontSize: h
+          }
+        });
       }
     }
   }
@@ -1052,13 +1137,14 @@ export async function resolveSpecDevicesFromLibrary(
   return { resolvedByRef, unresolvedRefs };
 }
 
-/** 始终使用独立无头会话执行（绝不附着未刷新的可见桌面窗口，避免两阶段重载失效或旧窗口保存冲掉新工程） */
+/** 始终使用独立托管会话执行；开启 Live Watch 时以可见窗口运行并在阶段结束时关闭，确保两阶段写盘与原子发布不被旧窗口锁冲突 */
 async function runIsolatedHeadless<T>(
   cli: JlcCliService,
   projectDir: string,
   fn: (session: { readonly sessionId: string }) => Promise<T>
 ): Promise<T> {
-  const session = await cli.openHeadlessSession(projectDir);
+  const liveWatch = typeof cli.isLiveWatchEnabled === "function" && cli.isLiveWatchEnabled();
+  const session = await cli.openHeadlessSession(projectDir, liveWatch ? { visible: true } : undefined);
   let operationFailure: { readonly error: unknown } | undefined;
   try {
     return await fn(session);
@@ -1118,9 +1204,19 @@ export async function instantiateDesignInClient(params: {
     (projectDir) => instantiateInStagedProject(cli, workspaceRoot, spec, projectDir, devices).catch((err: unknown) => {
       throw new ClientInstantiationError(err instanceof Error ? err.message : String(err), { cause: err });
     }), true);
+  const notes = [...result.notes];
+  if (typeof cli.isLiveWatchEnabled === "function" && cli.isLiveWatchEnabled()) {
+    try {
+      const visible = await cli.attachOrOpenVisibleSession(loaded.projectDir);
+      await cli.closeSession(visible.sessionId);
+      notes.push(`Live Watch 已在桌面客户端打开最终发布工程 '${loaded.projectDir}' 供实时观看与后续布线附着`);
+    } catch {
+      // 最终观战弹窗属于展示增强，不阻断已成功发布的工程
+    }
+  }
   return {
     ok: true,
-    notes: result.notes,
+    notes,
     skeleton: { ...result.skeleton, projectDir: loaded.projectDir, manifestPath: loaded.manifestPath },
     loaded
   };
@@ -1234,46 +1330,7 @@ async function instantiateInStagedProject(
   // 按页对同网导线进行端点连通分量划分：
   // - 连通分量已接同网 Power/Ground/Port 旗标 -> 所有导线隐藏标签（不传 net，依靠旗标自动继承网络，杜绝重复打印）
   // - 无旗标信号网 -> 仅在该连通分量最长的一条主干导线上显示 1 次网络标签，其余分支隐藏，杜绝同一网络多处压字
-  const pointOnWireSeg = (
-    px: number,
-    py: number,
-    x1: number,
-    y1: number,
-    x2: number,
-    y2: number
-  ): boolean => {
-    if (
-      px < Math.min(x1, x2) - 0.5 ||
-      px > Math.max(x1, x2) + 0.5 ||
-      py < Math.min(y1, y2) - 0.5 ||
-      py > Math.max(y1, y2) + 0.5
-    ) {
-      return false;
-    }
-    const dx = x2 - x1;
-    const dy = y2 - y1;
-    const len = Math.hypot(dx, dy);
-    if (len < 1e-6) return Math.hypot(px - x1, py - y1) <= 0.5;
-    return Math.abs((px - x1) * dy - (py - y1) * dx) / len <= 0.5;
-  };
 
-  // 先将所有导线在 T 型交点（含同网导线端点、旗标坐标、器件引脚坐标）处拆分为严格端点相接的子段，
-  // 确保嘉立创 sch_SourcePrimitiveWire.add 100% 识别电气连通。
-  const splitPtsByPageNet = new Map<string, (readonly [number, number])[]>();
-  const addSplitPt = (pageName: string, net: string, x: number, y: number): void => {
-    const k = `${pageName}::${net}`;
-    const list = splitPtsByPageNet.get(k) ?? [];
-    list.push([roundCoord(x, 2), roundCoord(y, 2)]);
-    splitPtsByPageNet.set(k, list);
-  };
-  for (const w of spec.sch.wires) {
-    if (w.points.length < 2 || !w.net) continue;
-    const pageName = w.sheet ?? defaultSheet;
-    for (const [x, y] of w.points) addSplitPt(pageName, w.net, x, y);
-  }
-  for (const f of spec.sch.flags ?? []) {
-    addSplitPt(f.sheet ?? defaultSheet, f.net, f.x, f.y);
-  }
   const pinPtsByPage = new Map<string, (readonly [number, number])[]>();
   for (const p of spec.sch.place) {
     const comp = compByRef.get(p.ref);
@@ -1289,104 +1346,27 @@ async function instantiateInStagedProject(
     }
     pinPtsByPage.set(pageName, list);
   }
-
-  const splitSegment = (
-    pageName: string,
-    net: string | undefined,
-    a: readonly [number, number],
-    b: readonly [number, number]
-  ): (readonly [readonly [number, number], readonly [number, number]])[] => {
-    const dx = b[0] - a[0];
-    const dy = b[1] - a[1];
-    const len = Math.hypot(dx, dy);
-    if (len < 0.1) return [];
-    const candidates: (readonly [number, number])[] = [
-      ...(net ? splitPtsByPageNet.get(`${pageName}::${net}`) ?? [] : []),
-      ...(pinPtsByPage.get(pageName) ?? [])
-    ];
-    const cuts: { readonly t: number; readonly pt: readonly [number, number] }[] = [];
-    for (const [px, py] of candidates) {
-      if (!pointOnWireSeg(px, py, a[0], a[1], b[0], b[1])) continue;
-      const t = ((px - a[0]) * dx + (py - a[1]) * dy) / (len * len);
-      if (t * len > 0.5 && (1 - t) * len > 0.5) {
-        cuts.push({ t, pt: [roundCoord(a[0] + dx * t, 2), roundCoord(a[1] + dy * t, 2)] });
-      }
-    }
-    if (cuts.length === 0) return [[a, b]];
-    cuts.sort((u, v) => u.t - v.t);
-    const ordered: (readonly [number, number])[] = [a];
-    for (const c of cuts) {
-      const prev = ordered[ordered.length - 1]!;
-      if (Math.hypot(c.pt[0] - prev[0], c.pt[1] - prev[1]) > 0.5) {
-        ordered.push(c.pt);
-      }
-    }
-    const last = ordered[ordered.length - 1]!;
-    if (Math.hypot(b[0] - last[0], b[1] - last[1]) > 0.5) {
-      ordered.push(b);
-    }
-    const segs: (readonly [readonly [number, number], readonly [number, number]])[] = [];
-    for (let i = 0; i + 1 < ordered.length; i += 1) {
-      segs.push([ordered[i]!, ordered[i + 1]!]);
-    }
-    return segs;
-  };
-
-  const validWires: {
-    readonly idx: number;
-    readonly pageName: string;
-    readonly net?: string | undefined;
-    readonly points: readonly (readonly [number, number])[];
-    readonly totalLen: number;
-  }[] = [];
-  const seenSegKey = new Set<string>();
-  for (const w of spec.sch.wires) {
-    if (w.points.length < 2) continue;
-    const pageName = w.sheet ?? defaultSheet;
-    const pts = w.points.map(([x, y]) => [roundCoord(x, 2), roundCoord(y, 2)] as const);
-    // 仅在真正发生 T 型交点切分时拆分，无分支折线保持单条 WIRE（避免同一条 BOOT/FB 折线被拆成 4 段产生多标签）
-    const chainPts: (readonly [number, number])[] = [pts[0]!];
-    let hasInteriorSplit = false;
-    for (let i = 0; i + 1 < pts.length; i += 1) {
-      const subSegs = splitSegment(pageName, w.net, pts[i]!, pts[i + 1]!);
-      if (subSegs.length > 1) hasInteriorSplit = true;
-      for (const [, sb] of subSegs) {
-        chainPts.push(sb);
-      }
-    }
-    if (!hasInteriorSplit && chainPts.length >= 2) {
-      let totalLen = 0;
-      for (let i = 0; i + 1 < chainPts.length; i += 1) {
-        totalLen += Math.hypot(
-          chainPts[i + 1]![0] - chainPts[i]![0],
-          chainPts[i + 1]![1] - chainPts[i]![1]
-        );
-      }
-      validWires.push({
-        idx: validWires.length,
-        pageName,
-        net: w.net,
-        points: chainPts,
-        totalLen
-      });
-    } else {
-      for (let i = 0; i + 1 < chainPts.length; i += 1) {
-        const sa = chainPts[i]!;
-        const sb = chainPts[i + 1]!;
-        const k1 = `${pageName}|${w.net ?? ""}|${sa[0]},${sa[1]}-${sb[0]},${sb[1]}`;
-        const k2 = `${pageName}|${w.net ?? ""}|${sb[0]},${sb[1]}-${sa[0]},${sa[1]}`;
-        if (seenSegKey.has(k1) || seenSegKey.has(k2)) continue;
-        seenSegKey.add(k1);
-        validWires.push({
-          idx: validWires.length,
-          pageName,
-          net: w.net,
-          points: [sa, sb],
-          totalLen: Math.hypot(sb[0] - sa[0], sb[1] - sa[1])
-        });
-      }
-    }
+  const terminalsByPage = new Map<string, (readonly [number, number])[]>(
+    [...pinPtsByPage].map(([page, pts]) => [page, [...pts]])
+  );
+  for (const f of spec.sch.flags ?? []) {
+    const page = f.sheet ?? defaultSheet;
+    const pts = terminalsByPage.get(page) ?? [];
+    pts.push([roundCoord(f.x, 2), roundCoord(f.y, 2)]);
+    terminalsByPage.set(page, pts);
   }
+  const simplifiedWires = simplifySheetWires(spec.sch.wires.filter((w) => w.points.length >= 2).map((w) => ({
+    sheet: w.sheet ?? defaultSheet,
+    net: w.net,
+    points: w.points.map(([x, y]) => [roundCoord(x, 2), roundCoord(y, 2)] as const)
+  })), terminalsByPage);
+  const validWires = simplifiedWires.map((w, idx) => ({
+    idx,
+    pageName: w.sheet,
+    net: w.net,
+    points: w.points,
+    totalLen: w.points.slice(1).reduce((len, p, i) => len + Math.hypot(p[0] - w.points[i]![0], p[1] - w.points[i]![1]), 0)
+  }));
 
   const wireParent = validWires.map((_, i) => i);
   const findWire = (i: number): number => {
@@ -1437,12 +1417,27 @@ async function instantiateInStagedProject(
     }
   }
 
-  // 每个无旗标信号网连通分量选择最长那一条导线作为唯一可见标签载体
+  // 每个无旗标信号网连通分量选择最长水平导线作为唯一可见标签载体；
+  // 若该连通分量只有竖直段，则退回最长导线作为唯一命名载体，防止同网出现匿名 $1N* 网。
   const bestLabelWireByComp = new Map<number, number>();
+  const fallbackWireByComp = new Map<number, number>();
+  const compHasNetLabel = new Set<number>();
+  const wireTouchesNetLabel = (w: typeof validWires[number]): boolean =>
+    Boolean(w.net && netLabelItems.some((lb) =>
+      lb.pageName === w.pageName && lb.net === w.net &&
+      w.points.some(([x, y]) => Math.hypot(lb.x - x, lb.y - y) <= 0.5)));
+
   for (let i = 0; i < validWires.length; i += 1) {
     const wi = validWires[i]!;
     if (!wi.net) continue;
     const root = findWire(i);
+    if (wireTouchesNetLabel(wi)) {
+      compHasNetLabel.add(root);
+    }
+    const prevFallback = fallbackWireByComp.get(root);
+    if (prevFallback === undefined || wi.totalLen > validWires[prevFallback]!.totalLen) {
+      fallbackWireByComp.set(root, i);
+    }
     if (compHasFlag.has(root)) continue;
     // 每个无旗标信号网连通分量选择最长水平导线作为唯一可见标签载体；
     // 若仅有纯竖直段（如 R9–C5 间的短竖线），不强行显示竖直导线标签以免压住右侧阻容标称值（如 100kΩ）
@@ -1466,29 +1461,30 @@ async function instantiateInStagedProject(
     }
   }
 
-  const wireTouchesNetLabel = (w: {
-    readonly pageName: string;
-    readonly net?: string | undefined;
-    readonly points: readonly (readonly [number, number])[];
-  }): boolean => {
-    if (!w.net || netLabelItems.length === 0) return false;
-    return netLabelItems.some(
-      (lb) =>
-        lb.pageName === w.pageName &&
-        lb.net === w.net &&
-        w.points.some(([px, py]) => Math.hypot(lb.x - px, lb.y - py) <= 0.5)
-    );
-  };
+  const wireTouchesFlag = (w: typeof validWires[number]): boolean =>
+    Boolean(w.net && (spec.sch.flags ?? []).some((f) => {
+      const fPage = f.sheet ?? defaultSheet;
+      if (fPage !== w.pageName || f.net !== w.net) return false;
+      const first = w.points[0];
+      const last = w.points[w.points.length - 1];
+      return Boolean(
+        (first && Math.hypot(f.x - first[0], f.y - first[1]) <= 0.5) ||
+        (last && Math.hypot(f.x - last[0], f.y - last[1]) <= 0.5)
+      );
+    }));
 
   const wireItems = validWires.map((w, i) => {
     const root = findWire(i);
-    // addNetLabel 只替代直接接触标签的导线。分支主干仍需显式命名，否则 importChanges 可能分出匿名网。
-    const hasOwnNetLabel = wireTouchesNetLabel(w);
-    const hideLabel = !w.net || compHasFlag.has(root) || bestLabelWireByComp.get(root) !== i;
+    const islandNamedByFlagOrLabel = compHasFlag.has(root) || compHasNetLabel.has(root);
+    // 嘉立创 sch_SourcePrimitiveWire.add 不会在多导线交汇点自动插入电气节点（Junction），
+    // 因此只有端点直接接触同网 NetFlag 或 NetLabel 的导线才可安全省略 net；
+    // 其余导线必须显式保留 net，以确保 importChanges 100% 无匿名 $1N* 网。
+    const directlyNamedByEndpoint = wireTouchesFlag(w) || wireTouchesNetLabel(w);
+    const shouldAttachNet = Boolean(w.net && !directlyNamedByEndpoint);
+    const hideLabel = !w.net || islandNamedByFlagOrLabel || bestLabelWireByComp.get(root) !== i;
     return {
       pageName: w.pageName,
-      // 若短导线端点已由官方 addNetLabel 绑定同一网络名，则导线本身不再重复传 net，彻底消除 SW2SW2 双重文字重叠
-      ...(w.net && !hasOwnNetLabel ? { net: w.net } : {}),
+      ...(shouldAttachNet ? { net: w.net } : {}),
       hideLabel,
       points: w.points
     };
@@ -1497,7 +1493,12 @@ async function instantiateInStagedProject(
   // 预计算无重叠位号/简洁标称值位置（供 Session 1 落盘后原生修正 ATTR，消除 ={Value}/超长料号与重复导线标签）
   const rawAttrPlan: SchAttrItemForAvoidance[] = [];
   const obstaclesByPage = new Map<string, BoundingBox2D[]>();
-  const compBoxesByPage = new Map<string, BoundingBox2D[]>();
+  for (const group of spec.sch.groups ?? []) {
+    const page = group.sheet ?? defaultSheet;
+    const obstacles = obstaclesByPage.get(page) ?? [];
+    obstacles.push(...groupLabelObstacles(group));
+    obstaclesByPage.set(page, obstacles);
+  }
   for (const p of spec.sch.place) {
     const comp = compByRef.get(p.ref);
     if (!comp) continue;
@@ -1508,15 +1509,17 @@ async function instantiateInStagedProject(
     const absPins = pins.map((pin) =>
       symbolPinToSheet(origin, sheetPoint(pin.x, pin.y), p.rotation ?? 0, p.isMirror === true)
     );
-    const compBox = computeBBox(absPins, origin);
+    const localBox = geom?.symbolBBox ?? comp.symbolBBox;
+    const body = localBox && symbolBoxOnSheet(localBox, p);
+    const compBox = computeBBox(body ? [
+      ...absPins, { x: body.minX, y: body.minY }, { x: body.maxX, y: body.maxY }
+    ] : absPins, origin);
     const obsList = obstaclesByPage.get(pageName) ?? [];
-    obsList.push(compBox);
+    // 非对称符号（如 LED 发光箭头）的图库坐标与画布上下方向可能不同，预留两侧外伸空间。
+    obsList.push(body ? { ...compBox, minY: Math.min(compBox.minY, 2 * p.y - body.maxY),
+      maxY: Math.max(compBox.maxY, 2 * p.y - body.minY) } : compBox);
     obstaclesByPage.set(pageName, obsList);
-    const compList = compBoxesByPage.get(pageName) ?? [];
-    compList.push(compBox);
-    compBoxesByPage.set(pageName, compList);
-
-    const pos = computeSchAttrPositions(p.x, p.y, pins, p.rotation ?? 0, geom?.symbolBBox);
+    const pos = computeSchAttrPositions(p.x, p.y, pins, p.rotation ?? 0, localBox, p.isMirror);
     const cleanName = formatCleanDisplayName(comp.value, geom?.device.name, comp.ref);
     rawAttrPlan.push({
       pageName,
@@ -1537,9 +1540,22 @@ async function instantiateInStagedProject(
       align: pos.name.align
     });
   }
+  const netLabelAligns = new Map<typeof rawPortFlags[number], string>();
+  const attrObstaclesOnPage = (page: string): BoundingBox2D[] => rawAttrPlan
+    .filter((attr) => attr.pageName === page)
+    .map((attr) => estimateLabelBox(attr.x, attr.y, attr.value, attr.align));
   for (const f of spec.sch.flags ?? []) {
     const pageName = f.sheet ?? defaultSheet;
     const obsList = obstaclesByPage.get(pageName) ?? [];
+    if (f.kind === "port" && netLabelItems.some((label) =>
+      label.pageName === pageName && label.net === f.net && label.x === f.x && label.y === f.y)) {
+      const align = chooseNetLabelAlign(f.x, f.y, f.net, f.rotation === 180 ? "RIGHT_BOTTOM" : "LEFT_BOTTOM",
+        [...obsList, ...attrObstaclesOnPage(pageName)]);
+      netLabelAligns.set(f, align);
+      obsList.push(estimateLabelBox(f.x, f.y, f.net, align));
+      obstaclesByPage.set(pageName, obsList);
+      continue;
+    }
     const width = Math.max(14, f.net.length * 5.2 + 4);
     const port = f.kind === "port";
     const left = f.rotation === 180;
@@ -1578,9 +1594,9 @@ async function instantiateInStagedProject(
   ): { readonly x: number; readonly y: number } | undefined => {
     if (pts.length < 2) return undefined;
     const pagePins = pinPtsByPage.get(pageName) ?? [];
-    const pageComps = compBoxesByPage.get(pageName) ?? [];
-    const halfW = Math.max(5, Math.min(90, (netName?.length ?? 4) * 2.4));
-    const halfH = 4.5;
+    const obstacles = [...(obstaclesByPage.get(pageName) ?? []), ...attrObstaclesOnPage(pageName)];
+    const halfW = estimateLabelBox(0, 0, netName ?? "", "CENTER_MIDDLE").maxX;
+    const halfH = 5;
     let bestPt: { readonly x: number; readonly y: number } | undefined;
     let bestScore = Number.NEGATIVE_INFINITY;
     for (let i = 0; i + 1 < pts.length; i += 1) {
@@ -1589,19 +1605,20 @@ async function instantiateInStagedProject(
       const segLen = Math.hypot(x2 - x1, y2 - y1);
       if (segLen < 8) continue;
       const isHoriz = Math.abs(y1 - y2) <= 0.5;
-      const lateralOffsets = isHoriz ? [6, -6] : [halfW + 3, -(halfW + 3)];
+      const offset = (isHoriz ? halfH : halfW) + 6;
+      const lateralOffsets = [offset, -offset, offset + 6, -offset - 6];
       for (const frac of [0.5, 0.35, 0.65, 0.2, 0.8, 0.08, 0.92]) {
         const mx = x1 + (x2 - x1) * frac;
         const myBase = y1 + (y2 - y1) * frac;
         for (const offset of lateralOffsets) {
-          const lx = roundCoord(isHoriz ? mx : mx + offset, 2);
-          const ly = roundCoord(isHoriz ? myBase + offset : myBase, 2);
+          const lx = Math.round((isHoriz ? mx : mx + offset) / 5) * 5;
+          const ly = Math.round((isHoriz ? myBase + offset : myBase) / 5) * 5;
           const lMinX = lx - halfW;
           const lMaxX = lx + halfW;
           const lMinY = ly - halfH;
           const lMaxY = ly + halfH;
           let compHits = 0;
-          for (const cb of pageComps) {
+          for (const cb of obstacles) {
             const ox = Math.min(lMaxX, cb.maxX) - Math.max(lMinX, cb.minX);
             const oy = Math.min(lMaxY, cb.maxY) - Math.max(lMinY, cb.minY);
             if (ox > 1.5 && oy > 1.5) compHits += 1;
@@ -1618,7 +1635,7 @@ async function instantiateInStagedProject(
             Math.min(segLen, 120) * 0.4 +
             (isHoriz ? 12 : 0) -
             Math.abs(frac - 0.5) * 10 +
-            (offset > 0 ? 1 : 0);
+            (offset > 0 ? 1 : 0) - Math.abs(offset);
           if (score > bestScore) {
             bestScore = score;
             bestPt = { x: lx, y: ly };
@@ -1630,18 +1647,20 @@ async function instantiateInStagedProject(
   };
 
   // 先为保留的主干名称留白，再排位号与标称值。端口文字另按实际朝向留白。
-  for (const w of wireItems) {
-    if (w.hideLabel || !w.net) continue;
+  const labelPositions = new Map<typeof wireItems[number], { x: number; y: number }>();
+  // 客户端截图仍会渲染部分 valueVisible=false 的 NET，给这些属性也分配不压引脚的坐标。
+  for (const w of [...wireItems].sort((a, b) => Number(a.hideLabel) - Number(b.hideLabel))) {
+    if (!w.net) continue;
     const pos = pickCleanWireLabelPos(w.pageName, w.points, w.net);
     if (!pos) continue;
-    const half = Math.max(8, w.net.length * 2.6 + 2);
-    obstaclesByPage.get(w.pageName)?.push({ minX: pos.x - half, maxX: pos.x + half, minY: pos.y - 5, maxY: pos.y + 5 });
+    labelPositions.set(w, pos);
+    obstaclesByPage.get(w.pageName)?.push(estimateLabelBox(pos.x, pos.y, w.net, "CENTER_MIDDLE"));
   }
   const resolvedAttrs = resolveNonOverlappingSchAttrs(rawAttrPlan, obstaclesByPage);
 
   // 3. Session 1：在官方客户端内放置真符号、电源/地旗标与导线，并保存
   const hiddenWireIdsByPage = new Map<string, Set<string>>();
-  const visibleWireLabelPosByPage = new Map<string, Map<string, { readonly x: number; readonly y: number }>>();
+  const wireLabelPosByPage = new Map<string, Map<string, { readonly x: number; readonly y: number }>>();
   await runIsolatedHeadless(cli, skeleton.projectDir, async (session) => {
     let placedByUuid = 0;
     for (const chunk of chunkByJsonSize(schItems, 9000)) {
@@ -1720,15 +1739,14 @@ async function instantiateInStagedProject(
           const set = hiddenWireIdsByPage.get(src.pageName) ?? new Set<string>();
           set.add(wr["id"]);
           hiddenWireIdsByPage.set(src.pageName, set);
-        } else {
-          const cleanPos = pickCleanWireLabelPos(src.pageName, src.points, src.net);
-          if (cleanPos) {
-            const posMap =
-              visibleWireLabelPosByPage.get(src.pageName) ??
-              new Map<string, { readonly x: number; readonly y: number }>();
-            posMap.set(wr["id"], cleanPos);
-            visibleWireLabelPosByPage.set(src.pageName, posMap);
-          }
+        }
+        const cleanPos = labelPositions.get(src);
+        if (cleanPos) {
+          const posMap =
+            wireLabelPosByPage.get(src.pageName) ??
+            new Map<string, { readonly x: number; readonly y: number }>();
+          posMap.set(wr["id"], cleanPos);
+          wireLabelPosByPage.set(src.pageName, posMap);
         }
       }
     }
@@ -1777,7 +1795,7 @@ async function instantiateInStagedProject(
 
   // 3.5 Session 1 后置确定性磁盘修饰（Session 2 打开前生效）：
   // - 隐藏冗余导线可见标签（保持 ATTR.value = net 完好，零破坏网表）；
-  // - 将器件 Designator / Name / Value 统一规范到简洁标称值与无重叠坐标（彻底消除 ={Value} / ={Manufacturer Part} 与 L005/L008）。
+  // - 仅调整 Designator / Name 的显示坐标，保留库 Value 及显式设置的值。
   try {
     const loadedAfterS1 = await loadEprj3Project(workspaceRoot, skeleton.projectDir);
     let hiddenWireLabels = 0;
@@ -1790,13 +1808,16 @@ async function instantiateInStagedProject(
       attrByPageRef.set(k, m);
     }
 
-    for (const sheet of loadedAfterS1.sheets) {
+    const sheetsAfterDraw = extractProjectGeometry(loadedAfterS1).sheets;
+    for (const [si, sheet] of loadedAfterS1.sheets.entries()) {
+      const wiresById = new Map(sheetsAfterDraw[si]?.wires.map((wire) => [wire.recordId, wire]));
+      const shownLabels = new Set<typeof rawPortFlags[number]>();
       const attrIndex = buildAttrIndex(sheet.mainDoc);
       const hiddenWires = hiddenWireIdsByPage.get(sheet.sheetName) ?? new Set<string>();
       const pending: { readonly type: string; readonly id: string; readonly body: Readonly<Record<string, unknown>> }[] = [];
 
       // (a) 隐藏非主干/已接旗标导线的重复可见 NET 标签；对保留显示的导线标签移至远离引脚的干净中段
-      const visibleLabelPosMap = visibleWireLabelPosByPage.get(sheet.sheetName);
+      const labelPosMap = wireLabelPosByPage.get(sheet.sheetName);
       for (const rec of sheet.mainDoc.activeList) {
         if (rec.type !== "ATTR") continue;
         const pid = typeof rec.body["parentId"] === "string" ? rec.body["parentId"] : "";
@@ -1806,24 +1827,42 @@ async function instantiateInStagedProject(
         const parent = sheet.mainDoc.activeRecords.get(pid);
         const port = key === "Name" && parent?.type === "COMPONENT" &&
           getAttrString(attrIndex, pid, "Description")?.startsWith("Netport-");
-        const label = port || (key === "NET" && parent?.type === "WIRE")
+        const refObj = port ? parent?.body : rec.body;
+        const rx = typeof refObj?.["x"] === "number" ? refObj["x"] : undefined;
+        const ry = typeof refObj?.["y"] === "number" ? refObj["y"] : undefined;
+        const label = (port || (key === "NET" && parent?.type === "WIRE")) && rx !== undefined && ry !== undefined
           ? rawPortFlags.find((f) => (f.sheet ?? defaultSheet) === sheet.sheetName && f.net === rec.body["value"] &&
-            (port ? parent?.body : rec.body)?.["x"] === f.x && (port ? parent?.body : rec.body)?.["y"] === f.y)
+            Math.hypot(rx - f.x, ry - f.y) <= (port ? 2 : 18) &&
+            (port || wiresById.get(pid)?.segments.some(({ start, end }) =>
+              Math.hypot(start.x - f.x, start.y - f.y) <= 0.5 || Math.hypot(end.x - f.x, end.y - f.y) <= 0.5)))
           : undefined;
-        if (label) {
-          pending.push({ type: "ATTR", id: rec.id, body: { ...rec.body, keyVisible: false, valueVisible: true,
-            rotation: 0, align: label.rotation === 180 ? "RIGHT_BOTTOM" : "LEFT_BOTTOM" } });
-        } else if (hiddenWires.has(pid)) {
-          if (rec.body["valueVisible"] !== false) {
+        if (label && !shownLabels.has(label)) {
+          shownLabels.add(label);
+          pending.push({
+            type: "ATTR",
+            id: rec.id,
+            body: {
+              ...rec.body,
+              ...(port ? {} : {
+                x: label.x, y: label.y, rotation: 0,
+                align: netLabelAligns.get(label) ?? (label.rotation === 180 ? "RIGHT_BOTTOM" : "LEFT_BOTTOM")
+              }),
+              keyVisible: false,
+              valueVisible: true
+            }
+          });
+        } else if (label || hiddenWires.has(pid)) {
+          const pos = labelPosMap?.get(pid);
+          if (rec.body["valueVisible"] !== false || pos) {
             pending.push({
               type: "ATTR",
               id: rec.id,
-              body: { ...rec.body, valueVisible: false }
+              body: { ...rec.body, valueVisible: false, ...(pos ? { ...pos, rotation: 0, align: "CENTER_MIDDLE" } : {}) }
             });
             hiddenWireLabels += 1;
           }
         } else {
-          const cleanPos = visibleLabelPosMap?.get(pid);
+          const cleanPos = labelPosMap?.get(pid);
           if (cleanPos && rec.body["valueVisible"] !== false) {
             pending.push({
               type: "ATTR",
@@ -1854,6 +1893,7 @@ async function instantiateInStagedProject(
               ...desAttr.body,
               x: desPlan.x,
               y: desPlan.y,
+              align: desPlan.align,
               rotation: 0,
               valueVisible: true
             }
@@ -1862,41 +1902,22 @@ async function instantiateInStagedProject(
         }
 
         if (namePlan) {
-          const valAttr = childAttrs?.get("Value");
-          if (valAttr) {
-            pending.push({
-              type: "ATTR",
-              id: valAttr.id,
-              body: {
-                ...valAttr.body,
-                value: namePlan.value
-              }
-            });
-          } else {
-            pending.push({
-              type: "ATTR",
-              id: `${compRec.id}_val_clean`,
-              body: {
-                parentId: compRec.id,
-                key: "Value",
-                value: namePlan.value,
-                keyVisible: false,
-                valueVisible: false,
-                yAxisDirection: "up"
-              }
-            });
-          }
-
           const nameAttr = childAttrs?.get("Name");
           if (nameAttr) {
+            const existingVal = typeof nameAttr.body["value"] === "string" ? nameAttr.body["value"].trim() : "";
+            // 仅当官方库 Name 是超长多逗号原始物料描述（会触发 L008）时才精简覆写；
+            // 否则保留官方库原有 Name / ={Value} / null 绑定，避免覆写标称值触发嘉立创 ATTRMATCHCODE 警告。
+            const needsTrim =
+              existingVal.length > 28 || (existingVal.match(/[,，]/g)?.length ?? 0) >= 2;
             pending.push({
               type: "ATTR",
               id: nameAttr.id,
               body: {
                 ...nameAttr.body,
-                value: namePlan.value,
+                ...(needsTrim ? { value: namePlan.value } : {}),
                 x: namePlan.x,
                 y: namePlan.y,
+                align: namePlan.align,
                 rotation: 0,
                 valueVisible: true
               }
@@ -1912,6 +1933,7 @@ async function instantiateInStagedProject(
                 value: namePlan.value,
                 x: namePlan.x,
                 y: namePlan.y,
+                align: namePlan.align,
                 rotation: 0,
                 keyVisible: false,
                 valueVisible: true,

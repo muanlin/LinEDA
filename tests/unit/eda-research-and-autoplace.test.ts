@@ -487,6 +487,10 @@ test("autoPlaceSchematic: 37 器件自动翻页且写盘前连通性门禁通过
   assert.ok((placed.sheets?.length ?? 0) >= 2, `应自动增页，实际 sheets=${JSON.stringify(placed.sheets)}`);
   assert.equal(placed.sch.place.length, 37);
   assert.equal(new Set(placed.sch.place.map((p) => p.ref)).size, 37);
+  assert.ok(placed.sch.place.every((p) => p.x % 5 === 0 && p.y % 5 === 0));
+  const manual = { ref: spec.components[0]!.ref, x: 102.5, y: 402.5 };
+  const mixed = autoPlaceSchematic({ ...spec, sch: { ...spec.sch, place: [manual] } });
+  assert.deepEqual(mixed.sch.place.find((p) => p.ref === manual.ref), manual);
   const plan = runPrewriteConnectivityGate(materializeDesignSpec(spec));
   assert.equal(plan.ok, true, `跨页 port 连通应过门禁，实际错误: ${JSON.stringify(plan.errors)}`);
 });

@@ -20,7 +20,7 @@ import {
 } from "lincode/sdk";
 import { JlcCliServiceKey, type JlcCliApiDocResult, type JlcCliService } from "../contracts/eda.ts";
 import { createJlcCliService } from "../cli/session-pool.ts";
-import type { CliProcessRunner } from "../cli/locator.ts";
+import { readSavedLiveWatch, saveLiveWatchConfig, type CliProcessRunner } from "../cli/locator.ts";
 import { loadEprj3Project } from "../eprj3/project-loader.ts";
 
 export interface EdaCliPluginConfig {
@@ -75,7 +75,11 @@ function validateEdaCliConfig(raw: unknown): EdaCliPluginConfig {
   const defaultRoot = process.env["EDA_PROJECTS_DIR"]?.trim() || process.cwd();
   const envLiveWatch = process.env["EDA_LIVE_WATCH"]?.trim().toLowerCase();
   const defaultLiveWatch =
-    envLiveWatch === "true" || envLiveWatch === "1" ? true : undefined;
+    envLiveWatch === "true" || envLiveWatch === "1"
+      ? true
+      : envLiveWatch === "false" || envLiveWatch === "0"
+        ? false
+        : readSavedLiveWatch();
   if (raw === undefined || raw === null) {
     return {
       rootDir: resolve(defaultRoot),
@@ -644,12 +648,16 @@ export function createEdaCliPlugin(): PluginDefinition<EdaCliPluginConfig> {
             const sub = (cmdCtx.args[0] ?? "status").trim().toLowerCase();
             if (sub === "on" || sub === "true" || sub === "1") {
               cli.setLiveWatch(true);
+              const saved = saveLiveWatchConfig(true);
               cmdCtx.io.info(
-                "[EDA Watch] 已开启实时观战模式：后续工程操作将自动附着你桌面打开的可见窗口（或以可见窗口打开），任务结束时保留窗口不关闭。"
+                `[EDA Watch] 已开启实时观战模式${saved.persisted ? "（已持久保存，下次启动继续生效）" : ""}：工程构建（原理图放件连线、PCB 导入摆件）与后续布线/铺铜/DRC 均将在桌面可见窗口中实时展示，发布后自动保持最终工程窗口打开。`
               );
             } else if (sub === "off" || sub === "false" || sub === "0") {
               cli.setLiveWatch(false);
-              cmdCtx.io.info("[EDA Watch] 已关闭实时观战模式：恢复后台无头会话执行并在结束后自动销毁。");
+              const saved = saveLiveWatchConfig(false);
+              cmdCtx.io.info(
+                `[EDA Watch] 已关闭实时观战模式${saved.persisted ? "（已持久保存）" : ""}：恢复后台无头会话执行并在结束后自动销毁。`
+              );
             } else {
               const remote = await cli.listRemoteSessions();
               cmdCtx.io.info(
@@ -664,9 +672,77 @@ export function createEdaCliPlugin(): PluginDefinition<EdaCliPluginConfig> {
           }
         });
 
+        const disposeCliConfigCmd = commands.register({
+          name: "/eda-cli",
+          description: "查看、自动探测或配置嘉立创EDA专业版 CLI（lceda-pro）安装路径",
+          usage: "/eda-cli [status|detect|set <路径>|clear]",
+          execute: async (cmdCtx) => {
+            const sub = (cmdCtx.args[0] ?? "status").trim().toLowerCase();
+            if (sub === "detect") {
+              const candidates = (await cli.detectCliCandidates?.()) ?? [];
+              if (candidates.length === 0) {
+                cmdCtx.io.warn(
+                  "[EDA CLI] 未探测到嘉立创EDA专业版 CLI。请确认已安装 >= V4.1.94 客户端，或使用 /eda-cli set <lceda-pro.exe 完整路径> 手动配置。"
+                );
+                return;
+              }
+              cmdCtx.io.info(`[EDA CLI] 共发现 ${candidates.length} 个候选路径:`);
+              for (const c of candidates) {
+                cmdCtx.io.raw(`  - ${c.path} (${c.source})`);
+              }
+              const first = candidates[0]!;
+              if (cli.setCliPath) {
+                const res = await cli.setCliPath(first.path);
+                if (res.ok) {
+                  cmdCtx.io.info(`[EDA CLI] 已自动配置并验证通过: ${first.path} (${res.report.message})`);
+                } else {
+                  cmdCtx.io.warn(`[EDA CLI] 已保存候选路径 ${first.path}，但自检未通过: ${res.report.message}`);
+                }
+                if (res.warning) cmdCtx.io.warn(`[EDA CLI] ${res.warning}`);
+              }
+              return;
+            }
+            if (sub === "set") {
+              const rawPath = cmdCtx.rawArgs.replace(/^\s*set\s+/i, "").trim().replace(/^["']|["']$/g, "");
+              if (!rawPath) {
+                cmdCtx.io.warn("[EDA CLI] 用法: /eda-cli set <lceda-pro.exe 完整路径>");
+                return;
+              }
+              if (!cli.setCliPath) {
+                cmdCtx.io.warn("[EDA CLI] 当前 CLI 服务不支持运行期配置路径。");
+                return;
+              }
+              const res = await cli.setCliPath(rawPath);
+              if (res.ok) {
+                cmdCtx.io.info(`[EDA CLI] 配置已生效: ${rawPath} (${res.report.message})`);
+              } else {
+                cmdCtx.io.warn(`[EDA CLI] 已记录路径 ${rawPath}，但校验未通过: ${res.report.message}`);
+              }
+              if (res.warning) cmdCtx.io.warn(`[EDA CLI] ${res.warning}`);
+              return;
+            }
+            if (sub === "clear") {
+              if (!cli.setCliPath) return;
+              const res = await cli.setCliPath(null);
+              cmdCtx.io.info(`[EDA CLI] 已清除自定义路径并恢复自动探测: ${res.report.message}`);
+              return;
+            }
+            const cfg = await cli.getCliConfig?.();
+            const report = await cli.doctor({ bootIfDisconnected: false });
+            cmdCtx.io.info(`[EDA CLI] 状态: ${report.ok ? "已就绪" : "未就绪"} — ${report.message}`);
+            if (cfg) {
+              cmdCtx.io.info(`  当前生效路径: ${cfg.effectivePath ?? "(未找到)"} (来源: ${cfg.source})`);
+              if (cfg.configuredPath) cmdCtx.io.info(`  已保存路径: ${cfg.configuredPath}`);
+              if (cfg.envPath) cmdCtx.io.info(`  环境变量路径: ${cfg.envPath}`);
+              cmdCtx.io.info(`  配置文件: ${cfg.configFilePath}`);
+            }
+          }
+        });
+
         ctx.onDispose(() => {
           disposeDoctorCmd();
           disposeWatchCmd();
+          disposeCliConfigCmd();
         });
       }
     },

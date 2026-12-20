@@ -9,7 +9,7 @@
  * - 其余启动选项（--config/--print/--web/--continue/--doctor 等）全部委托 lincode/host。
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -45,9 +45,31 @@ function isSeaRuntime(): boolean {
   }
 }
 
+function isWritableDirectory(dir: string): boolean {
+  try {
+    mkdirSync(dir, { recursive: true });
+    const probe = resolve(dir, `.write-probe-${process.pid}.tmp`);
+    writeFileSync(probe, "ok", "utf-8");
+    unlinkSync(probe);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function resolveLinEdaHomeDir(): string {
   const explicit = process.env["LINEDA_HOME_DIR"]?.trim() || process.env["LINCODE_HOME_DIR"]?.trim();
-  const dir = explicit || resolve(homedir(), ".lineda");
+  let dir = explicit;
+  if (!dir) {
+    // 优先使用项目本地 .lineda 目录（非只读安装目录时），与桌面端保持统一；不可写时安全回退 ~/.lineda
+    const projectLocal = resolve(applicationRootDir, ".lineda");
+    const insideNodeModules = /[\\/]node_modules[\\/]/i.test(applicationRootDir);
+    if (!insideNodeModules && isWritableDirectory(projectLocal)) {
+      dir = projectLocal;
+    } else {
+      dir = resolve(homedir(), ".lineda");
+    }
+  }
   if (!process.env["LINCODE_HOME_DIR"]?.trim()) {
     process.env["LINCODE_HOME_DIR"] = dir;
   }

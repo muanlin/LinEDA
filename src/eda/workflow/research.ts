@@ -100,14 +100,54 @@ export function htmlToText(html: string): string {
     .trim();
 }
 
+function throwIfAborted(signal: AbortSignal): void {
+  if (signal.aborted) {
+    const reason: unknown = signal.reason;
+    if (reason instanceof Error) throw reason;
+    const err = new Error(typeof reason === "string" && reason ? reason : "用户已中止资料检索");
+    err.name = "AbortError";
+    throw err;
+  }
+}
+
+async function readResponseWithSignal<T>(
+  readPromise: Promise<T>,
+  combinedSignal: AbortSignal,
+  cancelBody?: () => void
+): Promise<T> {
+  throwIfAborted(combinedSignal);
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      try { cancelBody?.(); } catch { /* ignore */ }
+      const reason: unknown = combinedSignal.reason;
+      if (reason instanceof Error) {
+        reject(reason);
+      } else {
+        const err = new Error(typeof reason === "string" && reason ? reason : "请求超时或已被中止");
+        err.name = "AbortError";
+        reject(err);
+      }
+    };
+    combinedSignal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([readPromise, abortPromise]);
+  } finally {
+    if (onAbort) combinedSignal.removeEventListener("abort", onAbort);
+  }
+}
+
 async function fetchText(
   url: URL,
   signal: AbortSignal,
   request: typeof fetch,
   timeoutMs = 15_000
 ): Promise<string> {
+  throwIfAborted(signal);
+  const combined = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
   const response = await request(url, {
-    signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+    signal: combined,
     redirect: "follow",
     headers: BROWSER_HEADERS
   });
@@ -117,7 +157,9 @@ async function fetchText(
       `资料服务未返回可用正文（HTTP ${response.status}，${url.hostname}）`
     );
   }
-  return response.text();
+  return readResponseWithSignal(response.text(), combined, () => {
+    void response.body?.cancel().catch(() => {});
+  });
 }
 
 /** DeepSeek 官方 Search/Fetch 原始 JSON API 凭据：独立使用 DEEPSEEK_API_KEY，不复用百炼凭据 */
@@ -347,21 +389,26 @@ export async function readEdaSource(
       "资料网址不在原厂与嘉立创 HTTPS 允许域内；请使用器件厂商或嘉立创官网的链接。"
     );
   }
+  throwIfAborted(signal);
   url.hash = "";
   let document = "";
   const cred = deepseekCredentials();
   if (cred) {
     try {
       document = await fetchViaDeepSeek(url, signal, request, cred);
-    } catch {
+    } catch (err: unknown) {
+      throwIfAborted(signal);
+      void err;
       document = "";
     }
   }
   if (!document) {
+    throwIfAborted(signal);
     try {
-      // 直连原厂页：follow 跳转后复核最终域名，防止开放 redirect 逃出允许域
+      // 直连原厂页：follow 跳转后复核最终域名，防止开放 redirect 逃出允许域；正文读取同样受 combined signal 约束，支持秒级手动中止
+      const combined = AbortSignal.any([signal, AbortSignal.timeout(18_000)]);
       const response = await request(url, {
-        signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+        signal: combined,
         redirect: "follow",
         headers: BROWSER_HEADERS
       });
@@ -376,20 +423,29 @@ export async function readEdaSource(
         );
       }
       const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+      const cancelBody = () => { void response.body?.cancel().catch(() => {}); };
       if (contentType.includes("application/pdf") ||
           finalUrl.pathname.toLowerCase().endsWith(".pdf") || url.pathname.toLowerCase().endsWith(".pdf")) {
-        const pdf = Buffer.from(await response.arrayBuffer());
+        const contentLen = Number(response.headers.get("content-length") ?? "0");
+        if (Number.isFinite(contentLen) && contentLen > 12 * 1024 * 1024) {
+          cancelBody();
+          throw new EdaResearchError("body-not-found", `PDF 文件过大（${(contentLen / 1024 / 1024).toFixed(1)} MB），已跳过直连解析。`);
+        }
+        const pdf = Buffer.from(await readResponseWithSignal(response.arrayBuffer(), combined, cancelBody));
+        throwIfAborted(signal);
         if (pdf.subarray(0, 5).toString("ascii") !== "%PDF-") {
           throw new EdaResearchError("body-not-found", "原厂地址声明为 PDF，但响应内容不是有效 PDF。");
         }
         document = extractPdfTextFromBuffer(pdf);
         if (!document.trim()) throw new EdaResearchError("body-not-found", "PDF 手册未提取到可读文本。");
       } else {
-        document = htmlToText(await response.text());
+        document = htmlToText(await readResponseWithSignal(response.text(), combined, cancelBody));
       }
-    } catch {
-      // 直连无法取得正文时回退 Jina Reader 转码入口
-      const text = await fetchText(new URL(`https://r.jina.ai/${url.href}`), signal, request);
+    } catch (err: unknown) {
+      throwIfAborted(signal);
+      void err;
+      // 直连无法取得正文时回退 Jina Reader 转码入口（仅在用户未中止时回退）
+      const text = await fetchText(new URL(`https://r.jina.ai/${url.href}`), signal, request, 15_000);
       document = text.replace(/\r\n/g, "\n");
       const header = document.slice(0, 1500);
       if (!document.trim() ||

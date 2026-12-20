@@ -1,17 +1,17 @@
-import { asPcbMil, pcbPoint } from "../eprj3/units.ts";
+import { asPcbMil, computeBBox, footprintPadToPcb, pcbPoint, rotateCcw2D } from "../eprj3/units.ts";
 import type { EdaPcbTransactionOp, Eprj3PcbGeometry, Eprj3PcbViaGeometry } from "../contracts/eda.ts";
 import type { AutoRoutePcbResult, RoutedTrackSegment, RoutedVia } from "./auto-route.ts";
 import { layersInteract, segmentToSlotDist } from "../shared/pcb-geometry.ts";
 import { checkPcbCopperConnectivity } from "../verify/local-drc.ts";
 
 /** 只恢复已核对批次的缺口。客户端可能改写转角，重画同一焊盘的整条路径会产生锐角和重叠。 */
-export function recoverRouteGaps(board: Eprj3PcbGeometry, plan: AutoRoutePcbResult): AutoRoutePcbResult {
+export function recoverRouteGaps(board: Eprj3PcbGeometry, plan: AutoRoutePcbResult, planeNet?: string): AutoRoutePcbResult {
   const vias = plan.vias.filter((via) => !isRouteViaPresent(via, board.vias));
   let tracks = plan.tracks.flatMap((track) => uncoveredRouteSegments(track, board.tracks));
   const withVias = projectCopper(board, vias.map((via) => ({ op: "add_via", ...via })));
   const disconnected = (segments: readonly RoutedTrackSegment[]) => checkPcbCopperConnectivity(
     projectCopper(withVias, segments.map((track) => ({ op: "add_track", ...track })))
-  );
+  ).filter((finding) => !planeNet || finding.objects?.[0] !== planeNet);
   const remaining = disconnected(tracks);
   if (remaining.length) return { ...plan, ok: false, tracks: [], vias: [],
     unroutedNets: remaining.map((finding) => finding.objects?.[0] ?? "") };
@@ -203,7 +203,16 @@ export function prepareRouteTracks(
     ends.add(key(s, s.startX, s.startY));
     ends.add(key(s, s.endX, s.endY));
   }
-  return split.map((t) => {
+  // 客户端会吞掉网格落点至焊盘中心的微短线。仅去掉完全位于同层同网焊盘中心的冗余段。
+  return split.filter((t) => {
+    if (Math.hypot(t.endX - t.startX, t.endY - t.startY) > 0.5) return true;
+    return !padsByNet.get(t.net)?.some((pad) => {
+      if (!layersInteract(pad.layerId, t.layerId) || pad.holeDiameter) return false;
+      const radius = (Math.min(pad.width, pad.height) - t.widthMil) / 2;
+      return Math.hypot(t.startX - pad.pcbAt.x, t.startY - pad.pcbAt.y) <= radius &&
+        Math.hypot(t.endX - pad.pcbAt.x, t.endY - pad.pcbAt.y) <= radius;
+    });
+  }).map((t) => {
     const x = Math.min(t.startX, t.endX), y = Math.min(t.startY, t.endY);
     return { t, x, y, continuation: Number(ends.has(key(t, x, y))) };
   }).sort((a, b) => a.x - b.x || a.y - b.y || a.continuation - b.continuation).map(({ t }) => t);
@@ -401,13 +410,31 @@ export function prepareTransactionOps(
   return { operations: outOps, origIndexes: outIdx, skippedDuplicates };
 }
 
-/** 仅投影铜线和过孔操作，供试布与事务写入前检查共用。 */
+/** 按事务顺序投影铜线、过孔和器件，后续 route_net 必须看到移动后的焊盘。 */
 export function projectCopper(board: Eprj3PcbGeometry, operations: readonly EdaPcbTransactionOp[]): Eprj3PcbGeometry {
+  let components = board.components;
   let tracks = [...board.tracks];
   let vias = [...board.vias];
   for (const [index, op] of operations.entries()) {
     const recordId = `operations[${index}]`;
-    if (op.op === "clear_routing") {
+    if (op.op === "move_component") {
+      components = components.map((part) => {
+        if (part.designator !== op.ref) return part;
+        const origin = pcbPoint(op.xMil ?? part.origin.x, op.yMil ?? part.origin.y);
+        const angle = op.angle ?? part.angle;
+        const layerId = op.layer === "bottom" ? 2 : op.layer === "top" ? 1 : part.layerId;
+        const b = part.bbox;
+        const bbox = computeBBox([b.minX, b.maxX].flatMap((x) => [b.minY, b.maxY].map((y) => {
+          const local = rotateCcw2D(x - part.origin.x, y - part.origin.y, -part.angle);
+          return footprintPadToPcb(origin, pcbPoint(part.isBottomLayer ? -local.x : local.x, local.y), angle, layerId);
+        })));
+        const pads = part.pads.map((pad) => ({
+          ...pad, pcbAt: footprintPadToPcb(origin, pad.local, angle, layerId),
+          layerId: pad.layerId === 1 || pad.layerId === 2 ? layerId : pad.layerId
+        }));
+        return { ...part, origin, angle, layerId, isBottomLayer: layerId === 2, bbox, pads };
+      });
+    } else if (op.op === "clear_routing") {
       tracks = [];
       vias = [];
     } else if (op.op === "delete_track") {
@@ -436,7 +463,8 @@ export function projectCopper(board: Eprj3PcbGeometry, operations: readonly EdaP
         holeDiameter: asPcbMil(op.holeMil), viaDiameter: asPcbMil(op.diameterMil), locked: false });
     }
   }
-  return { ...board, tracks, vias };
+  return { ...board, tracks, vias, components,
+    hasBottomLayerComponents: components === board.components ? board.hasBottomLayerComponents : components.some((c) => c.isBottomLayer) };
 }
 
 // 客户端和本地日志解析对坐标的舍入精度不同，允许亚 mil 误差。

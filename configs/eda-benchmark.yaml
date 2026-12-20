@@ -45,6 +45,7 @@ plugins:
         - "eda_render_screenshot"
         - "eda_delivery_report"
         - "eda_design_rules"
+        - "eda_circuit_blocks"
         - "eda_research"
         - "web_search"
         - "web_fetch"
@@ -95,6 +96,9 @@ plugins:
   - id: eda-manufacture
     packageName: lineda
     subpath: ./eda/plugins/manufacture
+  - id: eda-tool-search
+    packageName: lineda
+    subpath: ./eda/plugins/tool-search
   - id: tool-web
   - id: eda-workflow
     packageName: lineda
@@ -103,8 +107,31 @@ plugins:
     config:
       maxMessages: 200
       maxToolOutputChars: 14000
+      maxTotalChars: 85000
+      recentToolGroups: 3
+      historicalToolChars: 400
+      historicalToolArgChars: 360
+      historicalReasoningChars: 240
+      historicalBatchSize: 4
   - id: trajectory
   - id: agent-loop
     config:
       maxSteps: 60
+      initialTools:
+        - "update_plan"
+        - "question"
+        - "read_file"
+        - "eda_workflow_stage"
+        - "eda_design_rules"
+        - "eda_circuit_blocks"
+        - "eda_decision_log"
+        - "eda_research"
+        - "eda_lib_search"
+        - "eda_lib_resolve"
+        - "eda_design_plan"
+        - "eda_project_build"
+        - "eda_project_inspect"
+        - "eda_route_design"
+        - "eda_verify_all"
+      discoveryTool: "eda_tool_search"
       maxToolCalls: 90

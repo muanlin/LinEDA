@@ -311,19 +311,20 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
     }
     const customPins = parseCustomPins(item["customPins"], ctx);
     const customPads = parseCustomPads(item["customPads"], ctx);
-    let footprintBBox: BoundingBox2D | undefined;
-    if (item["footprintBBox"] !== undefined) {
-      if (!isRecord(item["footprintBBox"])) {
-        throw new Error(`${ctx}.footprintBBox 必须是包围盒对象`);
-      }
-      const fb = item["footprintBBox"];
-      footprintBBox = {
-        minX: reqNumber(fb, "minX", `${ctx}.footprintBBox`),
-        minY: reqNumber(fb, "minY", `${ctx}.footprintBBox`),
-        maxX: reqNumber(fb, "maxX", `${ctx}.footprintBBox`),
-        maxY: reqNumber(fb, "maxY", `${ctx}.footprintBBox`)
+    const readBox = (key: "symbolBBox" | "footprintBBox"): BoundingBox2D | undefined => {
+      const raw = item[key];
+      if (raw === undefined) return undefined;
+      const field = `${ctx}.${key}`;
+      if (!isRecord(raw)) throw new Error(`${field} 必须是包围盒对象`);
+      const box = {
+        minX: reqNumber(raw, "minX", field), minY: reqNumber(raw, "minY", field),
+        maxX: reqNumber(raw, "maxX", field), maxY: reqNumber(raw, "maxY", field)
       };
-    }
+      if (box.minX > box.maxX || box.minY > box.maxY) throw new Error(`${field} 最小坐标不能大于最大坐标`);
+      return box;
+    };
+    const symbolBBox = readBox("symbolBBox");
+    const footprintBBox = readBox("footprintBBox");
     return {
       ref,
       value: reqString(item, "value", ctx),
@@ -334,7 +335,8 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
       ...(ncPins !== undefined ? { ncPins } : {}),
       ...(customPins !== undefined ? { customPins } : {}),
       ...(customPads !== undefined ? { customPads } : {}),
-      ...(footprintBBox !== undefined ? { footprintBBox } : {})
+      ...(symbolBBox ? { symbolBBox } : {}),
+      ...(footprintBBox ? { footprintBBox } : {})
     };
   });
 
@@ -563,10 +565,12 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
       const marginMil = optNumber(placement, "marginMil", "design.pcb.autoPlace");
       const clearanceMil = optNumber(placement, "clearanceMil", "design.pcb.autoPlace");
       const trialRoute = placement["trialRoute"];
+      const compactBoard = placement["compactBoard"];
       const trackRules = placement["trackRules"] === undefined ? undefined : parseTrackRules(placement["trackRules"]);
       const routeClearanceMil = optNumber(placement, "routeClearanceMil", "design.pcb.autoPlace");
       if (routeClearanceMil !== undefined && routeClearanceMil <= 0) throw new Error("routeClearanceMil 必须大于零");
       if (trialRoute !== undefined && typeof trialRoute !== "boolean") throw new Error("trialRoute 必须是布尔值");
+      if (compactBoard !== undefined && typeof compactBoard !== "boolean") throw new Error("compactBoard 必须是布尔值");
       const rawProximity = placement["proximity"];
       if (rawProximity !== undefined && !Array.isArray(rawProximity)) {
         throw new Error("design.pcb.autoPlace.proximity 必须是数组");
@@ -588,6 +592,7 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
       });
       autoPlace = {
         ...(trialRoute ? { trialRoute } : {}),
+        ...(compactBoard !== undefined ? { compactBoard } : {}),
         ...(trackRules ? { trackRules } : {}),
         ...(routeClearanceMil !== undefined ? { routeClearanceMil } : {}),
         ...(marginMil !== undefined ? { marginMil } : {}),

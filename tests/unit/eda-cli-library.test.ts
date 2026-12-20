@@ -770,6 +770,16 @@ test("Phase 3: 嘉立创EDA CLI 桥接、版本门禁、会话零泄漏与官方
       assert.ok(logs.some((l) => l.includes("user-win-99 [user, visible]")));
       assert.equal(await commands.execute("/eda-watch on", workDir, io), true);
       assert.equal(cli.isLiveWatchEnabled(), true);
+
+      // 5f. Live Watch 构建阶段临时可见窗口：openHeadlessSession(dir, { visible: true }) 打开可见窗口，关闭时仍销毁以释放暂存目录文件锁
+      const visibleBefore = mock.state.openVisibleCount;
+      const closeBefore = mock.state.closeCount;
+      const buildVis = await cli.openHeadlessSession("fresh-board", { visible: true });
+      assert.equal(buildVis.headless, false);
+      assert.equal(buildVis.attachedVisible, undefined);
+      assert.equal(mock.state.openVisibleCount, visibleBefore + 1);
+      await cli.closeSession(buildVis.sessionId);
+      assert.equal(mock.state.closeCount, closeBefore + 1);
     } finally {
       await runtime.shutdown();
       await rm(workDir, { recursive: true, force: true });

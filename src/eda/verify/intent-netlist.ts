@@ -225,7 +225,7 @@ export function runDesignIntentGate(
   }
 
   const specCompMap = new Map((spec?.components ?? []).map((c) => [c.ref, c]));
-  const resistors = [...schCompMap].filter(([ref]) => /^R\d/i.test(ref))
+  const resistors = [...schCompMap].filter(([ref]) => /^R(?:\d|_)/i.test(ref))
     .map(([ref, comp]) => ({ ref, value: comp.value }));
   for (const [ref, component] of schCompMap) {
     const design = specCompMap.get(ref);
@@ -323,7 +323,7 @@ export function runDesignIntentGate(
       (info?.deviceName.toUpperCase().includes("LED") ?? false) ||
       (info?.value.toUpperCase().includes("LED") ?? false);
     if (isLed) return false;
-    return sc?.symbol.toUpperCase() === "DIODE" || /^D\d+/i.test(ref);
+    return sc?.symbol.toUpperCase() === "DIODE" || /^D(?:\d|_)/i.test(ref);
   };
 
   for (const [icRef, info] of schCompMap.entries()) {
@@ -686,21 +686,46 @@ export function runDesignIntentGate(
       }
 
       case "led_current_limit": {
-        const [ledRef, resRef] = rule.refs;
-        if (!ledRef || !resRef) break;
-        const [l1, l2] = getTwoPinNets(ledRef);
-        const [r1, r2] = getTwoPinNets(resRef);
-        const shared =
-          (l1 !== undefined && (l1 === r1 || l1 === r2)) ||
-          (l2 !== undefined && (l2 === r1 || l2 === r2));
-        if (!shared) {
+        const ledRefs = rule.refs.filter((ref) => {
+          const comp = specCompMap.get(ref);
+          const info = schCompMap.get(ref);
+          return comp?.symbol.toUpperCase() === "LED" || /^LED(?:\d|_)/i.test(ref) ||
+            (/^D(?:\d|_)/i.test(ref) && /^LED(?:\d|[_-])/i.test(comp?.footprint ?? "")) ||
+            /^LED/i.test(info?.deviceName ?? "") || /^LED/i.test(info?.value ?? "");
+        });
+        const resRefs = rule.refs.filter((ref) => isResRef(ref) && !ledRefs.includes(ref));
+        const missing = rule.refs.filter((ref) => !schCompMap.has(ref));
+        if (!ledRefs.length || !resRefs.length || missing.length) {
           findings.push({
             gate: "intent",
             code: "I003",
             severity: "error",
-            message: `LED '${ledRef}' 与限流电阻 '${resRef}' 未串联在同一网络节点`,
-            objects: [ledRef, resRef],
-            fixHint: `请将限流电阻 '${resRef}' 串联到 '${ledRef}' 回路中防止过流烧毁`
+            message: "LED 限流意图缺少有效的 LED、限流电阻或引用器件",
+            objects: [...rule.refs],
+            fixHint: "请核对意图中的 LED 和电阻位号"
+          });
+        }
+        const sharedNet = (led: string, res: string): boolean => {
+          const ln = getTwoPinNets(led);
+          const rn = getTwoPinNets(res);
+          return ln.some((net) => net !== undefined && !isGroundNet(net) && !isPowerNet(net) && rn.includes(net));
+        };
+        const used = new Set<string>();
+        for (const led of ledRefs) {
+          const res = resRefs.find((ref) => !used.has(ref) && sharedNet(led, ref));
+          if (res) { used.add(res); continue; }
+          findings.push({
+            gate: "intent", code: "I003", severity: "error",
+            message: `LED '${led}' 未与独立限流电阻串联在同一网络节点`,
+            objects: [led, ...resRefs],
+            fixHint: "请核对该 LED 与限流电阻的串联网络"
+          });
+        }
+        for (const res of resRefs.filter((ref) => !used.has(ref))) {
+          findings.push({
+            gate: "intent", code: "I003", severity: "error",
+            message: `限流电阻 '${res}' 未匹配到 LED`,
+            objects: [res], fixHint: "请核对该电阻与 LED 的串联网络"
           });
         }
         break;

@@ -20,16 +20,20 @@ import type {
   DesignSchWireSpec,
   DesignSpec
 } from "../contracts/eda.ts";
-import { computeBBox, roundCoord, sheetPoint, symbolPinToSheet } from "../eprj3/units.ts";
+import { computeBBox, roundCoord, sheetPoint, symbolBoxOnSheet, symbolPinToSheet } from "../eprj3/units.ts";
 import { collectSemanticPowerNets, isGroundNet, isPowerNetName } from "../shared/net-semantics.ts";
 import { resolveSymbolPins } from "./presets.ts";
+import { orderGroupRefsByTopology } from "./sch-patterns.ts";
+import { simplifySheetWires } from "../shared/sch-labels.ts";
 
 const GROUND_NET_RE = /^(a|p|d)?gnd(\d*|_.*)?$|^vss(\d*|_.*)?$/i;
 const CONTROL_PULL_NET_RE = /^(fb|en|rt|ss|comp|pg|p_?good|rst|reset|cc1|cc2|sda|scl)$/i;
 const SNAP_EPS = 0.5;
-// 原理图单位为 10 mil。超过约两列元件时用同名标签，按实际折线路径计长。
+// 原理图单位为 10 mil。未分组时超过约两列元件用同名标签；同一功能模块框内优先长距离直接正交走线导通，大幅减少模块内碎片标签。
 const MAX_SIGNAL_DIRECT_SPAN = 240;
+const MAX_INTRA_GROUP_DIRECT_SPAN = 680;
 const MAX_POWER_LOCAL_BUS_SPAN = 260;
+const MAX_INTRA_GROUP_POWER_BUS_SPAN = 380;
 const MAX_POWER_LOCAL_BUS_Y_DIFF = 25;
 /** 水平引脚正前方需要保持畅通的出线走廊长度（240 mil） */
 const PIN_CORRIDOR_AHEAD = 24;
@@ -410,8 +414,8 @@ function autoOrientPassivePlaces(
     const isPwr1 = isPwrNet(net1);
     const isCtrl0 = Boolean(net0 && CONTROL_PULL_NET_RE.test(net0));
     const isCtrl1 = Boolean(net1 && CONTROL_PULL_NET_RE.test(net1));
-    const isInd = /^L\d/i.test(comp.ref) || comp.symbol.trim().toUpperCase() === "IND";
-    const isRes = /^R\d/i.test(comp.ref) || comp.symbol.trim().toUpperCase() === "RES";
+    const isInd = /^L(?:\d|_)/i.test(comp.ref) || comp.symbol.trim().toUpperCase() === "IND";
+    const isRes = /^R(?:\d|_)/i.test(comp.ref) || comp.symbol.trim().toUpperCase() === "RES";
 
     const origin = sheetPoint(place.x, place.y);
     const mirror = place.isMirror === true;
@@ -503,8 +507,8 @@ function buildOrthogonalCandidates(
   const maxX = Math.max(a.x, b.x);
   const minY = Math.min(a.y, b.y);
   const maxY = Math.max(a.y, b.y);
-  const midX = roundCoord((a.x + b.x) / 2, 0);
-  const midY = roundCoord((a.y + b.y) / 2, 0);
+  const midX = Math.round((a.x + b.x) / 10) * 5;
+  const midY = Math.round((a.y + b.y) / 10) * 5;
 
   const channelXs = [
     midX,
@@ -698,7 +702,9 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
       absPins.length >= 2 && Math.max(...pinYs) - Math.min(...pinYs) <= 1 && Math.abs(pinYs[0]! - origin.y) > 1;
 
     const sheetBodies = bodiesBySheet.get(sheet) ?? [];
-    if (allPinsSameX) {
+    if (comp.symbolBBox) {
+      sheetBodies.push({ sheet, ref: comp.ref, ...symbolBoxOnSheet(comp.symbolBBox, place) });
+    } else if (allPinsSameX) {
       // 单侧排针/接线端子（如 J1/J2）：将引脚背侧的矩形外壳区域纳入障碍盒，避免旗标与导线压住端子本体
       const pinX = pinXs[0]!;
       const bodyDirX = pinX >= origin.x ? -1 : 1;
@@ -916,9 +922,13 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
       return { sheet: "", ref: netName, minX: fx - 16, minY: fy - 16, maxX: fx + 16, maxY: fy - 2 };
     }
     const r = ((rot % 360) + 360) % 360;
+    // 单图页使用文字标签，没有跨页端口的菱形。多留 34 单位会挤掉相邻电源旗标的可用空间。
+    if ((spec.sheets?.length ?? 1) === 1) {
+      return { sheet: "", ref: netName, minX: fx - (r === 180 ? textW : 0),
+        maxX: fx + (r === 180 ? 0 : textW), minY: fy - 2, maxY: fy + 10 };
+    }
     if (r === 180) {
-      // 单页 addNetLabel(rotation=0) 从锚点向右侧绘字，跨页端口向左侧绘字；两侧均保留文字碰撞区，杜绝 Type-C 密集引脚 VBUS/CC2 重叠
-      return { sheet: "", ref: netName, minX: fx - 34 - textW, minY: fy - 8, maxX: fx + Math.min(textW, 42), maxY: fy + 8 };
+      return { sheet: "", ref: netName, minX: fx - 34 - textW, minY: fy - 8, maxX: fx, maxY: fy + 8 };
     }
     if (r === 90) {
       return { sheet: "", ref: netName, minX: fx - 10, minY: fy + 2, maxX: fx + 18 + textW, maxY: fy + 32 };
@@ -941,7 +951,8 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
     fy: number,
     minSpacingFromAnyFlag: number,
     kind?: "ground" | "power" | "port",
-    rot = 0
+    rot = 0,
+    enclosingBox?: DesignSchGroupBoxSpec
   ): boolean => {
     for (const box of bodiesBySheet.get(sheet) ?? []) {
       if (pointInsideBody(fx, fy, box)) {
@@ -972,6 +983,26 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
     }
     if (kind) {
       const fBox = flagTextBox(kind, fx, fy, rot, netName);
+      // 严守 A4 图框内界与右下角标题栏禁区，杜绝网络标签/电源符号穿出图框
+      if (minSpacingFromAnyFlag >= 5 || spec.sch.autoPlaceGroups?.length) {
+        if (fBox.minX < 43 || fBox.maxX > 1122 || fBox.minY < 43 || fBox.maxY > 780) {
+          return false;
+        }
+        if (fBox.maxX > 455 && fBox.minY < 200) {
+          return false;
+        }
+      }
+      if (enclosingBox) {
+        const topReserve = enclosingBox.title ? 16 : 3;
+        if (
+          fBox.minX < enclosingBox.x + 3 ||
+          fBox.maxX > enclosingBox.x + enclosingBox.width - 3 ||
+          fBox.minY < enclosingBox.y + 3 ||
+          fBox.maxY > enclosingBox.y + enclosingBox.height - topReserve
+        ) {
+          return false;
+        }
+      }
       for (const body of bodiesBySheet.get(sheet) ?? []) {
         if (boxesOverlapStrict(fBox, body)) {
           return false;
@@ -1056,16 +1087,34 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
     return best;
   };
 
-  /** 为单个引脚（或组代表引脚）附着标准电源向上 / 地向下 / 端口外指旗标（强制留足引出线并错开相邻引脚） */
+  const ownerBoxByRef = new Map<string, DesignSchGroupBoxSpec>();
+  if (spec.sch.groups?.length) {
+    for (const pl of orientedPlaces) {
+      const plSheet = pl.sheet ?? defaultSheet;
+      const matchedBox = spec.sch.groups.find(
+        (b) =>
+          b.sheet === plSheet &&
+          pl.x >= b.x - 5 &&
+          pl.x <= b.x + b.width + 5 &&
+          pl.y >= b.y - 5 &&
+          pl.y <= b.y + b.height + 5
+      );
+      if (matchedBox) ownerBoxByRef.set(pl.ref, matchedBox);
+    }
+  }
+
+  /** 为单个引脚（或组代表引脚）附着标准电源向上 / 地向下 / 端口外指旗标（强制留足引出线并错开相邻引脚，且严格收敛于所属模块框内） */
   const attachStandardFlag = (
     p: PinRecord,
     kind: "ground" | "power" | "port",
     netName: string
   ): void => {
+    const ownerBox = ownerBoxByRef.get(p.ref);
     // Power 优先引出后向上（+Y），Ground 优先引出后向下（-Y），Port 优先沿外引方向水平错开展开
     if (kind === "power" || kind === "ground") {
       const prefY = kind === "power" ? 1 : -1;
       for (const spacing of [16, 10, 5, 2]) {
+        const boxGuard = spacing >= 10 ? ownerBox : undefined;
         // 策略 A：仅当引脚本身严格垂直引出且方向一致时，直接垂直延伸 >= 15 单位，形成清晰电源/地引线
         // （水平引脚 outwardY === 0 绝不走策略 A，避免在多脚 IC 侧边贴着其他引脚竖直穿越）
         if (p.outwardY === prefY) {
@@ -1078,7 +1127,7 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
             ];
             if (
               canPlacePath(p.sheet, netName, path) &&
-              canPlaceFlag(p.sheet, netName, fx, fy, spacing, kind, 0)
+              canPlaceFlag(p.sheet, netName, fx, fy, spacing, kind, 0, boxGuard)
             ) {
               addWire(p.sheet, netName, path);
               addFlag(p.sheet, kind, netName, fx, fy, 0);
@@ -1099,7 +1148,7 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
               ];
               if (
                 canPlacePath(p.sheet, netName, path) &&
-                canPlaceFlag(p.sheet, netName, mx, fy, spacing, kind, 0)
+                canPlaceFlag(p.sheet, netName, mx, fy, spacing, kind, 0, boxGuard)
               ) {
                 addWire(p.sheet, netName, path);
                 addFlag(p.sheet, kind, netName, mx, fy, 0);
@@ -1128,7 +1177,7 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
                 ];
                 if (
                   canPlacePath(p.sheet, netName, path) &&
-                  canPlaceFlag(p.sheet, netName, fx, fy, spacing, kind, 0)
+                  canPlaceFlag(p.sheet, netName, fx, fy, spacing, kind, 0, boxGuard)
                 ) {
                   addWire(p.sheet, netName, path);
                   addFlag(p.sheet, kind, netName, fx, fy, 0);
@@ -1147,12 +1196,11 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
     const horizPortDirs: readonly (readonly [number, number, readonly number[]])[] =
       p.outwardX !== 0
         ? [
-            [p.outwardX, 0, [25, 35, 45, 55, 20, 15]],
-            [-p.outwardX, 0, [25, 35, 45]]
+            [p.outwardX, 0, [30, 40, 50, 60, 25, 20, 15, 10]]
           ]
         : [
-            [1, 0, [25, 35, 45, 55, 20, 15]],
-            [-1, 0, [25, 35, 45, 55, 20, 15]]
+            [1, 0, [30, 40, 50, 60, 25, 20, 15, 10]],
+            [-1, 0, [30, 40, 50, 60, 25, 20, 15, 10]]
           ];
     const vertPortDirs: readonly (readonly [number, number, readonly number[]])[] = [
       [0, 1, [30, 40, 25]],
@@ -1172,15 +1220,17 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
           ];
 
     for (const spacing of [16, 10, 5, 1]) {
+      const boxGuard = spacing >= 10 ? ownerBox : undefined;
       const primaryDirs = kind === "port" ? horizPortDirs : safePowerGroundDirs;
       for (const [dx, dy, lengths] of primaryDirs) {
+        if (dx * p.outwardX + dy * p.outwardY < 0) continue;
         const rot = kind === "port" ? portRotationForDirection(dx, dy) : 0;
         for (const len of lengths) {
           const sx = roundCoord(p.x + dx * len, 2);
           const sy = roundCoord(p.y + dy * len, 2);
           if (
             canPlaceSegment(p.sheet, netName, p.x, p.y, sx, sy) &&
-            canPlaceFlag(p.sheet, netName, sx, sy, spacing, kind, rot)
+            canPlaceFlag(p.sheet, netName, sx, sy, spacing, kind, rot, boxGuard)
           ) {
             addWire(p.sheet, netName, [
               [p.x, p.y],
@@ -1210,7 +1260,7 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
               ];
               if (
                 canPlacePath(p.sheet, netName, path) &&
-                canPlaceFlag(p.sheet, netName, fx, my, spacing, kind, portRot)
+                canPlaceFlag(p.sheet, netName, fx, my, spacing, kind, portRot, boxGuard)
               ) {
                 addWire(p.sheet, netName, path);
                 addFlag(p.sheet, kind, netName, fx, my, portRot);
@@ -1228,7 +1278,7 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
             const sy = roundCoord(p.y + dy * len, 2);
             if (
               canPlaceSegment(p.sheet, netName, p.x, p.y, sx, sy) &&
-              canPlaceFlag(p.sheet, netName, sx, sy, spacing, kind, rot)
+              canPlaceFlag(p.sheet, netName, sx, sy, spacing, kind, rot, boxGuard)
             ) {
               addWire(p.sheet, netName, [
                 [p.x, p.y],
@@ -1276,6 +1326,7 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
     let crowded: { x: number; y: number; rotation: number } | undefined;
     for (const [dx, dy] of fallbackDirs) {
       if (dx === 0 && dy === 0) continue;
+      if (dx * p.outwardX + dy * p.outwardY < 0) continue;
       const fbRot = kind === "port" ? portRotationForDirection(dx, dy) : 0;
       for (const len of kind === "power" ? [30, 45, 60, 75, 90, 20, 15, 10] : [10, 15, 20, 30, 45, 60, 75, 90]) {
         const fbX = roundCoord(p.x + dx * len, 2);
@@ -1289,14 +1340,12 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
           !occupiedFlags.some((f) => f.sheet === p.sheet && Math.hypot(f.x - fbX, f.y - fbY) <= SNAP_EPS);
         if (flagSafe) {
           const text = flagTextBox(kind, fbX, fbY, fbRot, netName);
+          if (spec.sch.autoPlaceGroups?.length && (text.minX < 25 || text.maxX > 1140 || text.minY < 25 || text.maxY > 795)) continue;
           if (occupiedFlagBoxes.some((ob) => ob.sheet === p.sheet && boxesOverlapStrict(ob.box, text))) {
             crowded ??= { x: fbX, y: fbY, rotation: fbRot };
             continue;
           }
-          addWire(p.sheet, netName, [
-            [p.x, p.y],
-            [fbX, fbY]
-          ]);
+          addWire(p.sheet, netName, [[p.x, p.y], [fbX, fbY]]);
           addFlag(p.sheet, kind, netName, fbX, fbY, fbRot);
           return;
         }
@@ -1343,15 +1392,20 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
       if (unattached.length === 0) continue;
 
       if (kind === "port" && unattached.length >= 2 && unattached.length <= 6) {
-        // 信号网络：用 Prim MST 逐边执行避障正交布线
+        // 信号网络：同一模块框内优先直接正交连线导通（导通优先，少用标签），跨模块再用简洁网络标签
         const uf = new LocalUf(unattached.length);
         const edges = buildMstEdges(unattached);
         for (const [u, v, dist] of edges) {
-          if (dist > MAX_SIGNAL_DIRECT_SPAN) continue;
           const a = unattached[u]!, b = unattached[v]!;
           if (groupOf.get(a.ref) !== groupOf.get(b.ref)) continue;
-          const path = routeOrthogonalPair(sheet, netName, a, b, { maxBends: 3 });
-          if (path && pathLength(path) <= MAX_SIGNAL_DIRECT_SPAN) {
+          const sameExplicitGroup = groupOf.get(a.ref) !== undefined;
+          const maxSpan = sameExplicitGroup ? MAX_INTRA_GROUP_DIRECT_SPAN : MAX_SIGNAL_DIRECT_SPAN;
+          if (dist > maxSpan) continue;
+          const path = routeOrthogonalPair(sheet, netName, a, b, {
+            maxBends: sameExplicitGroup ? 5 : 3,
+            maxLengthRatio: sameExplicitGroup ? 2.6 : 2.2
+          });
+          if (path && pathLength(path) <= maxSpan) {
             addWire(sheet, netName, path);
             uf.union(u, v);
           }
@@ -1393,16 +1447,17 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
         const uf = new LocalUf(unattached.length);
         const edges = buildMstEdges(unattached);
         for (const [u, v, dist] of edges) {
-          if (dist > MAX_POWER_LOCAL_BUS_SPAN) continue;
           const pu = unattached[u]!;
           const pv = unattached[v]!;
           if (groupOf.get(pu.ref) !== groupOf.get(pv.ref)) continue;
+          const maxBusSpan = groupOf.get(pu.ref) !== undefined ? MAX_INTRA_GROUP_POWER_BUS_SPAN : MAX_POWER_LOCAL_BUS_SPAN;
+          if (dist > maxBusSpan) continue;
           // 仅允许严格垂直朝上的电源脚（outwardY > 0）或严格垂直朝下的并联电容地脚（outwardY < 0）水平共线合并，
           // 杜绝多脚 IC 顶部左右两侧水平引脚横穿顶边，也避免把不相关的电阻/电容支路强行用长水平地线串在一起！
           const bothParallelCaps =
-            /^C\d/i.test(pu.ref) &&
-            /^C\d/i.test(pv.ref) &&
-            dist <= 130;
+            /^C(?:\d|_)/i.test(pu.ref) &&
+            /^C(?:\d|_)/i.test(pv.ref) &&
+            dist <= 160;
           const sameSideAligned =
             Math.abs(pu.y - pv.y) <= MAX_POWER_LOCAL_BUS_Y_DIFF &&
             ((kind === "power" && pu.outwardY > 0 && pv.outwardY > 0) ||
@@ -1441,6 +1496,63 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
     }
   }
 
+  // 同页端口可沿已有直线外移，给后放置的相邻旗标留出文字空间。
+  if ((spec.sheets?.length ?? 1) === 1) {
+    const gap = (a: SheetBodyBox, b: SheetBodyBox): number => Math.hypot(
+      Math.max(0, a.minX - b.maxX, b.minX - a.maxX),
+      Math.max(0, a.minY - b.maxY, b.minY - a.maxY)
+    );
+    for (let i = 0; i < flags.length; i += 1) {
+      const f = flags[i]!;
+      if (f.kind !== "port") continue;
+      const sheet = f.sheet ?? defaultSheet;
+      const matches = wires.filter((w) => (w.sheet ?? defaultSheet) === sheet && w.net === f.net &&
+        (Math.hypot(w.points[0]![0] - f.x, w.points[0]![1] - f.y) <= SNAP_EPS ||
+          Math.hypot(w.points[w.points.length - 1]![0] - f.x, w.points[w.points.length - 1]![1] - f.y) <= SNAP_EPS));
+      if (matches.length !== 1) continue;
+      const wire = matches[0]!;
+      const atEnd = Math.hypot(wire.points[wire.points.length - 1]![0] - f.x,
+        wire.points[wire.points.length - 1]![1] - f.y) <= SNAP_EPS;
+      const prev = atEnd ? wire.points[wire.points.length - 2] : wire.points[1];
+      if (!prev) continue;
+      const dx = Math.sign(f.x - prev[0]);
+      const dy = Math.sign(f.y - prev[1]);
+      if (Math.abs(dx) + Math.abs(dy) !== 1) continue;
+      const oldBox = flagTextBox("port", f.x, f.y, f.rotation ?? 0, f.net);
+      const others = flags.filter((other) => other !== f && (other.sheet ?? defaultSheet) === sheet)
+        .map((other) => flagTextBox(other.kind, other.x, other.y, other.rotation ?? 0, other.net));
+      if (!others.length) continue;
+      const oldGap = Math.min(...others.map((box) => gap(oldBox, box)));
+      if (oldGap >= 16) continue;
+      const group = spec.sch.groups?.find((g) => (g.sheet ?? defaultSheet) === sheet &&
+        f.x >= g.x && f.x <= g.x + g.width && f.y >= g.y && f.y <= g.y + g.height);
+      for (const length of [20, 10]) {
+        const x = f.x + dx * length;
+        const y = f.y + dy * length;
+        const box = flagTextBox("port", x, y, f.rotation ?? 0, f.net);
+        if (box.minX < 43 || box.maxX > 1122 || box.minY < 43 || box.maxY > 780 ||
+          (box.maxX > 455 && box.minY < 200)) continue;
+        if (group && (box.minX < group.x + 3 || box.maxX > group.x + group.width - 3 ||
+          box.minY < group.y + 3 || box.maxY > group.y + group.height - (group.title ? 16 : 3))) continue;
+        if ((bodiesBySheet.get(sheet) ?? []).some((body) => boxesOverlapStrict(box, body)) ||
+          Math.min(...others.map((other) => gap(box, other))) <= oldGap ||
+          !canPlaceSegment(sheet, f.net, f.x, f.y, x, y)) continue;
+        flags[i] = { ...f, x, y };
+        const wi = wires.indexOf(wire);
+        const points: (readonly [number, number])[] = [...wire.points];
+        if (atEnd) points[points.length - 1] = [x, y];
+        else points[0] = [x, y];
+        wires[wi] = { ...wire, points };
+        occupiedSegs.push({ sheet, net: f.net, x1: f.x, y1: f.y, x2: x, y2: y });
+        const oi = occupiedFlags.findIndex((o) => o.sheet === sheet && o.net === f.net && o.x === f.x && o.y === f.y);
+        if (oi >= 0) occupiedFlags[oi] = { sheet, net: f.net, x, y };
+        const bi = occupiedFlagBoxes.findIndex((o) => o.sheet === sheet && o.box.ref === f.net &&
+          o.box.minX === oldBox.minX && o.box.minY === oldBox.minY);
+        if (bi >= 0) occupiedFlagBoxes[bi] = { sheet, box };
+        break;
+      }
+    }
+  }
   lastAutoWireUnresolvedPins = unresolved;
 
   // 布线与放旗标完成后，按实际元件/导线/电源地旗标联合包围盒微调分区框，杜绝 GND 符号或导线穿框，
@@ -1471,16 +1583,32 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
       let reqMinY = box.y;
       let reqMaxY = box.y + box.height;
 
+      let compMinX = Number.POSITIVE_INFINITY;
+      let compMaxX = Number.NEGATIVE_INFINITY;
+      let compMinY = Number.POSITIVE_INFINITY;
+      let compMaxY = Number.NEGATIVE_INFINITY;
+
       // 1) 元件引脚包围盒
       const pinPoints = new Set<string>();
       for (const ref of refs) {
         const p = placeByRef.get(ref);
         const c = compByRefLocal.get(ref);
         if (!p || !c) continue;
+        if (c.symbolBBox) {
+          const body = symbolBoxOnSheet(c.symbolBBox, p);
+          compMinX = Math.min(compMinX, body.minX - 10);
+          compMaxX = Math.max(compMaxX, body.maxX + 10);
+          compMinY = Math.min(compMinY, body.minY - 10);
+          compMaxY = Math.max(compMaxY, body.maxY + 10);
+        }
         const origin = sheetPoint(p.x, p.y);
         for (const pin of resolveSymbolPins(c.symbol, c.customPins)) {
           const pt = symbolPinToSheet(origin, sheetPoint(pin.x, pin.y), p.rotation ?? 0, p.isMirror === true);
           pinPoints.add(`${Math.round(pt.x)},${Math.round(pt.y)}`);
+          compMinX = Math.min(compMinX, pt.x - 10);
+          compMaxX = Math.max(compMaxX, pt.x + 10);
+          compMinY = Math.min(compMinY, pt.y - 10);
+          compMaxY = Math.max(compMaxY, pt.y + 10);
           reqMinX = Math.min(reqMinX, pt.x - pad);
           reqMaxX = Math.max(reqMaxX, pt.x + pad);
           reqMinY = Math.min(reqMinY, pt.y - pad);
@@ -1550,11 +1678,17 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
         const oMaxY = other.y + other.height;
         const overlapY = Math.min(maxY, oMaxY) - Math.max(minY, other.y) > 0;
         const overlapX = Math.min(maxX, oMaxX) - Math.max(minX, other.x) > 0;
-        if (overlapY && oMaxX <= box.x && minX < oMaxX + 5) minX = Math.min(box.x, oMaxX + 5);
-        if (overlapY && other.x >= box.x + box.width && maxX > other.x - 5) maxX = Math.max(box.x + box.width, other.x - 5);
-        if (overlapX && oMaxY <= box.y && minY < oMaxY + 5) minY = Math.min(box.y, oMaxY + 5);
-        if (overlapX && other.y >= box.y + box.height && maxY > other.y - 5) maxY = Math.max(box.y + box.height, other.y - 5);
+        if (overlapY && oMaxX <= box.x && minX < oMaxX + 8) minX = Math.min(box.x, oMaxX + 8);
+        if (overlapY && other.x >= box.x + box.width && maxX > other.x - 8) maxX = Math.max(box.x + box.width, other.x - 8);
+        if (overlapX && oMaxY <= box.y && minY < oMaxY + 8) minY = Math.min(box.y, oMaxY + 8);
+        if (overlapX && other.y >= box.y + box.height && maxY > other.y - 8) maxY = Math.max(box.y + box.height, other.y - 8);
       }
+
+      // 确保所有归属该分区的元件本体始终位于分区框内，绝不出现元件被裁到框外
+      if (Number.isFinite(compMinX)) minX = Math.min(minX, Math.max(40, Math.floor(compMinX / 5) * 5));
+      if (Number.isFinite(compMaxX)) maxX = Math.max(maxX, Math.min(1125, Math.ceil(compMaxX / 5) * 5));
+      if (Number.isFinite(compMinY)) minY = Math.min(minY, Math.max(40, Math.floor(compMinY / 5) * 5));
+      if (Number.isFinite(compMaxY)) maxY = Math.max(maxY, Math.min(782, Math.ceil(compMaxY / 5) * 5));
 
       boxes[bi] = {
         ...box,
@@ -1572,7 +1706,15 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
     sch: {
       ...spec.sch,
       place: orientedPlaces,
-      wires,
+      wires: simplifySheetWires(
+        wires.map((w) => ({ ...w, sheet: w.sheet ?? defaultSheet })),
+        new Map<string, (readonly [number, number])[]>([...pinsBySheet].map(([sheet, pins]) => [
+          sheet,
+          [...pins.map((p) => [roundCoord(p.x, 2), roundCoord(p.y, 2)] as const),
+            ...flags.filter((f) => (f.sheet ?? defaultSheet) === sheet)
+              .map((f) => [roundCoord(f.x, 2), roundCoord(f.y, 2)] as const)]
+        ]))
+      ),
       flags,
       ...(fittedGroups ? { groups: fittedGroups } : {})
     }
@@ -1597,7 +1739,7 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
   // 未分组的两脚无源件只跟随唯一的信号归属，避免公共电源、地把各功能区串在一起。
   const owners = new Map(groups.flatMap((refs, i) => refs.map((ref) => [ref, i] as const)));
   for (const { ref, symbol, customPins } of spec.components) {
-    if (grouped.has(ref) || placed.has(ref) || !/^[RCL]\d/i.test(ref)) continue;
+    if (grouped.has(ref) || placed.has(ref) || !/^[RCL](?:\d|_)/i.test(ref)) continue;
     if (resolveSymbolPins(symbol, customPins).length !== 2) continue;
     const peers = new Set<number>();
     for (const [net, members] of Object.entries(spec.nets)) {
@@ -1623,29 +1765,40 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
     const width = 25 + 45 + Math.min(92, net.length * 6.5 + 5);
     for (const ref of refs) portSpace.set(ref, Math.max(width, portSpace.get(ref) ?? 0));
   }
-  const runLayout = (singlePageCompact: boolean, allowLeftLower = false) => {
+  const runLayout = (
+    singlePageCompact: boolean,
+    allowLeftLower = false,
+    scale = 0.88
+  ) => {
+    const s = Math.max(0.68, Math.min(1.0, scale));
+    const round5 = (v: number): number => Math.round(v / 5) * 5;
     const sheets = [...(spec.sheets?.length ? spec.sheets : ["P1"])];
     const boxes: DesignSchGroupBoxSpec[] = [];
     const nextPlace = [...place];
     const sizes = new Map(spec.components.map((part) => {
       const pins = resolveSymbolPins(part.symbol, part.customPins);
-      const dx = Math.max(0, ...pins.map((pin) => Math.abs(pin.x)));
-      const dy = Math.max(0, ...pins.map((pin) => Math.abs(pin.y)));
+      const box = part.symbolBBox;
+      const dx = Math.max(Math.abs(box?.minX ?? 0), Math.abs(box?.maxX ?? 0), ...pins.map((pin) => Math.abs(pin.x)));
+      const dy = Math.max(Math.abs(box?.minY ?? 0), Math.abs(box?.maxY ?? 0), ...pins.map((pin) => Math.abs(pin.y)));
       if (singlePageCompact) {
-        // 单页内无跨页菱形端口，按真实引脚尺寸紧凑留白，使 20~32 颗元件的中小板完整排入 P1 单页
-        const lead = pins.length >= 6 ? 70 : pins.length >= 3 ? 40 : 32;
-        const minW = pins.length >= 6 ? 135 : pins.length >= 3 ? 105 : 90;
-        const minH = pins.length >= 6 ? 110 : pins.length >= 3 ? 90 : 80;
-        const vPad = pins.length >= 6 ? 34 : 26;
+        // 基于真实引脚几何与面积缩放因子 s ∈ [0.68, 1.0] 动态分配器件占位，无需硬编码器件/分区数量阈值
+        const baseLead = pins.length >= 6 ? 74 : pins.length >= 3 ? 42 : 34;
+        const baseMinW = pins.length >= 6 ? 142 : pins.length >= 3 ? 110 : 95;
+        const baseMinH = pins.length >= 6 ? 115 : pins.length >= 3 ? 95 : 84;
+        const baseVPad = pins.length >= 6 ? 36 : 28;
+        const lead = Math.round(baseLead * s);
+        const minW = Math.max(65, round5(baseMinW * s));
+        const minH = Math.max(60, round5(baseMinH * s));
+        const vPad = Math.max(16, Math.round(baseVPad * s));
         return [part.ref, {
           w: Math.max(minW, Math.ceil((dx + lead) / 5) * 10),
           h: Math.max(minH, Math.ceil((dy + vPad) / 5) * 10)
         }];
       }
-      const lead = Math.max(portSpace.get(part.ref) ?? 0, pins.length >= 6 ? 115 : 50);
+      const lead = Math.max(portSpace.get(part.ref) ?? 0, pins.length >= 6 ? 95 : 42);
       return [part.ref, {
-        w: Math.max(130, Math.ceil((dx + lead) / 5) * 10),
-        h: Math.max(120, Math.ceil((dy + 40) / 5) * 10)
+        w: Math.max(115, Math.ceil((dx + lead) / 5) * 10),
+        h: Math.max(105, Math.ceil((dy + 34) / 5) * 10)
       }];
     }));
     type Rect = { sheet: string; x: number; top: number; w: number; h: number };
@@ -1664,7 +1817,7 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
     const UPPER_MIN_Y = 210;
     const LOWER_LEFT_MAX_X = 445;
     const LOWER_LEFT_MIN_Y = 50;
-    const BOX_GAP = 10;
+    const BOX_GAP = s >= 0.95 ? 14 : 10;
 
     const fitIn = (usedAll: readonly Rect[], sheet: string, w: number, h: number): Rect | undefined => {
       const used = usedAll.filter((rect) => rect.sheet === sheet);
@@ -1679,8 +1832,8 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
       }
       return undefined;
     };
-    const SIDE_PAD = 5;
-    const BOTTOM_PAD = 0;
+    const SIDE_PAD = s >= 0.95 ? 14 : s >= 0.84 ? 10 : 8;
+    const BOTTOM_PAD = s >= 0.95 ? 16 : 10;
     const buildShapes = (refs: readonly string[], header: number): Shape[] => {
       const shapes: Shape[] = [];
       const maxUsableW = FRAME_RIGHT - FRAME_LEFT;
@@ -1704,13 +1857,18 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
         if (!count) continue;
         const w = widths.reduce((a, b) => a + b, SIDE_PAD * 2);
         const h = heights.reduce((a, b) => a + b, header + BOTTOM_PAD);
-        shapes.push({ widths, heights, columns, count, w, h, score: w * h + Math.abs(w - 1.6 * h) * 50 });
+        // 多分区单页排版时抑制过高窄竖条（h > 280），引导各功能框形成齐整的 2×N / 3×N 水平对齐网格
+        const tallPenalty = groups.length >= 4 && h > 280 ? (h - 280) * 360 : 0;
+        shapes.push({ widths, heights, columns, count, w, h, score: w * h + Math.abs(w - 1.65 * h) * 55 + tallPenalty });
       }
       shapes.sort((a, b) => b.count - a.count || a.score - b.score);
       return shapes;
     };
 
-    const sequence = [...groups, spec.components.filter((part) => !grouped.has(part.ref)).map((part) => part.ref)];
+    const sequence = [
+      ...groups.map((g) => orderGroupRefsByTopology(g, spec, semanticPowerNets)),
+      spec.components.filter((part) => !grouped.has(part.ref)).map((part) => part.ref)
+    ];
     // 单页紧凑模式：对功能分区做轻量回溯组合（最多 10 组，带搜索上限剪枝），尽量让中小板完整排入 P1 单页
     if (singlePageCompact) {
       const activeGroups = sequence
@@ -1734,7 +1892,8 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
           if (idx === activeGroups.length) {
             const maxX = Math.max(...chosen.map((c) => c.region.x + c.region.w));
             const minY = Math.min(...chosen.map((c) => c.region.top - c.region.h));
-            const metric = areaSum + (maxX - 40) * (790 - minY) * 0.25;
+            const distinctRows = new Set(chosen.map((c) => Math.round(c.region.top / 20))).size;
+            const metric = areaSum + (maxX - 40) * (790 - minY) * 0.25 + distinctRows * 6500;
             if (metric < bestMetric) {
               bestMetric = metric;
               bestChoices = [...chosen];
@@ -1812,16 +1971,16 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
                 }
               }
             }
-            // 2) 同行水平齐边（满宽到 FRAME_RIGHT，或在标题栏左侧齐边到 LOWER_LEFT_MAX_X）
+            // 2) 同行水平齐边（无论行首从 FRAME_LEFT 还是跨行框右侧起步，均向右拉齐到 FRAME_RIGHT 或 LOWER_LEFT_MAX_X）
             const firstR = polished[bucket[0]!]!.region;
             const lastR = polished[bucket[bucket.length - 1]!]!.region;
             const rowMinY = Math.min(...bucket.map((i) => polished[i]!.region.top - polished[i]!.region.h));
             const targetRight = rowMinY < UPPER_MIN_Y ? LOWER_LEFT_MAX_X : FRAME_RIGHT;
             const slack = targetRight - (lastR.x + lastR.w);
-            if (firstR.x === FRAME_LEFT && slack >= 10) {
+            if (slack >= 10) {
               const totalW = bucket.reduce((sum, i) => sum + polished[i]!.region.w, 0);
               const plannedXs: { x: number; w: number }[] = [];
-              let cursorX = FRAME_LEFT;
+              let cursorX = firstR.x;
               let remainingSlack = slack;
               for (let k = 0; k < bucket.length; k += 1) {
                 const origW = polished[bucket[k]!]!.region.w;
@@ -1853,9 +2012,15 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
             }
           }
 
+          // 拉齐可能侵占手摆器件或使跨行框互相挤压，整组回退到已验证的排版。
+          const safe = polished.every(({ region: r }, i) =>
+            [...baseOccupied, ...polished.slice(0, i).map((c) => c.region)].every((o) =>
+              o.sheet !== r.sheet || r.x + r.w + BOX_GAP <= o.x || o.x + o.w + BOX_GAP <= r.x ||
+              r.top - r.h >= o.top + BOX_GAP || r.top <= o.top - o.h - BOX_GAP));
+          const choices = safe ? polished : bestChoices;
           for (let idx = 0; idx < activeGroups.length; idx += 1) {
             const g = activeGroups[idx]!;
-            const { region, shape } = polished[idx]!;
+            const { region, shape } = choices[idx]!;
             const { sheet, x, top, w, h } = region;
             if (g.title) boxes.push({ sheet, title: g.title, x, y: top - h, width: w, height: h });
             // 将原 shape 器件网格在规整化后的框内居中并保留左右 SIDE_PAD 与底部 BOTTOM_PAD 留白，杜绝网络标签与 GND 穿框
@@ -1872,8 +2037,8 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
               nextPlace.push({
                 ref,
                 sheet,
-                x: Math.round((left + shape.widths[col]! / 2) / 5) * 5,
-                y: Math.round((y - shape.heights[row]! / 2) / 5) * 5
+                x: round5(left + shape.widths[col]! / 2),
+                y: round5(y - shape.heights[row]! / 2)
               });
               left += shape.widths[col]!;
             }
@@ -1918,7 +2083,7 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
           const col = i % chosen.columns;
           const row = Math.floor(i / chosen.columns);
           if (!col && row) { left = x + SIDE_PAD; y -= chosen.heights[row - 1]!; }
-          nextPlace.push({ ref, sheet, x: left + chosen.widths[col]! / 2, y: y - chosen.heights[row]! / 2 });
+          nextPlace.push({ ref, sheet, x: round5(left + chosen.widths[col]! / 2), y: round5(y - chosen.heights[row]! / 2) });
           left += chosen.widths[col]!;
         }
       }
@@ -1926,13 +2091,41 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
     return { sheets, place: nextPlace, boxes };
   };
 
-  // 32 颗及以下器件的中小板优先尝试单页紧凑排版（无跨页端口膨胀）；标准区放不下时允许左侧非标题栏区下探再试一次
+  // 按真实器件几何总面积与 A4 有效绘图面积比值动态计算缩放密度，不再硬编码器件/分区数量上限
   const initialSheets = spec.sheets?.length ? spec.sheets.length : 1;
-  const compactResult =
-    initialSheets === 1 && spec.components.length <= 32
-      ? (runLayout(true, false) ?? runLayout(true, true))
-      : undefined;
-  const chosen = compactResult ?? runLayout(false, false)!;
+  const isMultiGroup = groups.length >= 2;
+  const UPPER_A4_AREA = (1120 - 45) * (780 - 210);
+  const LOWER_LEFT_A4_AREA = (445 - 45) * (210 - 50);
+  const usableA4Area = isMultiGroup ? UPPER_A4_AREA + LOWER_LEFT_A4_AREA : UPPER_A4_AREA;
+  const estimatedBaseArea = spec.components.reduce((sum, part) => {
+    const pins = resolveSymbolPins(part.symbol, part.customPins);
+    const dx = Math.max(0, ...pins.map((pin) => Math.abs(pin.x)));
+    const dy = Math.max(0, ...pins.map((pin) => Math.abs(pin.y)));
+    const w = Math.max(pins.length >= 6 ? 144 : pins.length >= 3 ? 110 : 94, Math.ceil((dx + (pins.length >= 6 ? 78 : pins.length >= 3 ? 44 : 34)) / 5) * 10);
+    const h = Math.max(pins.length >= 6 ? 116 : pins.length >= 3 ? 94 : 84, Math.ceil((dy + (pins.length >= 6 ? 38 : 30)) / 5) * 10);
+    return sum + w * h;
+  }, 0) + groups.length * 16_000;
+  const areaRatio = estimatedBaseArea / usableA4Area;
+  // 多分区模块可沿标题栏绕排并平滑缩放到 0.78（保证标称值与 GND 旗标不穿框、不重叠，超出物理舒适容量时自动均衡分页）；
+  // 单体未分组大清单保持 ≥0.88 清晰间距
+  const minReadableScale = isMultiGroup ? 0.78 : 0.88;
+  let compactResult: ReturnType<typeof runLayout> | undefined;
+  if (initialSheets === 1 && areaRatio <= (isMultiGroup ? 1.4 : 0.45)) {
+    const adaptive = Math.max(minReadableScale, Math.min(0.92, Number(Math.sqrt(0.76 / Math.max(0.25, areaRatio)).toFixed(2))));
+    const scales = [...new Set([0.94, 0.88, adaptive, minReadableScale].filter((v) => v >= minReadableScale))].sort((a, b) => b - a);
+    // 优先在标准上区（y >= 210，不探入标题栏左侧）完成单页排版；只有标准上区放不下时才启用标题栏左侧区
+    for (const sc of scales) {
+      compactResult = runLayout(true, false, sc);
+      if (compactResult) break;
+    }
+    if (!compactResult) {
+      for (const sc of scales) {
+        compactResult = runLayout(true, true, sc);
+        if (compactResult) break;
+      }
+    }
+  }
+  const chosen = compactResult ?? runLayout(false, false, 0.88)!;
   return {
     ...spec,
     sheets: chosen.sheets,

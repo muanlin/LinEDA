@@ -582,18 +582,9 @@ export function rankAndFilterLibraryItems(
     deduped.push(item);
   }
 
-  let pool = deduped;
-  if (options.requireLcsc === true) {
-    const officialLcsc = deduped.filter((it) => isOfficialLcscId(it.supplierId));
-    if (officialLcsc.length > 0) {
-      pool = officialLcsc;
-    } else {
-      const withAnyLcsc = deduped.filter((it) => Boolean(it.supplierId && LCSC_ID_RE.test(it.supplierId)));
-      if (withAnyLcsc.length > 0) {
-        pool = withAnyLcsc;
-      }
-    }
-  }
+  const pool = options.requireLcsc === true
+    ? deduped.filter((it) => isOfficialLcscId(it.supplierId))
+    : deduped;
 
   const scoreItem = (it: EdaLibraryDeviceItem): number => {
     let score = 0;
