@@ -38,6 +38,8 @@ import type { V3DocumentBlock } from "./log-codec.ts";
 import {
   buildAttrIndex,
   classifySchComponent,
+  componentDisplayName,
+  deviceAttributes,
   getAttrString,
   resolveComponentFootprintUuid,
   resolveComponentSymbolUuid,
@@ -241,7 +243,8 @@ function extractSheetGeometry(sheet: LoadedSheetFile): Eprj3SheetGeometry {
     const nonEmpty = (s: string | undefined): string | undefined =>
       s !== undefined && s.trim() !== "" ? s.trim() : undefined;
     const value =
-      nonEmpty(getAttrString(attrIndex, rec.id, "Name")) ??
+      componentDisplayName(getAttrString(attrIndex, rec.id, "Name"), getAttrString(attrIndex, rec.id, "Value"),
+        kind === "component" ? deviceAttributes(rec, attrIndex, sheet.embeddedDocsByUuid) : undefined) ??
       nonEmpty(getAttrString(attrIndex, rec.id, "Value")) ??
       nonEmpty(deviceName) ??
       "";
@@ -318,12 +321,13 @@ export function parseBoardOutline(pcb: LoadedPcbFile): Eprj3PcbBoardOutline | un
     const path = rec.body["path"];
     if (!Array.isArray(path) || path.length < 5) continue;
 
-    // 矩形格式: ["R", minX, maxY, width, height, rx, ry]
+    // 矩形格式: ["R", minX, maxY, width, height, rotation, isCCW, round?]
     if (path[0] === "R") {
       const minX = asFiniteNumber(path[1]);
       const maxY = asFiniteNumber(path[2]);
       const width = Math.abs(asFiniteNumber(path[3]));
       const height = Math.abs(asFiniteNumber(path[4]));
+      const radius = Math.max(0, Math.min(asFiniteNumber(path[7]), width / 2, height / 2));
       const minY = roundCoord(maxY - height);
       const maxX = roundCoord(minX + width);
       const polygon: readonly PcbPoint[] = [
@@ -335,6 +339,7 @@ export function parseBoardOutline(pcb: LoadedPcbFile): Eprj3PcbBoardOutline | un
       return {
         recordId: rec.id,
         bbox: { minX, minY, maxX, maxY },
+        ...(radius ? { cornerRadiusMil: radius } : {}),
         widthMil: asPcbMil(width),
         heightMil: asPcbMil(height),
         polygon
@@ -345,6 +350,7 @@ export function parseBoardOutline(pcb: LoadedPcbFile): Eprj3PcbBoardOutline | un
     const polygon: PcbPoint[] = [];
     for (let i = 0; i < path.length; i += 1) {
       const token = path[i];
+      if (token === "ARC") { i += 1; continue; } // 跳过圆心角，下一对数字为终点。
       if (typeof token === "string") continue;
       const next = path[i + 1];
       if (typeof token === "number" && typeof next === "number") {
@@ -354,9 +360,13 @@ export function parseBoardOutline(pcb: LoadedPcbFile): Eprj3PcbBoardOutline | un
     }
     if (polygon.length >= 3) {
       const bbox = computeBBox(polygon);
+      const rounded = path.length === 30 && [5, 12, 19, 26].every((i) =>
+        path[i - 3] === "L" && path[i] === "ARC" && path[i + 1] === 90);
+      const radius = rounded ? polygon[0]!.x - bbox.minX : 0;
       return {
         recordId: rec.id,
         bbox,
+        ...(radius > 0 ? { cornerRadiusMil: radius } : {}),
         widthMil: asPcbMil(bbox.maxX - bbox.minX),
         heightMil: asPcbMil(bbox.maxY - bbox.minY),
         polygon
@@ -537,6 +547,34 @@ function extractSlots(
   return slots;
 }
 
+export function extractTopSilk(pcb: LoadedPcbFile) {
+  const labels = [];
+  for (const rec of pcb.mainDoc.activeList) {
+    if (rec.body["layerId"] !== 3) continue;
+    const label = rec.type === "STRING" ? rec.body["text"] :
+      rec.type === "ATTR" && rec.body["key"] === "Designator" && rec.body["valueVisible"] === true ? rec.body["value"] : undefined;
+    const val = typeof label === "string" ? label.trim() : "";
+    const ax = typeof rec.body["x"] === "number" ? rec.body["x"] : undefined;
+    const ay = typeof rec.body["y"] === "number" ? rec.body["y"] : undefined;
+    if (!val || ax === undefined || ay === undefined) continue;
+    const fontSize = typeof rec.body["fontSize"] === "number" && rec.body["fontSize"] > 0 ? rec.body["fontSize"] : 32;
+    const angle = typeof rec.body["angle"] === "number" ? ((Math.round(rec.body["angle"]) % 360) + 360) % 360 : 0;
+    const isVertical = angle === 90 || angle === 270;
+    const textLen = Math.max(fontSize, val.length * fontSize * 0.75);
+    const w = isVertical ? fontSize : textLen;
+    const h = isVertical ? textLen : fontSize;
+    const origin = typeof rec.body["origin"] === "string" ? rec.body["origin"].toUpperCase() : "CENTER";
+    // LEFT_BOTTOM 锚点随文字旋转，90° 时字高占据锚点左侧。
+    const x = angle === 90 || angle === 180 ? ax - w : ax;
+    const y = angle === 180 || angle === 270 ? ay - h : ay;
+    const silkBox: BoundingBox2D = origin.startsWith("LEFT_BOTTOM")
+      ? { minX: x, minY: y, maxX: x + w, maxY: y + h }
+      : { minX: ax - w / 2, minY: ay - h / 2, maxX: ax + w / 2, maxY: ay + h / 2 };
+    labels.push({ text: val, anchor: pcbPoint(ax, ay), box: silkBox });
+  }
+  return labels;
+}
+
 function extractPcbGeometry(pcb: LoadedPcbFile): Eprj3PcbGeometry {
   const attrIndex = buildAttrIndex(pcb.mainDoc);
   const padNetIndex = buildPadNetIndex(pcb);
@@ -625,6 +663,15 @@ function extractPcbGeometry(pcb: LoadedPcbFile): Eprj3PcbGeometry {
   }
 
   const outline = parseBoardOutline(pcb);
+  const pours = pcb.mainDoc.activeList.filter(r => r.type === "POUR").map(({ id, body }) => {
+    const fill = pcb.mainDoc.activeRecords.get(JSON.stringify(["POURED", id]))?.body["pourFill"];
+    return {
+      netName: typeof body["netName"] === "string" ? body["netName"] : "",
+      layerId: asFiniteNumber(body["layerId"]), path: body["path"], pourType: body["pourType"],
+      width: body["width"], order: body["order"], keepIsland: body["keepIsland"],
+      filled: Array.isArray(fill) && fill.length > 0
+    };
+  });
   return {
     pcbName: pcb.pcbName,
     relPath: pcb.relPath,
@@ -632,8 +679,9 @@ function extractPcbGeometry(pcb: LoadedPcbFile): Eprj3PcbGeometry {
     components,
     tracks,
     vias,
+    topSilk: extractTopSilk(pcb),
     ...(slots.length ? { slots } : {}),
-    ...(pcb.mainDoc.activeList.some((record) => record.type === "POUR") ? { hasPours: true } : {}),
+    ...(pours.length ? { hasPours: true, pours } : {}),
     hasBottomLayerComponents,
     warnings
   };

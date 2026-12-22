@@ -1,6 +1,6 @@
 {
   "name": "lineda",
-  "version": "1.3.1",
+  "version": "1.4.0",
   "license": "MIT",
   "author": "muanlin",
   "homepage": "https://github.com/muanlin/LinEDA#readme",
@@ -112,10 +112,11 @@
     "permissionTier": "workspace-write"
   },
   "dependencies": {
-    "lincode": "file:deps/lincode-1.6.3.tgz"
+    "lincode": "file:deps/lincode-1.6.4.tgz"
   },
   "files": [
-    "dist",
+    "dist/**/*.js",
+    "dist/**/*.d.ts",
     "configs",
     "assets",
     "app-brand.json",
@@ -144,7 +145,7 @@
     "dev:tui": "node --conditions=lineda-source bin/lineda.ts --config configs/eda-mock-tui.yaml",
     "dev:web": "node --conditions=lineda-source bin/lineda.ts --config configs/eda-web.yaml",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/unit/version.test.ts tests/contracts/architecture-boundaries.test.ts tests/unit/model-bailian.test.ts tests/unit/eda-eprj3-codec.test.ts tests/unit/eda-eprj3-engine.test.ts tests/unit/eda-cli-library.test.ts tests/unit/eda-verify.test.ts tests/unit/eda-phase5.test.ts tests/unit/eda-client-drc-output.test.ts tests/unit/eda-screenshot-png.test.ts tests/unit/eda-sheet-wire-simplification.test.ts tests/unit/eda-placement-connectivity.test.ts tests/unit/eda-p0-p1-fixes.test.ts tests/unit/eda-v2-quality.test.ts tests/unit/eda-v3-openability-readability.test.ts tests/unit/eda-jlc-skill.test.ts tests/unit/eda-quality-optimization.test.ts tests/unit/eda-phase12-hardening.test.ts tests/unit/eda-cli-native-refactor.test.ts tests/unit/eda-publish-resilience.test.ts tests/unit/eda-research-and-autoplace.test.ts tests/unit/eda-precheck-diagnostics.test.ts tests/unit/eda-schematic-polish-and-manual-routing.test.ts tests/integration/eda-web-panel.test.ts tests/integration/eda-host.test.ts tests/integration/eda-configs.test.ts tests/integration/lineda-updater.test.ts"
+    "test": "node --test \"tests/contracts/*.test.ts\" \"tests/unit/*.test.ts\" && node --test --test-concurrency=1 \"tests/integration/*.test.ts\""
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

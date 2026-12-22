@@ -264,6 +264,10 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
   if (widthMm <= 0 || heightMm <= 0) {
     throw new Error("design.board.widthMm 与 heightMm 必须大于 0");
   }
+  const cornerRadiusMm = optNumber(b, "cornerRadiusMm", "design.board");
+  if (cornerRadiusMm !== undefined && (cornerRadiusMm < 0 || cornerRadiusMm * 2 > Math.min(widthMm, heightMm))) {
+    throw new Error("design.board.cornerRadiusMm 必须在 0 至板框短边一半之间");
+  }
   const layersRaw = optNumber(b, "layers", "design.board");
   if (
     layersRaw !== undefined &&
@@ -279,6 +283,7 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
   const board: DesignBoardSpec = {
     widthMm,
     heightMm,
+    ...(cornerRadiusMm !== undefined ? { cornerRadiusMm } : {}),
     ...(layersRaw !== undefined ? { layers: layersRaw } : {}),
     ...(originXMil !== undefined ? { originXMil } : {}),
     ...(originYMil !== undefined ? { originYMil } : {})
@@ -541,11 +546,14 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
     let edgeAccess: NonNullable<DesignSpec["pcb"]>["edgeAccess"];
     if (pcbRaw["edgeAccess"] !== undefined) {
       if (!Array.isArray(pcbRaw["edgeAccess"])) throw new Error("design.pcb.edgeAccess 必须是数组");
+      const seenAccess = new Set<string>();
       edgeAccess = pcbRaw["edgeAccess"].map((entry: unknown, index) => {
         const ctx = `design.pcb.edgeAccess[${index}]`;
         if (!isRecord(entry)) throw new Error(`${ctx} 必须是对象`);
         const ref = reqString(entry, "ref", ctx);
         const edge = reqString(entry, "edge", ctx);
+        if (seenAccess.has(ref)) throw new Error(`${ctx} 同一位号 ${ref} 只能声明一个板边约束`);
+        seenAccess.add(ref);
         if (edge !== "left" && edge !== "right" && edge !== "top" && edge !== "bottom") {
           throw new Error(`${ctx} 的 edge 必须是 left、right、top 或 bottom`);
         }
@@ -566,11 +574,15 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
       const clearanceMil = optNumber(placement, "clearanceMil", "design.pcb.autoPlace");
       const trialRoute = placement["trialRoute"];
       const compactBoard = placement["compactBoard"];
+      const emitterArrayStyle = placement["emitterArrayStyle"];
       const trackRules = placement["trackRules"] === undefined ? undefined : parseTrackRules(placement["trackRules"]);
       const routeClearanceMil = optNumber(placement, "routeClearanceMil", "design.pcb.autoPlace");
       if (routeClearanceMil !== undefined && routeClearanceMil <= 0) throw new Error("routeClearanceMil 必须大于零");
       if (trialRoute !== undefined && typeof trialRoute !== "boolean") throw new Error("trialRoute 必须是布尔值");
       if (compactBoard !== undefined && typeof compactBoard !== "boolean") throw new Error("compactBoard 必须是布尔值");
+      if (emitterArrayStyle !== undefined && emitterArrayStyle !== "row" && emitterArrayStyle !== "ring") {
+        throw new Error("emitterArrayStyle 必须是 row 或 ring");
+      }
       const rawProximity = placement["proximity"];
       if (rawProximity !== undefined && !Array.isArray(rawProximity)) {
         throw new Error("design.pcb.autoPlace.proximity 必须是数组");
@@ -593,6 +605,7 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
       autoPlace = {
         ...(trialRoute ? { trialRoute } : {}),
         ...(compactBoard !== undefined ? { compactBoard } : {}),
+        ...(emitterArrayStyle !== undefined ? { emitterArrayStyle } : {}),
         ...(trackRules ? { trackRules } : {}),
         ...(routeClearanceMil !== undefined ? { routeClearanceMil } : {}),
         ...(marginMil !== undefined ? { marginMil } : {}),

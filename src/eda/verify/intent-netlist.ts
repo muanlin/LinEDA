@@ -37,6 +37,10 @@ const PWR_RE = /^(vcc|vdd|vbus|vin|vout|vbat|\+?3v3|\+?5v|\+?12v|\+?24v|\+?1v8)$
 const SW_PIN_RE = /^(sw|lx|ph|switch)(\d*)$/i;
 const BOOT_PIN_RE = /^(boot|bst|btst)(\d*)$/i;
 const RT_PIN_RE = /^(rt|rt\/clk|freq|fset|osc)$/i;
+const isCapacitor = (ref: string, symbol = "") => /^(?:C|CAP|CAPACITOR)$/i.test(symbol) ||
+  /^C(?:\d|[A-Z_]*\d|BOOT|IN|OUT|FF|COMP|DEC)/i.test(ref);
+const isResistor = (ref: string, symbol = "") => /^(?:R|RES|RESISTOR)$/i.test(symbol) ||
+  /^R(?:\d|[A-Z_]*\d|FB|EN|RT|PU|PD|LED)/i.test(ref);
 
 function parseLeadingEngineeringValue(raw: string): number | undefined {
   const direct = parseEngineeringValue(raw);
@@ -308,12 +312,8 @@ export function runDesignIntentGate(
   }
 
   // I006–I009 自动兜底：检测所有带 SW/BOOT/RT 引脚的 DC-DC/Buck 开关电源 IC 拓扑暗知识
-  const isCapRef = (ref: string): boolean =>
-    specCompMap.get(ref)?.symbol.toUpperCase() === "CAP" ||
-    /^C(?:\d|[A-Z_]*\d|BOOT|IN|OUT|FF|COMP|DEC)/i.test(ref);
-  const isResRef = (ref: string): boolean =>
-    specCompMap.get(ref)?.symbol.toUpperCase() === "RES" ||
-    /^R(?:\d|[A-Z_]*\d|FB|EN|RT|PU|PD|LED)/i.test(ref);
+  const isCapRef = (ref: string) => isCapacitor(ref, specCompMap.get(ref)?.symbol);
+  const isResRef = (ref: string) => isResistor(ref, specCompMap.get(ref)?.symbol);
   const isCatchDiodeRef = (ref: string): boolean => {
     const sc = specCompMap.get(ref);
     const info = schCompMap.get(ref);
@@ -486,14 +486,49 @@ export function runDesignIntentGate(
     }
   }
 
-  // 遍历 DesignSpec.intent 显式声明的硬件意图规则
-  for (const rule of spec?.intent ?? []) {
+  if (spec?.intent?.length) findings.push(...checkDeclaredIntent(spec, schNetlist.pinToNet,
+    new Map([...schCompMap].map(([ref, info]) => [ref, info.comp])), pcbCompMap));
+  return findings;
+}
+
+type IntentPart = {
+  readonly pins: readonly { readonly name: string; readonly number: string }[];
+  readonly deviceName?: string;
+  readonly value?: string;
+};
+
+/** 原理图定稿前用声明网表，工程回读后只用实测引脚网络。距离只在有 PCB 几何时检查。 */
+export function checkDeclaredIntent(
+  spec: DesignSpec, pinToNet: ReadonlyMap<string, string>, schCompMap: ReadonlyMap<string, IntentPart>,
+  pcbCompMap?: ReadonlyMap<string, Eprj3PcbComponentGeometry>
+): EdaVerifyFinding[] {
+  const findings: EdaVerifyFinding[] = [];
+  const specCompMap = new Map(spec.components.map(c => [c.ref, c]));
+  const getCompValue = (ref: string) => specCompMap.get(ref)?.value ?? schCompMap.get(ref)?.value ?? "";
+  const isCapRef = (ref: string) => isCapacitor(ref, specCompMap.get(ref)?.symbol);
+  const isResRef = (ref: string) => isResistor(ref, specCompMap.get(ref)?.symbol);
+  const power = collectSemanticPowerNets(spec);
+  const members = new Map<string, number>();
+  for (const net of pinToNet.values()) members.set(net, (members.get(net) ?? 0) + 1);
+  const getTwoPinNets = (ref: string) => {
+    const numbers = [...new Set(schCompMap.get(ref)?.pins.map(p => p.number))];
+    return numbers.length === 2 ? numbers.map(n => pinToNet.get(ref + "." + n)) : [];
+  };
+  for (const rule of spec.intent ?? []) {
+    const missing = rule.refs.filter(ref => !schCompMap.has(ref));
+    const minimum = rule.kind === "usb_c_cc" ? 3 : rule.kind === "diff_pair" ? 0 : 2;
+    if (rule.refs.length < minimum || missing.length || new Set(rule.refs).size !== rule.refs.length) {
+      findings.push({ gate: "intent", code: "I012", severity: "error", objects: rule.refs,
+        message: rule.kind + " 引用缺失或重复（至少 " + minimum + " 个器件）：" + (missing.length ? missing : rule.refs).join("、"),
+        fixHint: "核对 intent.refs 与原理图位号，按独立回路分条声明。" });
+      continue;
+    }
     switch (rule.kind) {
       case "usb_c_cc": {
         const [connRef, r1Ref, r2Ref] = rule.refs;
         if (!connRef || !r1Ref || !r2Ref) break;
-        const cc1Net = schNetlist.pinToNet.get(`${connRef}.A5`);
-        const cc2Net = schNetlist.pinToNet.get(`${connRef}.B5`);
+        const cc1Net = pinToNet.get(`${connRef}.A5`);
+        const cc2Net = pinToNet.get(`${connRef}.B5`);
         if (!cc1Net || !cc2Net) {
           findings.push({
             gate: "intent",
@@ -550,51 +585,69 @@ export function runDesignIntentGate(
       }
 
       case "ldo_decoupling": {
-        const icRef = rule.refs[0];
-        const capRefs = rule.refs.slice(1);
-        if (!icRef || capRefs.length === 0) break;
-        const icPcb = pcbCompMap.get(icRef);
-        const maxDistMil =
-          typeof rule.params?.["maxDistanceMil"] === "number"
-            ? rule.params["maxDistanceMil"]
-            : 600;
-
-        for (const capRef of capRefs) {
-          const [n1, n2] = getTwoPinNets(capRef);
-          const hasGnd = (n1 !== undefined && GND_RE.test(n1)) || (n2 !== undefined && GND_RE.test(n2));
-          const hasNonGnd =
-            (n1 !== undefined && !GND_RE.test(n1)) || (n2 !== undefined && !GND_RE.test(n2));
-          if (!hasGnd || !hasNonGnd) {
-            findings.push({
-              gate: "intent",
-              code: "I002",
-              severity: "error",
-              message: `去耦电容 '${capRef}' 未跨接在电源轨与地之间（当前: ${n1 ?? "?"} / ${n2 ?? "?"}）`,
-              objects: [icRef, capRef],
-              fixHint: `请将 '${capRef}' 一端接 '${icRef}' 电源/输出轨，另一端就近接 GND`
-            });
-          }
-          const capPcb = pcbCompMap.get(capRef);
-          if (icPcb && capPcb) {
-            const dist = roundCoord(
-              Math.hypot(icPcb.origin.x - capPcb.origin.x, icPcb.origin.y - capPcb.origin.y),
-              1
-            );
-            if (dist > maxDistMil) {
-              findings.push({
-                gate: "intent",
-                code: "I002",
-                severity: "warning",
-                message: `去耦电容 '${capRef}' 距离稳压芯片 '${icRef}' 过远（中心距 ${dist} mil > ${maxDistMil} mil）`,
-                location: { x: capPcb.origin.x, y: capPcb.origin.y, unit: "pcb_mil" },
-                objects: [icRef, capRef],
-                measured: dist,
-                threshold: maxDistMil,
-                fixHint: `请将 '${capRef}' 尽量贴近 '${icRef}' 对应 VIN/VOUT 与 GND 引脚以减小回路电感`
-              });
+        const max = rule.params?.["maxDistanceMil"];
+        const maxDistMil = typeof max === "number" ? max : 600;
+        const invalid = (refs: string[], message: string) => findings.push({
+          gate: "intent", code: "I002", severity: "error", objects: refs, message,
+          fixHint: "每条 ldo_decoupling 按 [芯片, 去耦电容…] 声明。核对芯片的电源脚、局部参考地和电容实际两端，滤波电阻写入 decisions。"
+        });
+        // 兼容多组旧声明。顺序指定所属芯片，电容还必须实际跨接该芯片的供电与回流网络。
+        let icRef: string | undefined;
+        let count = 0;
+        const supplies = new Set<string>(), returns = new Set<string>(), connected = new Set<string>();
+        for (const ref of rule.refs) {
+          const pins = schCompMap.get(ref)!.pins;
+          if (pins.length >= 3 && !isCapRef(ref) && !isResRef(ref)) {
+            if (icRef && !count) invalid([icRef], icRef + " 未指定去耦电容");
+            icRef = ref;
+            count = 0;
+            supplies.clear();
+            returns.clear();
+            connected.clear();
+            for (const pin of pins) {
+              const net = pinToNet.get(ref + "." + pin.number);
+              if (!net) continue;
+              connected.add(net);
+              const name = pin.name.trim();
+              if (isGroundNet(name) || /^(?:AVSS|DVSS|V-)$/i.test(name)) returns.add(net);
+              else if (/^(?:[ADP]?V(?:CC|DD|IN|OUT|BAT|BUS|SYS|REG|SUP)|BAT|V\+)(?:\d+|_.*)?$/i.test(name) ||
+                  (/^(?:IN|OUT)$/i.test(name) && power.has(net))) supplies.add(net);
             }
+            continue;
           }
+          if (icRef && isResRef(ref) && pins.length === 2) {
+            if (!getTwoPinNets(ref).some(net => net && supplies.has(net))) {
+              invalid([icRef, ref], ref + " 未连接到 " + icRef + " 的供电引脚，无法作为电源滤波支路解释");
+            }
+            continue;
+          }
+          if (!icRef || !isCapRef(ref) || pins.length !== 2) {
+            invalid([ref], ref + " 无法确定所属芯片或两端电容身份");
+            continue;
+          }
+          count++;
+          const [a, b] = getTwoPinNets(ref);
+          const across = (rail: string, ret: string) =>
+            !isGroundNet(rail) && !returns.has(rail) &&
+            (supplies.size ? supplies.has(rail) : connected.has(rail) && power.has(rail)) &&
+            (returns.size ? returns.has(ret) : connected.has(ret) && isGroundNet(ret));
+          if (!a || !b || a === b || !(across(a, b) || across(b, a))) {
+            invalid([icRef, ref], ref + " 未跨接 " + icRef + " 的供电与参考地（当前 " + (a ?? "?") + " / " + (b ?? "?") +
+              "，电源脚网络 " + ([...supplies].join("、") || "未知") + "，参考地 " + ([...returns].join("、") || "未知") + "）");
+            continue;
+          }
+          const ic = pcbCompMap?.get(icRef), cap = pcbCompMap?.get(ref);
+          if (!ic || !cap) continue;
+          const dist = roundCoord(Math.hypot(ic.origin.x - cap.origin.x, ic.origin.y - cap.origin.y), 1);
+          if (dist > maxDistMil) findings.push({
+            gate: "intent", code: "I002", severity: "warning",
+            message: "去耦电容 " + ref + " 距 " + icRef + " 过远（中心距 " + dist + " mil > " + maxDistMil + " mil）",
+            location: { x: cap.origin.x, y: cap.origin.y, unit: "pcb_mil" },
+            objects: [icRef, ref], measured: dist, threshold: maxDistMil,
+            fixHint: "请将电容靠近对应供电和回流引脚，减小回路面积。"
+          });
         }
+        if (!icRef || !count) invalid(icRef ? [icRef] : [], (icRef ?? "去耦规则") + " 缺少芯片或去耦电容");
         break;
       }
 
@@ -662,7 +715,7 @@ export function runDesignIntentGate(
       case "diff_pair": {
         const netP = typeof rule.params?.["netP"] === "string" ? rule.params["netP"] : undefined;
         const netN = typeof rule.params?.["netN"] === "string" ? rule.params["netN"] : undefined;
-        if (netP && !schNetlist.nets.has(netP)) {
+        if (netP && !members.has(netP)) {
           findings.push({
             gate: "intent",
             code: "I005",
@@ -672,7 +725,7 @@ export function runDesignIntentGate(
             fixHint: `请核实差分对网络 '${netP}' 连线与命名`
           });
         }
-        if (netN && !schNetlist.nets.has(netN)) {
+        if (netN && !members.has(netN)) {
           findings.push({
             gate: "intent",
             code: "I005",
@@ -691,11 +744,10 @@ export function runDesignIntentGate(
           const info = schCompMap.get(ref);
           return comp?.symbol.toUpperCase() === "LED" || /^LED(?:\d|_)/i.test(ref) ||
             (/^D(?:\d|_)/i.test(ref) && /^LED(?:\d|[_-])/i.test(comp?.footprint ?? "")) ||
-            /^LED/i.test(info?.deviceName ?? "") || /^LED/i.test(info?.value ?? "");
+            /^LED/i.test(info?.deviceName ?? comp?.device ?? "") || /^LED/i.test(info?.value ?? comp?.value ?? "");
         });
         const resRefs = rule.refs.filter((ref) => isResRef(ref) && !ledRefs.includes(ref));
-        const missing = rule.refs.filter((ref) => !schCompMap.has(ref));
-        if (!ledRefs.length || !resRefs.length || missing.length) {
+        if (!ledRefs.length || !resRefs.length) {
           findings.push({
             gate: "intent",
             code: "I003",
@@ -704,11 +756,15 @@ export function runDesignIntentGate(
             objects: [...rule.refs],
             fixHint: "请核对意图中的 LED 和电阻位号"
           });
+          break;
         }
         const sharedNet = (led: string, res: string): boolean => {
           const ln = getTwoPinNets(led);
           const rn = getTwoPinNets(res);
-          return ln.some((net) => net !== undefined && !isGroundNet(net) && !isPowerNet(net) && rn.includes(net));
+          // 独立串联节点只能连接这两个端点，电阻并联、浮空或多路共用均不能通过。
+          if (!ln[0] || !ln[1] || !rn[0] || !rn[1] || new Set([...ln, ...rn]).size !== 3) return false;
+          return ln.some(net => net !== undefined && members.get(net) === 2 &&
+            !isGroundNet(net) && !power.has(net) && !PWR_RE.test(net) && rn.includes(net));
         };
         const used = new Set<string>();
         for (const led of ledRefs) {
@@ -721,7 +777,27 @@ export function runDesignIntentGate(
             fixHint: "请核对该 LED 与限流电阻的串联网络"
           });
         }
-        for (const res of resRefs.filter((ref) => !used.has(ref))) {
+        const extra = resRefs.filter(ref => !used.has(ref));
+        // 兼容将整个驱动级列入 refs 的旧定稿。仅与驱动器件共享信号节点的电阻可作上下文。
+        const driverSignals = new Set<string>();
+        for (const ref of rule.refs) {
+          const pins = schCompMap.get(ref)!.pins;
+          if (pins.length < 3 || ledRefs.includes(ref) || resRefs.includes(ref)) continue;
+          for (const pin of pins) {
+            const net = pinToNet.get(ref + "." + pin.number);
+            if (net && !power.has(net) && !isGroundNet(net)) driverSignals.add(net);
+          }
+        }
+        if (extra.length && used.size === ledRefs.length &&
+            extra.every(ref => getTwoPinNets(ref).some(net => net && driverSignals.has(net)))) {
+          findings.push({
+            gate: "intent", code: "I003", severity: "warning", objects: extra,
+            message: "已逐灯匹配独立串联电阻 " + [...used].join("、") + "。其他电阻 " + extra.join("、") + " 未作为直接限流电阻校验。",
+            fixHint: "将驱动、偏置与滤波说明放入 decisions，另行核对这些回路。"
+          });
+          break;
+        }
+        for (const res of extra) {
           findings.push({
             gate: "intent", code: "I003", severity: "error",
             message: `限流电阻 '${res}' 未匹配到 LED`,
@@ -734,9 +810,9 @@ export function runDesignIntentGate(
       case "buck_converter": {
         const [icRef, inductorRef] = rule.refs;
         if (!icRef || !inductorRef) break;
-        const icComp = schCompMap.get(icRef)?.comp;
+        const icComp = schCompMap.get(icRef);
         const swPin = icComp?.pins.find((p) => SW_PIN_RE.test(p.name.trim()));
-        const swNet = swPin ? schNetlist.pinToNet.get(`${icRef}.${swPin.number}`) : undefined;
+        const swNet = swPin ? pinToNet.get(`${icRef}.${swPin.number}`) : undefined;
         const [l1, l2] = getTwoPinNets(inductorRef);
         if (swNet && l1 !== swNet && l2 !== swNet) {
           findings.push({

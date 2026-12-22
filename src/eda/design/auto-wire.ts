@@ -907,6 +907,7 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
     return true;
   };
 
+  const crossSheetNets = new Set<string>();
   const flagTextBox = (
     kind: "ground" | "power" | "port",
     fx: number,
@@ -922,8 +923,8 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
       return { sheet: "", ref: netName, minX: fx - 16, minY: fy - 16, maxX: fx + 16, maxY: fy - 2 };
     }
     const r = ((rot % 360) + 360) % 360;
-    // 单图页使用文字标签，没有跨页端口的菱形。多留 34 单位会挤掉相邻电源旗标的可用空间。
-    if ((spec.sheets?.length ?? 1) === 1) {
+    // 多页工程里的同页信号也写作 NetLabel，不占用跨页端口的菱形空间。
+    if (!crossSheetNets.has(netName)) {
       return { sheet: "", ref: netName, minX: fx - (r === 180 ? textW : 0),
         maxX: fx + (r === 180 ? 0 : textW), minY: fy - 2, maxY: fy + 10 };
     }
@@ -1386,6 +1387,7 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
       bySheet.set(p.sheet, list);
     }
     const isCrossSheet = bySheet.size > 1;
+    if (isCrossSheet) crossSheetNets.add(netName);
 
     for (const [sheet, sheetPins] of bySheet.entries()) {
       const unattached = sheetPins.filter((p) => !isPinAlreadyAttached(p, netName));
@@ -1496,15 +1498,16 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
     }
   }
 
-  // 同页端口可沿已有直线外移，给后放置的相邻旗标留出文字空间。
-  if ((spec.sheets?.length ?? 1) === 1) {
+  // 自动生成的同页标签可沿已有直线外移，给后放置的相邻旗标留出文字空间。
+  const firstGeneratedFlag = spec.sch.flags?.length ?? 0;
+  if (flags.length > firstGeneratedFlag) {
     const gap = (a: SheetBodyBox, b: SheetBodyBox): number => Math.hypot(
       Math.max(0, a.minX - b.maxX, b.minX - a.maxX),
       Math.max(0, a.minY - b.maxY, b.minY - a.maxY)
     );
-    for (let i = 0; i < flags.length; i += 1) {
+    for (let i = firstGeneratedFlag; i < flags.length; i += 1) {
       const f = flags[i]!;
-      if (f.kind !== "port") continue;
+      if (f.kind !== "port" || crossSheetNets.has(f.net)) continue;
       const sheet = f.sheet ?? defaultSheet;
       const matches = wires.filter((w) => (w.sheet ?? defaultSheet) === sheet && w.net === f.net &&
         (Math.hypot(w.points[0]![0] - f.x, w.points[0]![1] - f.y) <= SNAP_EPS ||

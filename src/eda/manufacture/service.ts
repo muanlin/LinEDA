@@ -9,7 +9,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { basename } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { isGroundNet } from "../shared/pcb-geometry.ts";
+import { plannedGroundNet } from "../shared/pcb-geometry.ts";
+import { boardSnapshot, changedBoardFields, layoutSnapshot } from "../shared/board-snapshot.ts";
 import type {
   EdaAutoRouteResult,
   EdaClientDfmIssue,
@@ -51,8 +52,9 @@ import type {
   JlcCliService
 } from "../contracts/eda.ts";
 import { resolveSafeExistingPath, resolveSafeWritePath } from "lincode/workspace";
-import { autoRoutePcbGeometry, type AutoRoutePcbOptions, type AutoRoutePcbResult } from "../design/auto-route.ts";
+import { autoRoutePcbGeometry, planRatlineRepair, pruneSignalBranches, routeFailureFacts, type AutoRoutePcbOptions, type AutoRoutePcbResult } from "../design/auto-route.ts";
 import { connectorMouth, reversedMouth, findPlacementRepair } from "../design/auto-place.ts";
+import { changedEdgePlacements, localHeading } from "../design/edge-access.ts";
 import {
   isRouteTrackCovered, isRouteViaPresent, POSITION_TOLERANCE_MIL, SLOT_CLEARANCE_MIL,
   prepareRouteTracks, prepareTransactionOps, projectCopper, recoverRouteGaps, trackSlotConflict, uncoveredRouteSegments, viaSlotConflict
@@ -65,6 +67,7 @@ import { parseBoardOutline } from "../eprj3/geometry.ts";
 import { annotateRatlines } from "../design/ratline-annotation.ts";
 import { renderOfflinePcbPng, renderOfflineSchematicPng } from "./offline-preview.ts";
 import { hasVisiblePngContent } from "./png-check.ts";
+import { createRouteStateStore, type PendingRouteRecord } from "./route-state.ts";
 
 /** 默认使用独立无头会话执行；但若已开启 Live Watch（可见窗口已打开同一工程），改为复用附着会话避免双开同一 .eprj3 导致截图/导出阻塞超时 */
 async function runIsolatedHeadless<T>(
@@ -212,46 +215,12 @@ function transactionDiskMismatches(
 }
 
 function transactionGeometrySnapshot(board: Eprj3PcbGeometry): string {
-  const components = board.components.map((part) => ({
-    ref: part.designator,
-    origin: part.origin,
-    angle: part.angle,
-    layerId: part.layerId
-  })).sort((a, b) => a.ref.localeCompare(b.ref));
-  const tracks = board.tracks.map((track) => ({
-    net: track.netName,
-    layerId: track.layerId,
-    width: track.width,
-    start: track.start,
-    end: track.end
-  })).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
-  const vias = board.vias.map((via) => ({
-    net: via.netName,
-    center: via.center,
-    holeDiameter: via.holeDiameter,
-    viaDiameter: via.viaDiameter
-  })).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
-  return JSON.stringify({ components, tracks, vias });
+  return JSON.stringify(boardSnapshot(board));
 }
 
-function rollbackDiskMismatch(
-  expected: Eprj3PcbGeometry,
-  actual: Eprj3PcbGeometry
-): string {
-  const brief = (board: Eprj3PcbGeometry) => ({
-    components: board.components.map((part) => ({
-      ref: part.designator, origin: part.origin, angle: part.angle, layerId: part.layerId
-    })),
-    tracks: board.tracks.map((track) => ({
-      net: track.netName, layerId: track.layerId, width: track.width,
-      start: track.start, end: track.end
-    })),
-    vias: board.vias.map((via) => ({
-      net: via.netName, center: via.center,
-      holeDiameter: via.holeDiameter, viaDiameter: via.viaDiameter
-    }))
-  });
-  return `V555 回滚后磁盘几何未恢复；期望 ${JSON.stringify(brief(expected))}；实际 ${JSON.stringify(brief(actual))}`;
+function rollbackDiskMismatch(expected: Eprj3PcbGeometry, actual: Eprj3PcbGeometry): string {
+  const changed = changedBoardFields(boardSnapshot(expected), boardSnapshot(actual));
+  return "V555 回滚后磁盘几何未恢复，差异字段 " + changed.join("、");
 }
 
 const WAIT_LIST_HELPER = `
@@ -2232,25 +2201,10 @@ export function createEdaManufactureService(
   cli: JlcCliService,
   eprj3: Eprj3EngineService
 ): EdaManufactureService {
-  // 缓存经 eda_pcb_rules 配置的线宽/间距规则，自动同步给 netclass_astar 布线器，保持客户端规则管理器与本地布线器一致
-  const routeOptionsByProject = new Map<string, AutoRoutePcbOptions>();
-  const pendingRoutes = new Map<string, {
-    readonly layout: string;
-    readonly planeNet?: string | undefined;
-    clientMissingTracks?: number;
-    diskMissingBeforeClose?: number;
-    readonly relPath: string;
-    readonly plan: AutoRoutePcbResult;
-    committed?: boolean | undefined;
-    /** 客户端保存回执与磁盘覆盖、飞线检查分别记录。 */
-    readonly previous?: EdaAutoRouteResult | undefined;
-    savedConfirmed?: boolean | undefined;
-    clientError?: string | undefined;
-    /** 客户端写入后未能确认的走线与过孔数量（已按连通性核对）。 */
-    unconfirmed?: number | undefined;
-  }>();
+  // 持久化经 eda_pcb_rules 配置的线宽/间距规则与待核对布线回执，支持跨进程中断恢复
+  const routeState = createRouteStateStore(workspaceRoot);
   function assertRouteSettled(path: string): void {
-    if (pendingRoutes.has(process.platform === "win32" ? path.toLowerCase() : path)) {
+    if (routeState.hasPendingRoute(path)) {
       throw new Error("上一批布线落盘待核对，停止改板。先用 eda_pcb_autoroute(verifyOnly=true) 回读。");
     }
   }
@@ -2267,13 +2221,13 @@ export function createEdaManufactureService(
   }
 
   function layoutKey(board: Eprj3PcbGeometry): string {
-    return createHash("sha256").update(JSON.stringify([board.relPath, board.outline, board.components, board.slots])).digest("hex");
+    return createHash("sha256").update(JSON.stringify([board.relPath, layoutSnapshot(board)])).digest("hex");
   }
 
   const service: EdaManufactureService = {
     assertScriptAllowed(path) {
       if (path) assertRouteSettled(path);
-      else if (pendingRoutes.size) throw new Error("布线落盘待核对，禁止停服或执行无工程上下文的 CLI 脚本");
+      else if (routeState.hasAnyPendingRoute()) throw new Error("布线落盘待核对，禁止停服或执行无工程上下文的 CLI 脚本");
     },
     async exportClientNetlist(projectDir: string): Promise<EdaClientNetlistResult> {
       const value = await runIsolatedHeadless(cli, projectDir, async (sess) => {
@@ -2759,25 +2713,11 @@ export function createEdaManufactureService(
       // 用本地几何标注每个端点，省去模型从坐标反推焊盘、层与补线参数的推理
       const geometry = total ? await eprj3.queryGeometry(projectDir).catch(() => undefined) : undefined;
       const board = geometry?.pcbs.length === 1 ? geometry.pcbs[0] : undefined;
-      const connections = annotateRatlines(items, board);
-      const operations: EdaPcbTransactionOp[] = [];
-      if (options?.planRepair && options.net && board && !hasMore && total > 0 &&
-          connections.length === total && connections.every((c) => c.net === options.net && c.action !== "inspect")) {
-        const rules = routeOptionsByProject.get(await resolveSafeWritePath(workspaceRoot, projectDir));
-        const plan = autoRoutePcbGeometry(board, { ...rules, onlyNet: options.net });
-        if (plan.ok && plan.routedNets.includes(options.net)) {
-          for (const via of plan.vias) operations.push({ op: "add_via", ...via });
-          for (const track of prepareRouteTracks(board, plan.tracks, plan.vias)) {
-            operations.push({ op: "add_track", ...track });
-          }
-          const projected = projectCopper(board, operations);
-          if (checkTrackViaClearance(projected, rules?.clearanceMil).some((finding) =>
-            finding.objects?.some((id) => id.startsWith("operations["))) ||
-              checkPcbCopperConnectivity(projected).some((finding) => finding.objects?.[0] === options.net)) {
-            operations.length = 0;
-          }
-        }
-      }
+      const connections = annotateRatlines(items, board, options?.planRepair);
+      const operations = options?.planRepair && options.net && board && !hasMore && total > 0 &&
+          connections.length === total && connections.every(c => c.net === options.net)
+        ? planRatlineRepair(board, connections, routeState.getRouteOptions(await resolveSafeWritePath(workspaceRoot, projectDir)))
+        : [];
       let netLengths: Record<string, number> | undefined;
       if (rawLens) {
         const out: Record<string, number> = {};
@@ -2799,7 +2739,7 @@ export function createEdaManufactureService(
           total === 0
             ? `${options?.net ?? "当前 PCB"} 查询范围内飞线为 0，仍须复核铺铜、网表与 DRC`
             : `PCB 当前剩余 ${total} 条未连飞线，${hasMore || unroutedNets.length > 12 ? "部分" : ""}涉及网络：${unroutedNets.slice(0, 12).join(", ") || "(未知)"}。` +
-              (operations.length ? "operations 为单网 A* 候选，核对规则后仅提交一次，再回读并复查飞线与 DRC。"
+              (operations.length ? "operations 仅补所列飞线，核对规则并 dryRun 通过后原样提交一次，不要改用整网 route_net。再回读并复查飞线与 DRC。"
                 : options?.planRepair ? "未得到完整可用路径，核对端点、障碍与规则，禁止直连飞线或盲加过孔。"
                 : "仅对单个未连网络指定 net 与 planRepair=true 请求局部寻路，禁止直连飞线。先完成走线再铺铜，重铺后重新检查飞线与 DRC。")
       };
@@ -2840,7 +2780,7 @@ export function createEdaManufactureService(
             throw new Error(`PCB 线宽规则未应用: ${rule.name}`);
           }
         }
-        const prev = routeOptionsByProject.get(resolvedKey);
+        const prev = routeState.getRouteOptions(resolvedKey);
         const netTrackWidthsMil: Record<string, { readonly defaultMil: number; readonly minMil: number }> = {
           ...(prev?.netTrackWidthsMil ?? {})
         };
@@ -2853,7 +2793,7 @@ export function createEdaManufactureService(
         const nextEdge = req.boardEdgeClearanceMil ?? prev?.boardEdgeMarginMil;
         const nextViaHole = req.viaRule?.holeDefaultMil ?? req.viaRule?.holeMinMil ?? prev?.viaHoleMil;
         const nextViaOuter = req.viaRule?.outerDefaultMil ?? req.viaRule?.outerMinMil ?? prev?.viaDiameterMil;
-        routeOptionsByProject.set(resolvedKey, {
+        await routeState.saveRouteOptions(resolvedKey, {
           ...(Object.keys(netTrackWidthsMil).length > 0 ? { netTrackWidthsMil } : {}),
           ...(typeof nextClearance === "number" ? { clearanceMil: nextClearance } : {}),
           ...(typeof nextEdge === "number" ? { boardEdgeMarginMil: nextEdge } : {}),
@@ -3024,6 +2964,7 @@ export function createEdaManufactureService(
       }
       const projectKey = await resolveSafeWritePath(workspaceRoot, projectDir);
       const syncToPcb = options?.syncToPcb === true;
+      if (syncToPcb) assertRouteSettled(projectKey);
       const script = `
 ${WAIT_LIST_HELPER}
 const items = __CLI__.args.items || [];
@@ -3135,6 +3076,7 @@ return out;
       options?: { readonly schematicName?: string | undefined }
     ): Promise<EdaPcbImportChangesResult> {
       const projectKey = await resolveSafeWritePath(workspaceRoot, projectDir);
+      assertRouteSettled(projectKey);
       const script = `
 ${WAIT_LIST_HELPER}
 const schematicName = __CLI__.args.schematicName || "";
@@ -3258,7 +3200,7 @@ return { imported, saved };
         if (req.expectedBoard && JSON.stringify(original) !== JSON.stringify(req.expectedBoard)) {
           throw new Error("候选试布后 PCB 已变化，取消器件移动，需重新回读");
         }
-        const cachedRouteOpts = routeOptionsByProject.get(projectKey);
+        const cachedRouteOpts = routeState.getRouteOptions(projectKey);
         const clearance = Math.max(SLOT_CLEARANCE_MIL, cachedRouteOpts?.boardEdgeMarginMil ?? 0);
         const copperClearance = cachedRouteOpts?.clearanceMil ?? 6;
         const rawOps = req.operations ?? [];
@@ -3273,7 +3215,11 @@ return { imported, saved };
             routingBoard = projectCopper(routingBoard, [op]);
             continue;
           }
-          const minW = op.minWidthMil ?? Math.min(op.widthMil, 10);
+          const minimum = cachedRouteOpts?.netTrackWidthsMil?.[op.net]?.minMil ?? 0;
+          const minW = op.minWidthMil ?? Math.max(minimum, Math.min(op.widthMil, 10));
+          if (minW < minimum || op.widthMil < minW) {
+            throw new Error(`operations[${ri}] (route_net ${op.net}) 线宽不得低于原网络规则 ${minimum} mil，默认线宽不得低于最小线宽。`);
+          }
           const routed = autoRoutePcbGeometry(routingBoard, {
             onlyNet: op.net,
             clearanceMil: copperClearance,
@@ -3284,7 +3230,7 @@ return { imported, saved };
               [op.net]: { defaultMil: op.widthMil, minMil: minW }
             }
           });
-          if (!routed.ok && routed.tracks.length === 0 && routed.vias.length === 0) {
+          if (!routed.ok || !routed.routedNets.includes(op.net)) {
             throw new Error(
               `operations[${ri}] (route_net ${op.net}) 未找到无冲突路径；请核对该网是否已连通，或先用 delete_net_routing 腾出周边拥堵通道后重试。`
             );
@@ -3324,13 +3270,13 @@ return { imported, saved };
             const current = original.components.find((c) => c.designator === ref);
             if (!current) continue;
             const mouth = connectorMouth({ footprint: current.footprintName,
-              customPads: current.pads.map((pad) => ({ number: pad.number, y: pad.local.y })) });
+              customPads: current.pads.map((pad) => ({ number: pad.number, x: pad.local.x, y: pad.local.y })) });
             const layer = changes.findLast((op) => op.layer)?.layer ?? (current.isBottomLayer ? "bottom" : "top");
-            if (mouth === undefined || layer !== "top") continue;
+            if (mouth === undefined) continue;
             const angle = changes.findLast((op) => op.angle !== undefined)?.angle ?? current.angle;
             const x = changes.findLast((op) => op.xMil !== undefined)?.xMil ?? current.origin.x;
             const y = changes.findLast((op) => op.yMil !== undefined)?.yMil ?? current.origin.y;
-            if (reversedMouth(mouth, angle, x, y, original.outline.bbox)) {
+            if (reversedMouth(localHeading(mouth, layer === "bottom"), angle, x, y, original.outline.bbox)) {
               throw new Error(`PRE009 ${ref} 移动后插口朝板内。封装本地开口 ${mouth}°，目标旋转 ${angle}°，移至对边时须旋转 180° 并复核口面位置`);
             }
           }
@@ -3345,11 +3291,18 @@ return { imported, saved };
           if (op.op === "add_track" && op.layerId !== 1 && op.layerId !== 2 && (op.layerId < 15 || op.layerId > 46)) {
             throw new Error(`${describeTransactionOp(op, origIdx)} 需要铜层 ID`);
           }
+          if (op.op === "add_track" && op.widthMil < (cachedRouteOpts?.netTrackWidthsMil?.[op.net]?.minMil ?? 0)) {
+            throw new Error(`${describeTransactionOp(op, origIdx)} 线宽低于已配置的网络规则`);
+          }
           const slot = op.op === "add_track" ? trackSlotConflict(op, original.slots, clearance) :
             op.op === "add_via" ? viaSlotConflict(op, original.slots, clearance) : undefined;
           if (slot) throw new Error(`${describeTransactionOp(op, origIdx)} 与机械开槽 ${slot.id} 的间距不足 ${clearance} mil`);
         }
         const projected = projectCopper(original, operations);
+        if (moves.size) {
+          const conflicts = changedEdgePlacements(projected, eprj3.getCachedDesignSpec?.(projectDir));
+          if (conflicts.length) throw new Error(conflicts[0]!.code + " " + conflicts[0]!.message);
+        }
         const enrichOpRefs = (msg: string): string =>
           msg.replace(/operations\[(\d+)\]/g, (_m, rawIdx: string) => {
             const k = Number(rawIdx);
@@ -3531,13 +3484,12 @@ return { imported, saved };
       const clearExisting = options?.clearExisting === true;
       const fanoutFinePitch = options?.fanoutFinePitch === true;
       const resolvedRouteKey = await resolveSafeWritePath(workspaceRoot, projectDir);
-      const pendingKey = process.platform === "win32" ? resolvedRouteKey.toLowerCase() : resolvedRouteKey;
       return withProjectWrite(resolvedRouteKey, async () => {
         signal?.throwIfAborted();
-        const cachedRules = routeOptionsByProject.get(resolvedRouteKey);
+        const cachedRules = routeState.getRouteOptions(resolvedRouteKey);
         let resumeSnapshot: string | undefined;
         const verifyPendingRoute = async (
-          pending: NonNullable<ReturnType<typeof pendingRoutes.get>>,
+          pending: PendingRouteRecord,
           allowResume = false
         ): Promise<EdaAutoRouteResult> => {
           let missingTracks = pending.plan.tracks.length;
@@ -3575,24 +3527,67 @@ return { imported, saved };
                     !service.queryClientRatlines || !service.runClientPcbDrc || !board.tracks.length) continue;
                 const tooThin = board.tracks.some((t) =>
                   t.width + 0.0001 < (cachedRules?.netTrackWidthsMil?.[t.netName]?.minMil ?? 0));
-                if (tooThin || runLocalDrcGate(geometry, {
+                const localErrors = runLocalDrcGate(geometry, {
                   checkRouted: !allowPlaneOnlyRatlines, minClearanceMil: cachedRules?.clearanceMil
-                }).some((f) => f.severity === "error")) continue;
+                }).filter((f) => f.severity === "error");
+                if (tooThin || localErrors.some((f) => f.code !== "D012")) continue;
                 const lines = await service.queryClientRatlines(projectDir, { limit: 100 });
                 const nonPlaneUnrouted = lines.unroutedNets.filter((net) => !pending.planeNet || net !== pending.planeNet);
                 const clientCleared = allowPlaneOnlyRatlines
-                  ? (lines.ok && !lines.hasMore && nonPlaneUnrouted.length === 0)
+                  ? (lines.ok && !lines.hasMore && lines.total === lines.items.length && nonPlaneUnrouted.length === 0 &&
+                    lines.items.every((line) => line.net === pending.planeNet))
                   : (lines.ok && lines.total === 0 && !lines.hasMore && lines.unroutedNets.length === 0);
                 if (!clientCleared) continue;
                 signal?.throwIfAborted();
                 const drc = await service.runClientPcbDrc(projectDir);
-                if (!drc.ok || drc.errorCount || drc.status === "unavailable") continue;
+                const clientErrors = drc.violations.filter((v) => v.severity === "error");
+                const repairRequired = localErrors.length > 0 || !drc.ok || drc.errorCount > 0;
+                if ((drc.status !== undefined && drc.status !== (drc.ok ? "passed" : "failed")) ||
+                    drc.ok !== (drc.errorCount === 0) || clientErrors.length !== drc.errorCount || (repairRequired && (
+                  !allowPlaneOnlyRatlines || disconnected.length || pending.unconfirmed ||
+                  clientErrors.some((v) => !(v.category === "No Connection" && (!v.net || v.net === pending.planeNet)) &&
+                    !(v.rule === "Import Changes" && v.category === "Netlist Error"))
+                ))) continue;
                 const latest = (await eprj3.queryGeometry(projectDir)).pcbs[0];
                 if (!latest || layoutKey(latest) !== pending.layout ||
                     transactionGeometrySnapshot(latest) !== transactionGeometrySnapshot(board)) {
                   throw new Error("复核期间 PCB 已变化");
                 }
-                pendingRoutes.delete(pendingKey);
+                await routeState.deletePendingRoute(resolvedRouteKey);
+                // 保存已核实与 DRC 通过是两件事。允许按实际铜线局部修正，不把待铺铜视作交付通过。
+                if (repairRequired) {
+                  if (!localErrors.length && pending.planeNet &&
+                      (lines.total > 0 || clientErrors.every(v => v.rule === "Import Changes" && v.category === "Netlist Error"))) {
+                    return {
+                      ok: false, saved: true, committed: true, persistence: "saved", strategy: "netclass_astar",
+                      pendingPlaneNet: pending.planeNet, missingTracks, missingVias,
+                      ratlinesRemaining: lines.total, unroutedNets: lines.unroutedNets,
+                      message: "替代铜线已保存，非地网飞线已清零，仍须铺铜并复核客户端 DRC。",
+                      warnings: clientErrors.map(v => v.message),
+                      nextStep: "按原计划铺铜后重新检查飞线、网表和客户端 DRC，勿补重复线。"
+                    };
+                  }
+                  // 仅建议能消除全部锐角且不破坏信号连通性的单段删除，实际写入仍走事务预检。
+                  const candidate = localErrors[0]?.objects?.slice(0, 2).find((id) => {
+                    const track = board.tracks.find((t) => t.recordId === id);
+                    if (!track || track.locked || track.netName === pending.planeNet ||
+                        !localErrors.every((f) => f.objects?.slice(0, 2).includes(id))) return false;
+                    const projected = { ...board, tracks: board.tracks.filter((t) => t.recordId !== id) };
+                    return !runLocalDrcGate({ ...geometry, pcbs: [projected] }, {
+                      checkRouted: true, minClearanceMil: cachedRules?.clearanceMil
+                    }).some((f) => f.severity === "error" && !(f.code === "D011" && f.objects?.[0] === pending.planeNet));
+                  });
+                  const suggestion = candidate
+                    ? `本地模拟可消除 D012，先用 eda_pcb_transaction(dryRun=true) 预检 ${JSON.stringify({ op: "delete_track", ids: [candidate] })}，确认无误后提交并复查连通性。`
+                    : localErrors.length ? "用 eda_pcb_transaction 局部修正 D012 锐角。" : "";
+                  return {
+                    ok: false, saved: true, committed: true, persistence: "saved", strategy: "netclass_astar",
+                    missingTracks, missingVias, ratlinesRemaining: lines.total, unroutedNets: lines.unroutedNets,
+                    message: "已确认替代铜线落盘，信号网连通，仍需局部复核与铺铜",
+                    warnings: [...gapDetails, ...localErrors.map((f) => "[" + f.code + "] " + f.message), ...new Set(clientErrors.map((v) => v.message))],
+                    nextStep: `先用 eda_verify_netlist 核对逐脚网表；${suggestion}勿补重复线。确认仅余 ${pending.planeNet} 飞线后用 eda_pcb_pour 双面铺铜，再复核飞线、客户端 DRC 和 eda_verify_all。`
+                  };
+                }
                 return {
                   ok: true, saved: true, committed: true, persistence: "saved", strategy: "netclass_astar",
                   missingTracks, missingVias, ratlinesRemaining: allowPlaneOnlyRatlines ? lines.total : 0, unroutedNets: nonPlaneUnrouted,
@@ -3615,7 +3610,7 @@ return { imported, saved };
               const ok = pending.plan.ok && warnings.length === 0 && !pending.clientError && !pending.unconfirmed;
               if (pending.clientError) warnings.push(pending.clientError);
               if (pending.unconfirmed) warnings.push(`客户端有 ${pending.unconfirmed} 项未确认，请复核实际飞线和网表`);
-              pendingRoutes.delete(pendingKey);
+              await routeState.deletePendingRoute(resolvedRouteKey);
               return {
                 ok, saved: true, committed: pending.committed,
                 ...(pending.unconfirmed ? { unconfirmed: pending.unconfirmed } : {}),
@@ -3641,7 +3636,17 @@ return { imported, saved };
           if (allowResume && canResume) {
             const lines = await service.queryClientRatlines?.(projectDir, { limit: 100 }).catch(() => undefined);
             signal?.throwIfAborted();
-            if (!lines?.ok || !lines.total || !disconnected.every((net) => lines.unroutedNets.includes(net))) {
+            let confirmed = !!lines?.ok && lines.total > 0;
+            for (const net of disconnected) {
+              if (!confirmed) break;
+              if (lines?.unroutedNets.includes(net)) continue;
+              // 全板列表可能被待铺铜的地网占满。只对缺失的网络取证，不从截断列表推断连通。
+              const scoped = lines?.hasMore && net
+                ? await service.queryClientRatlines?.(projectDir, { net, limit: 100 }).catch(() => undefined) : undefined;
+              signal?.throwIfAborted();
+              confirmed = scoped?.ok === true && scoped.total > 0 && scoped.unroutedNets.includes(net);
+            }
+            if (!confirmed || !lines) {
               return {
                 ok: false, saved: null, persistence: "pending", stalled: true, canResume: false,
                 missingTracks, missingVias, ratlinesRemaining: lines?.total, unroutedNets: disconnected,
@@ -3670,14 +3675,14 @@ return { imported, saved };
               ...(readbackError ? [] : gapDetails)]
           };
         };
-        const pendingRoute = pendingRoutes.get(pendingKey);
+        const pendingRoute = await routeState.getPendingRoute(resolvedRouteKey);
         let resumed: EdaAutoRouteResult | undefined;
         if (pendingRoute) {
           const checked = await verifyPendingRoute(pendingRoute, resume);
           if (checked.persistence !== "partial") return checked;
           resumed = checked;
         } else if (options?.verifyOnly || resume) {
-          return { ok: false, saved: false, warnings: [], message: "当前会话没有待核对的布线批次" };
+          return { ok: false, saved: false, warnings: [], message: "当前工程没有待核对的布线批次" };
         }
 
         const runClientBuiltinRoute = async (useUltraFast: boolean): Promise<EdaAutoRouteResult> => {
@@ -3775,18 +3780,15 @@ return { imported, saved };
         }
 
         const baseline = clearExisting ? { ...pcb, tracks: [], vias: [] } : pcb;
-        const groundNets = new Set(pcb.components.flatMap((c) => c.pads.flatMap((p) =>
-          p.netName && isGroundNet(p.netName) ? [p.netName] : [])));
         const planeNet = pendingRoute ? pendingRoute.planeNet
-          : options?.gndPlanePourPlanned && !pcb.hasBottomLayerComponents && !pcb.hasPours && groundNets.size === 1
-            ? [...groundNets][0] : undefined;
+          : options?.gndPlanePourPlanned ? plannedGroundNet(pcb) : undefined;
         const effectiveRouteOpts =
           planeNet
             ? { ...(cachedRules ?? {}), gndPlanePourPlanned: true }
             : cachedRules;
         const plan = pendingRoute ? recoverRouteGaps(pcb, pendingRoute.plan, planeNet) : autoRoutePcbGeometry(baseline, effectiveRouteOpts);
         const routed = pendingRoute ? plan : {
-          ...plan, tracks: prepareRouteTracks(baseline, plan.tracks, plan.vias)
+          ...plan, tracks: pruneSignalBranches(baseline, prepareRouteTracks(baseline, plan.tracks, plan.vias), plan.vias)
         };
         signal?.throwIfAborted();
         const hasNewCopper = routed.tracks.length > 0 || routed.vias.length > 0;
@@ -3794,11 +3796,12 @@ return { imported, saved };
           const design = eprj3.getCachedDesignSpec?.(projectDir);
           const movable = eprj3.getAutoPlacedRefs?.(projectDir);
           const placementRepair = !clearExisting && design && movable && cachedRules
-            ? findPlacementRepair(pcb, design, movable, routed.unroutedNets, cachedRules, signal) : undefined;
-          const blocked = pcb.components.flatMap((part) => part.pads
-            .filter((pad) => pad.netName && routed.unroutedNets.includes(pad.netName))
-            .filter((pad) => pcb.slots?.some((slot) => slot.id.startsWith(part.recordId + ":")))
-            .map((pad) => `${part.designator}.${pad.number}`));
+            ? findPlacementRepair(pcb, design, movable, routed.unroutedNets, effectiveRouteOpts ?? cachedRules, signal) : undefined;
+          const blocked = pcb.components
+            .filter((part) => pcb.slots?.some((slot) => slot.id.startsWith(part.recordId + ":")))
+            .flatMap((part) => part.pads
+              .filter((pad) => pad.netName && routed.unroutedNets.includes(pad.netName))
+              .map((pad) => `${part.designator}.${pad.number}`));
           const warnings = blocked.length ? [
             `未布通网络涉及带孔槽封装的焊盘 ${blocked.slice(0, 12).join("、")}，检查出线空间、插口朝向与真实机械孔。`
           ] : [];
@@ -3806,7 +3809,8 @@ return { imported, saved };
             ok: false, saved: false, committed: false, strategy, unroutedNets: routed.unroutedNets, warnings,
             ...(placementRepair ? { placementRepair } : !clearExisting && !pcb.tracks.length && !pcb.vias.length
               ? { stalled: true, canResume: false } : {}),
-            message: `写入前试布未通过：${routed.unroutedNets.join("、")}。未写入任何铜线，无需 resumePending。`,
+            message: `写入前试布未通过：${routed.unroutedNets.join("、")}。未写入任何铜线，无需 resumePending。` +
+              routeFailureFacts(pcb, routed.unroutedNets, effectiveRouteOpts),
             nextStep: pcb.hasPours
               ? "已存在铺铜。本地连通性只计走线与过孔，不能用铺铜后零飞线推断重布后仍连通。停止写入，核对填充、飞线与客户端 DRC。"
               : "回到布局核对封装、出线空间及布线约束。禁止按飞线直连、删除孔槽或放宽电气下限。"
@@ -3861,14 +3865,14 @@ return { imported, saved };
           };
         }
 
-        const pending: NonNullable<ReturnType<typeof pendingRoutes.get>> = {
+        const pending: PendingRouteRecord = {
           relPath: pcb.relPath, layout: layoutKey(pcb), plan: routed, previous: resumed, planeNet
         };
         const code = buildApplyRoutesScript({ tracks: routed.tracks, vias: routed.vias, save, clearExisting });
         try {
           const result = await runIsolatedHeadless(cli, projectDir, async (sess) => {
             signal?.throwIfAborted();
-            if (save) pendingRoutes.set(pendingKey, pending);
+            if (save) await routeState.savePendingRoute(resolvedRouteKey, pending);
             const receipt = await cli.invokeSession(sess.sessionId, code, { timeoutMs: 175_000, signal });
             // 不在 save 回执到达后立即销毁无头窗口。先让本批图元落盘，再独立执行关窗后的回读。
             if (save && receipt.ok && isRecord(receipt.value) && receipt.value["saved"] === true) {
@@ -3893,8 +3897,10 @@ return { imported, saved };
           if (Array.isArray(unconfirmed)) pending.unconfirmed = unconfirmed.length;
           else if (typeof unconfirmed === "number") pending.unconfirmed = unconfirmed;
           if (value["rolledBack"] === true) {
-            if (pendingRoute) pendingRoutes.set(pendingKey, pendingRoute);
-            else pendingRoutes.delete(pendingKey);
+            if (pendingRoute) await routeState.savePendingRoute(resolvedRouteKey, pendingRoute);
+            else await routeState.deletePendingRoute(resolvedRouteKey);
+          } else if (save) {
+            await routeState.savePendingRoute(resolvedRouteKey, pending);
           }
           if (!result.ok || errors.length || (save && (!pending.committed || value["rolledBack"] === true)) || value["tracks"] !== routed.tracks.length ||
               value["vias"] !== routed.vias.length || value["saved"] !== save) {
@@ -3909,8 +3915,9 @@ return { imported, saved };
         } catch (error: unknown) {
           signal?.throwIfAborted();
           const detail = error instanceof Error ? error.message : String(error);
-          if (pendingRoutes.get(pendingKey) === pending) {
+          if (routeState.peekPendingRoute(resolvedRouteKey) === pending) {
             pending.clientError = detail;
+            await routeState.savePendingRoute(resolvedRouteKey, pending).catch(() => {});
             return verifyPendingRoute(pending);
           }
           return { ok: false, saved: false, strategy: "netclass_astar", warnings: [detail], message: "规则驱动布线失败：" + detail };

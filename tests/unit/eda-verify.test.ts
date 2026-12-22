@@ -23,7 +23,8 @@ import edaVerifyPlugin from "../../src/eda/plugins/verify.ts";
 import type { EdaEventMap } from "../../src/eda/contracts/events.ts";
 import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
 import { createEdaVerifyService } from "../../src/eda/verify/service.ts";
-import { runDesignIntentGate, runNetlistAudit } from "../../src/eda/verify/intent-netlist.ts";
+import { checkDeclaredIntent, runDesignIntentGate, runNetlistAudit } from "../../src/eda/verify/intent-netlist.ts";
+import { planDesignSpec } from "../../src/eda/design/project-builder.ts";
 import { runErcAndLint } from "../../src/eda/verify/erc-lint.ts";
 
 /** 构建干净通过全部 5 级离线门禁的 Type-C 5V->3.3V LDO 基准样板 */
@@ -114,6 +115,42 @@ function buildCleanTypeCLdoSpec(): DesignSpec {
   };
 }
 
+test("多个供电域按各自芯片引脚和局部参考地校验，串联滤波电阻不参与去耦距离", () => {
+  const clean = buildCleanTypeCLdoSpec();
+  const parts = new Map(Object.entries({
+    A7: ["VIN", "VOUT", "GND"], A8: ["CLK", "VDD2", "VSS"],
+    C8: ["1", "2"], C9: ["1", "2"], R8: ["1", "2"]
+  }).map(([ref, names]) => [ref, { pins: names.map((name, i) => ({ name, number: String(i + 1) })) }]));
+  const nets = new Map(Object.entries({
+    "A7.1": "VIN", "A7.2": "OUT", "A7.3": "GND", "C8.1": "GND", "C8.2": "OUT",
+    "A8.1": "CLK", "A8.2": "FILTERED", "A8.3": "RETURN", "C9.1": "FILTERED", "C9.2": "RETURN",
+    "R8.1": "OUT", "R8.2": "FILTERED"
+  }));
+  const check = (data = nets, refs = ["A7", "C8", "A8", "R8", "C9"]) => checkDeclaredIntent({
+    ...clean, intent: [{ kind: "ldo_decoupling", description: "两组去耦", refs }]
+  }, data, parts);
+  assert.deepEqual(check(), []);
+  for (const [pin, net] of [["C9.2", "GND"], ["C9.1", "CLK"], ["C9.1", "OUT"]] as const) {
+    const findings = check(new Map(nets).set(pin, net));
+    assert.ok(findings.some(f => f.code === "I002" && f.severity === "error" && f.objects?.join() === "A8,C9"));
+  }
+  assert.ok(check(nets, ["A8", "R8"]).some(f => f.severity === "error"));
+  assert.ok(check(nets, ["A7", "C99"]).some(f => f.severity === "error"));
+});
+
+test("正式预检在电路冻结前拦截意图与网表冲突，保留具体规则和位号", () => {
+  const clean = buildCleanTypeCLdoSpec();
+  const { pcb, ...schematic } = clean;
+  assert.ok(pcb);
+  const plan = planDesignSpec({ ...schematic, schematicOnly: true, intent: [
+    { kind: "ldo_decoupling", description: "错把电阻当去耦", refs: ["U1", "R1"] },
+    { kind: "led_current_limit", description: "未串联", refs: ["D1", "R2"] }
+  ] });
+  assert.equal(plan.ok, false);
+  assert.ok(plan.errors.some(e => e.code === "PRE023" && e.ref === "U1" && e.message.includes("I002")));
+  assert.ok(plan.errors.some(e => e.code === "PRE023" && e.ref === "D1" && e.message.includes("I003")));
+});
+
 test("Phase 4: 五级离线校验引擎正反例与 eda-verify 插件集成", async (t) => {
   await t.test("1. 干净 Type-C 5V->3.3V LDO 基准工程通过全部五级离线校验并输出透明边界", async () => {
     const workDir = await mkdtemp(join(tmpdir(), "lineda-verify-clean-"));
@@ -172,6 +209,19 @@ test("Phase 4: 五级离线校验引擎正反例与 eda-verify 插件集成", as
         }))
       };
       const { netlist } = runErcAndLint(partNumberGeometry, partNumberSpec);
+      const mixed: DesignSpec = { ...partNumberSpec, intent: [
+        { kind: "led_current_limit", description: "驱动级和指示灯", refs: ["U1", "R1", "R3", "D1"] }
+      ] };
+      const ledCheck = (pinToNet: ReadonlyMap<string, string>) =>
+        runDesignIntentGate(partNumberGeometry, { ...netlist, pinToNet }, mixed).filter(f => f.code === "I003");
+      assert.ok(ledCheck(netlist.pinToNet).some(f => f.severity === "error"), "无关电阻不可作为驱动上下文");
+      const driver = new Map(netlist.pinToNet).set("U1.4", "BIAS").set("R1.1", "BIAS");
+      assert.deepEqual(ledCheck(driver).map(f => [f.severity, f.objects]), [["warning", ["R1"]]]);
+      for (const map of [
+        new Map(driver).set("R3.1", "GND"),
+        new Map(driver).set("U1.3", "LED_A"),
+        new Map(driver).set("R3.2", "OPEN")
+      ]) assert.ok(ledCheck(map).some(f => f.severity === "error"));
       assert.ok(!runDesignIntentGate(partNumberGeometry, netlist, partNumberSpec).some((f) => f.code === "I003"));
       const brokenNetlist = new Map(netlist.pinToNet);
       brokenNetlist.delete("R3.2");

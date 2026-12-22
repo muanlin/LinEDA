@@ -13,9 +13,10 @@
  * 前置：需要 dist 构建产物（缺失或过期时自动执行 scripts/build.mjs）。
  */
 
+import { ensureDistBuilt } from "../helpers/ensure-dist.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
@@ -66,25 +67,6 @@ const EXPECTATIONS: readonly ConfigExpectation[] = [
   { file: "eda-benchmark.yaml", edaPlugins: 7, hasWebPanel: false, mode: "build", permission: "allow-all", sessionDir: ".lineda/benchmark-sessions" }
 ];
 
-function ensureDistBuilt(): void {
-  const entries = [
-    "eda/plugins/eprj3", "eda/plugins/verify", "eda/plugins/cli", "eda/plugins/library",
-    "eda/plugins/manufacture", "eda/plugins/workflow", "eda/plugins/web-panel",
-    "eda/plugins/jlc-skill", "eda/plugins/tool-search", "eda/contracts/eda", "tui/plugins/logo", "plugins/model-bailian"
-  ];
-  const stale = entries.some((rel) => {
-    const distFile = resolve(APP_ROOT, "dist/src", `${rel}.js`);
-    const srcFile = resolve(APP_ROOT, "src", `${rel}.ts`);
-    return !existsSync(distFile) || statSync(distFile).mtimeMs < statSync(srcFile).mtimeMs;
-  });
-  if (!stale) return;
-  const result = spawnSync(process.execPath, [resolve(APP_ROOT, "scripts/build.mjs")], {
-    cwd: APP_ROOT,
-    stdio: "inherit"
-  });
-  assert.equal(result.status, 0, "dist 构建失败，无法运行正式配置装配测试");
-}
-
 /** Web 配置的固定端口替换为随机高位端口（仅测试环境）。 */
 function withTestWebPort(appConfig: AppConfig): AppConfig {
   const port = 39000 + Math.floor(Math.random() * 2000);
@@ -100,7 +82,7 @@ function withTestWebPort(appConfig: AppConfig): AppConfig {
 
 
 test("LinCode 可选能力：内置文件补丁按需装配，工作区信任、工程路径和 Plan 保护仍生效", async () => {
-  ensureDistBuilt();
+  ensureDistBuilt(APP_ROOT);
   const ws = await mkdtemp(join(tmpdir(), "lineda-framework-"));
   const cwd = process.cwd();
   const dump = (...args: string[]) => spawnSync(process.execPath, [
@@ -201,7 +183,7 @@ test("LinCode 可选能力：内置文件补丁按需装配，工作区信任、
 
 for (const expectation of EXPECTATIONS) {
   test(`正式配置: ${expectation.file} 独立宿主装配与默认值`, async () => {
-    ensureDistBuilt();
+    ensureDistBuilt(APP_ROOT);
     const ws = await mkdtemp(join(tmpdir(), "lineda-cfg-"));
     // 模型 provider 构造要求非空密钥；装配阶段不发网络请求，用占位值离线验证
     const isManagedModelConfig =
@@ -484,7 +466,8 @@ for (const expectation of EXPECTATIONS) {
       assert.match(edaInstructions, /eda_project_copy\(projectDir=.*targetDir=/);
       assert.match(edaInstructions, /output\/<工程名>/);
       assert.match(edaInstructions, /未经用户明确授权不得覆盖/);
-      assert.match(edaInstructions, /convergence-stop/);
+      assert.match(edaInstructions, /repair-required/);
+      assert.match(edaInstructions, /第一步只调用 eda_design_workflow/);
       assert.doesNotMatch(edaInstructions, /500mA/);
       assert.match(edaInstructions, /eda_design_rules\(domain='defaults'\)/);
 
@@ -493,9 +476,10 @@ for (const expectation of EXPECTATIONS) {
       const research = await stageTool.execute({ stage: "research" });
       assert.equal(typeof research, "string");
       assert.match(research, /output\/<工程名>.*eda_research/);
-      const researchStage = JSON.parse(research) as { stage: string; nextTool: string; nextStage: string; nextWhen: string };
+      const researchStage = JSON.parse(research) as { stage: string; nextTool: string; singleStageTool: string; nextStage: string; nextWhen: string };
       assert.equal(researchStage.stage, "research");
-      assert.equal(researchStage.nextTool, "eda_research");
+      assert.equal(researchStage.nextTool, "eda_design_workflow");
+      assert.equal(researchStage.singleStageTool, "eda_research");
       assert.equal(researchStage.nextStage, "schematic");
       assert.match(researchStage.nextWhen, /DesignSpec/);
       const schematic = await stageTool.execute({ stage: "schematic" });

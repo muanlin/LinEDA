@@ -137,7 +137,7 @@ describe("Schematic polish, group boxes, D011 GND pour & manual routing ops", ()
     assert.ok(bottomBox.x + bottomBox.width <= 445, `期望左下分组右边 (${bottomBox.x + bottomBox.width}) <= 445`);
   });
 
-  it("D011 在存在铺铜时仅对 GND 降级为 warning，非地网或无铺铜仍保持 error", () => {
+  it("D011 仅在同名地网有填充记录时降级为 warning", () => {
     const makeBoard = (hasPours: boolean): Eprj3PcbGeometry => ({
       pcbName: "demo",
       relPath: "pcb/demo.epcb2",
@@ -184,14 +184,19 @@ describe("Schematic polish, group boxes, D011 GND pour & manual routing ops", ()
       vias: []
     });
 
-    const withPour = checkPcbCopperConnectivity(makeBoard(true));
+    const ground = { netName: "GND", layerId: 1, filled: true, width: 1, path: [], order: 1, keepIsland: false, pourType: "SOLID" };
+    const signal = { ...ground, netName: "SIG" };
+    const withPour = checkPcbCopperConnectivity({ ...makeBoard(true), pours: [ground, signal] });
     const gndWithPour = withPour.find((f) => f.objects?.[0] === "GND");
     const sigWithPour = withPour.find((f) => f.objects?.[0] === "SIG");
     assert.equal(gndWithPour?.severity, "warning");
     assert.equal(sigWithPour?.severity, "error");
 
-    const withoutPour = checkPcbCopperConnectivity(makeBoard(false));
-    assert.equal(withoutPour.find((f) => f.objects?.[0] === "GND")?.severity, "error");
+    for (const board of [makeBoard(false), makeBoard(true),
+      { ...makeBoard(true), pours: [signal] }, { ...makeBoard(true), pours: [{ ...ground, filled: false }] }]) {
+      const findings = checkPcbCopperConnectivity(board);
+      assert.equal(findings.find((f) => f.objects?.[0] === "GND")?.severity, "error");
+    }
   });
 
   it("parsePcbTransactionOp 与 projectCopper 完整支持手工走线与丝印操作", () => {

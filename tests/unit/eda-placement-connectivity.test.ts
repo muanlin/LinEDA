@@ -2,6 +2,22 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { DesignSpec } from "../../src/eda/contracts/eda.ts";
 import { autoPlacePcb } from "../../src/eda/design/auto-place.ts";
+import { autoWireSchematic } from "../../src/eda/design/auto-wire.ts";
+
+test("多页工程的同页 SLOW_TIMING 标签不占跨页菱形，密脚左侧保留出线", () => {
+  const spec: DesignSpec = {
+    projectName: "Timing", sheets: ["P1", "P3"], board: { widthMm: 40, heightMm: 30, layers: 2 },
+    components: ["U2", "U3"].map(ref => ({ ref, value: "555", symbol: "IC", footprint: "SOIC8",
+      customPins: [10, 0, -10].map((y, i) => ({ number: String(i + 1), name: "P" + i,
+        x: -50, y, rotation: 180, length: 10 })) })),
+    nets: { SLOW_TIMING: ["U2.2", "U3.2"] },
+    sch: { autoWire: true, autoPlaceGroups: [["U2"], ["U3"]], wires: [],
+      place: [{ ref: "U2", sheet: "P3", x: 200, y: 680 }, { ref: "U3", sheet: "P3", x: 600, y: 680 }] }
+  };
+  const result = autoWireSchematic(spec);
+  assert.equal(result.sch.flags?.filter(f => f.net === "SLOW_TIMING").length, 2);
+  assert.ok(result.sch.wires.some(w => w.points.some(([x, y]) => x === 150 && y === 680)));
+});
 
 test("互联功能组在疏板上靠近，孤立功能组保留空间", () => {
   const pins = [

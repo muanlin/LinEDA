@@ -374,8 +374,17 @@ export function renderOfflinePcbPng(pcb: Eprj3PcbGeometry): Buffer {
     const oy1 = toPxY(pcb.outline.bbox.maxY);
     const ox2 = toPxX(pcb.outline.bbox.maxX);
     const oy2 = toPxY(pcb.outline.bbox.minY);
-    canvas.fillRect(ox1, oy1, ox2, oy2, [18, 46, 36]);
-    canvas.strokeRect(ox1, oy1, ox2, oy2, [250, 204, 21], 3);
+    const radius = (pcb.outline.cornerRadiusMil ?? 0) * scale;
+    const fillBoard = (inset: number, color: Rgb) => {
+      const r = Math.max(0, radius - inset);
+      for (let y = Math.ceil(oy1 + inset); y <= oy2 - inset; y++) {
+        const dy = Math.max(0, oy1 + radius - y, y - oy2 + radius);
+        const dx = r - Math.sqrt(Math.max(0, r * r - dy * dy));
+        canvas.fillRect(ox1 + inset + dx, y, ox2 - inset - dx, y, color);
+      }
+    };
+    fillBoard(0, [250, 204, 21]);
+    fillBoard(3, [18, 46, 36]);
   }
 
   // 2. 走线（Top=红, Bottom=蓝）
@@ -404,7 +413,14 @@ export function renderOfflinePcbPng(pcb: Eprj3PcbGeometry): Buffer {
           : pad.layerId === 2
             ? [59, 130, 246]
             : [248, 113, 113];
-      canvas.fillRect(px - hw, py - hh, px + hw, py + hh, col);
+      const rad = (c.angle + (pad.padAngleDeg ?? 0)) * Math.PI / 180;
+      const cos = Math.cos(rad), sin = Math.sin(rad);
+      const extent = Math.ceil(Math.hypot(hw, hh));
+      for (let dy = -extent; dy <= extent; dy++) for (let dx = -extent; dx <= extent; dx++) {
+        if (Math.abs(dx * cos - dy * sin) <= hw && Math.abs(dx * sin + dy * cos) <= hh) {
+          canvas.setPixel(px + dx, py + dy, col);
+        }
+      }
       if (pad.holeDiameter && pad.holeDiameter > 0) {
         canvas.fillCircle(px, py, Math.max(1, (pad.holeDiameter * scale) / 2), [15, 23, 30]);
       }

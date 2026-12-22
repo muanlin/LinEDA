@@ -1,7 +1,7 @@
 /**
  * LinEDA - 正式入口（独立 LinCode 宿主）集成测试
  *
- * 验证目标（docs/LINEDA_PLUGIN_MIGRATION_PLAN.md）：
+ * 验证目标：
  * 1. 独立 LinCode 宿主经 `packageName` + `subpath` 从 LinEDA 安装位置装配
  *    八个 EDA 应用插件（构建产物 dist 入口）与官方 Skill 资产；
  * 2. Type-C LDO 样板完成 预检 → 离线构建 → 解析 → 几何提取 → 全量离线校验
@@ -14,9 +14,9 @@
  * 前置：需要 dist 构建产物（缺失或过期时本测试自动执行 scripts/build.mjs）。
  */
 
+import { ensureDistBuilt } from "../helpers/ensure-dist.ts";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -57,26 +57,6 @@ interface LdoChainResult {
   readonly verify: EdaVerifyReport;
 }
 
-/** 确保 dist 插件入口存在且不早于其源码（过期时重新构建）。 */
-function ensureDistBuilt(): void {
-  const entries = [
-    "eda/plugins/eprj3", "eda/plugins/verify", "eda/plugins/cli", "eda/plugins/library",
-    "eda/plugins/manufacture", "eda/plugins/workflow", "eda/plugins/web-panel",
-    "eda/plugins/jlc-skill", "eda/contracts/eda"
-  ];
-  const stale = entries.some((rel) => {
-    const distFile = resolve(APP_ROOT, "dist/src", `${rel}.js`);
-    const srcFile = resolve(APP_ROOT, "src", `${rel}.ts`);
-    return !existsSync(distFile) || statSync(distFile).mtimeMs < statSync(srcFile).mtimeMs;
-  });
-  if (!stale) return;
-  const result = spawnSync(process.execPath, [resolve(APP_ROOT, "scripts/build.mjs")], {
-    cwd: APP_ROOT,
-    stdio: "inherit"
-  });
-  assert.equal(result.status, 0, "dist 构建失败，无法运行候选入口集成测试");
-}
-
 /** 在给定宿主装配出的服务上跑同一份 Type-C LDO 样板离线链路。 */
 async function runLdoChain(
   eprj3: Eprj3EngineService,
@@ -94,7 +74,7 @@ async function runLdoChain(
 }
 
 test("正式入口: 独立 LinCode 宿主装配 LinEDA 插件子路径，Type-C LDO 离线链路符合验收基线", async () => {
-  ensureDistBuilt();
+  ensureDistBuilt(APP_ROOT);
   const nextWs = await mkdtemp(join(tmpdir(), "lineda-host-"));
   const originalCwd = process.cwd();
   let nextRuntime: Awaited<ReturnType<typeof startNextHost>> | undefined;
@@ -236,7 +216,7 @@ test("正式入口: 独立 LinCode 宿主装配 LinEDA 插件子路径，Type-C 
     assert.equal(nextResult.verify.ok, true, JSON.stringify(nextResult.verify.findings));
     assert.ok(nextResult.verify.mustVerifyInClient.length > 0, "离线报告必须保留客户端复核边界");
 
-    // 7. 离线链路确定性结果基线（迁移验收记录见 docs/MIGRATION_PROGRESS.md）
+    // 7. 离线链路确定性结果基线
     assert.equal(nextResult.plan.ok, true, JSON.stringify(nextResult.plan.errors));
     assert.equal(nextResult.summary.sheets.length, 1);
     assert.equal(nextResult.summary.pcbs.length, 1);

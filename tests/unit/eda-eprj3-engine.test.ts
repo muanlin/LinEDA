@@ -525,7 +525,8 @@ test("Phase 2: DesignSpec 校验、写盘前连通性预检、构建、几何提
           });
           assert.equal(repeated.ok, false, repeated.output);
           if (attempt === 2) {
-            assert.match(repeated.output, /convergence-stop/);
+            assert.match(repeated.output, /repair-required/);
+            assert.ok(!repeated.outcome?.stopToolCalls);
           }
         }
         assert.ok(!events.includes("changed:build:TypeC_3V3_LDO"));

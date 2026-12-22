@@ -33,6 +33,55 @@ const commonOptions = {
   defaultMaxTokens: 128
 } as const;
 
+test("独立角色的工具白名单不被百炼或 DeepSeek 内置搜索扩展", async () => {
+  for (const webSearch of ["bailian", "deepseek"] as const) {
+    const provider = new BailianModelProvider({
+      ...commonOptions, webSearch,
+      fetchImpl: async (_, init) => {
+        const payload = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        assert.equal(payload["enable_search"], undefined);
+        assert.equal(payload["tools"], undefined);
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: "完成" } }] });
+      }
+    });
+    await provider.complete({ messages: [{ role: "user", content: "审核" }], tools: [], restrictTools: true });
+  }
+});
+
+test("解析百炼缓存命中量，缺失时保持未知", async () => {
+  for (const [cache, expected] of [
+    [{ prompt_tokens_details: { cached_tokens: 7 } }, 7],
+    [{ prompt_cache_hit_tokens: 4 }, 4],
+    [{ prompt_tokens_details: { cached_tokens: 0 } }, 0],
+    [{}, undefined],
+    [{ prompt_tokens_details: { cached_tokens: "7" } }, undefined],
+    [{ prompt_cache_hit_tokens: -1 }, undefined],
+    [{ prompt_cache_hit_tokens: 11 }, undefined]
+  ] as const) {
+    const provider = new BailianModelProvider({
+      ...commonOptions,
+      fetchImpl: async () => Response.json({
+        choices: [{ finish_reason: "stop", message: { content: "完成" } }],
+        usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12, ...cache }
+      })
+    });
+    const response = await provider.complete({ messages: [{ role: "user", content: "测试" }] });
+    assert.equal(response.usage?.cachedPromptTokens, expected);
+  }
+});
+
+test("流式百炼响应保留缓存命中量", async () => {
+  const data = { choices: [{ finish_reason: "stop", delta: { content: "完成" } }],
+    usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12, prompt_cache_hit_tokens: 4 } };
+  const provider = new BailianModelProvider({ ...commonOptions,
+    fetchImpl: async () => new Response("data: " + JSON.stringify(data) + "\n\ndata: [DONE]\n\n") });
+  let cached: number | undefined;
+  for await (const event of provider.completeStream({ messages: [{ role: "user", content: "测试" }] })) {
+    if (event.type === "done") cached = event.response.usage?.cachedPromptTokens;
+  }
+  assert.equal(cached, 4);
+});
+
 test("按百炼凭据与持久化偏好选择默认全局配置", () => {
   assert.equal(resolveLinEdaProfile(undefined, true), "bailian-flash");
   assert.equal(resolveLinEdaProfile(undefined, false), "mock");
@@ -144,7 +193,13 @@ test("布线终止回执只让当前请求收尾，不受普通文本干扰，�
   const tools: ModelRequest["tools"] = [{ name: "eda_cli_invoke", description: "CLI", parameters: { type: "object", properties: {} } }];
   await provider.complete({ messages, tools });
   await provider.complete({ messages: [...messages, { role: "user", content }], tools });
-  assert.deepEqual(flags, [false, true]);
+  await provider.complete({ messages: [
+    { role: "assistant", content: "", toolCalls: [{ id: "v", name: "eda_pcb_autoroute", rawArguments: "{}" }] },
+    { role: "tool", toolName: "eda_pcb_autoroute", toolCallId: "v", content: JSON.stringify({
+      ok: false, stalled: true, persistence: "pending", outcome: { code: "repair-required" }
+    }) }
+  ], tools });
+  assert.deepEqual(flags, [false, true, true]);
 });
 
 test("8df2 收尾请求即使百炼仍返回未知工具也不执行，流式与非流式一致", async () => {
@@ -804,6 +859,10 @@ test("百炼按配置发送服务端联网工具与 reasoning_effort，默认都
   }).complete({ messages, tools });
   await new BailianModelProvider({ ...commonOptions, fetchImpl, webSearch: "bailian" }).complete({ messages });
 
+  const roleModel = new BailianModelProvider({ ...commonOptions, fetchImpl, reasoningEffort: "high" });
+  await roleModel.complete({ messages, reasoningEffort: "low" });
+  await roleModel.complete({ messages });
+  assert.deepEqual(sent.slice(-2).map(v => v["reasoning_effort"]), ["low", "high"]);
   const [plain, deepseek, bailian] = sent;
   assert.equal("enable_search" in (plain ?? {}), false);
   assert.equal("reasoning_effort" in (plain ?? {}), false);

@@ -23,7 +23,7 @@ export function edaToolOutput(value: { readonly outcome: EdaOutcome }): ToolRich
     output: JSON.stringify(value),
     outcome: {
       version: 1,
-      ...(value.outcome.code === "convergence-stop" ? { stopToolCalls: true } : {}),
+      ...(value.outcome.code === "convergence-stop" || value.outcome.code === "role-blocked" ? { stopToolCalls: true } : {}),
       status: status === "partial" ? "unknown" : status === "succeeded" ? "succeeded" : "failed",
       retryAdvice: status === "partial" ? "verify-first" : status === "succeeded" ? "do-not-replay" : "correct-input",
       message: summary

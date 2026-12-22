@@ -413,6 +413,7 @@ export function prepareTransactionOps(
 /** 按事务顺序投影铜线、过孔和器件，后续 route_net 必须看到移动后的焊盘。 */
 export function projectCopper(board: Eprj3PcbGeometry, operations: readonly EdaPcbTransactionOp[]): Eprj3PcbGeometry {
   let components = board.components;
+  let slots = board.slots;
   let tracks = [...board.tracks];
   let vias = [...board.vias];
   for (const [index, op] of operations.entries()) {
@@ -423,11 +424,23 @@ export function projectCopper(board: Eprj3PcbGeometry, operations: readonly EdaP
         const origin = pcbPoint(op.xMil ?? part.origin.x, op.yMil ?? part.origin.y);
         const angle = op.angle ?? part.angle;
         const layerId = op.layer === "bottom" ? 2 : op.layer === "top" ? 1 : part.layerId;
-        const b = part.bbox;
-        const bbox = computeBBox([b.minX, b.maxX].flatMap((x) => [b.minY, b.maxY].map((y) => {
+        const movePoint = (x: number, y: number) => {
           const local = rotateCcw2D(x - part.origin.x, y - part.origin.y, -part.angle);
           return footprintPadToPcb(origin, pcbPoint(part.isBottomLayer ? -local.x : local.x, local.y), angle, layerId);
-        })));
+        };
+        const moveBox = (b: typeof part.bbox) => computeBBox([b.minX, b.maxX].flatMap((x) =>
+          [b.minY, b.maxY].map((y) => movePoint(x, y))));
+        const bbox = moveBox(part.bbox);
+        // 几何提取用组件记录 ID 标记封装孔槽。板级开槽不随元件移动。
+        slots = slots?.map((slot) => {
+          if (!slot.id.startsWith(part.recordId + ":")) return slot;
+          if (!slot.circle) return { ...slot, bbox: moveBox(slot.bbox) };
+          const { center: old, radiusMil: r } = slot.circle;
+          const center = movePoint(old.x, old.y);
+          return { ...slot, circle: { center, radiusMil: r }, bbox: {
+            minX: center.x - r, minY: center.y - r, maxX: center.x + r, maxY: center.y + r
+          } };
+        });
         const pads = part.pads.map((pad) => ({
           ...pad, pcbAt: footprintPadToPcb(origin, pad.local, angle, layerId),
           layerId: pad.layerId === 1 || pad.layerId === 2 ? layerId : pad.layerId
@@ -463,7 +476,7 @@ export function projectCopper(board: Eprj3PcbGeometry, operations: readonly EdaP
         holeDiameter: asPcbMil(op.holeMil), viaDiameter: asPcbMil(op.diameterMil), locked: false });
     }
   }
-  return { ...board, tracks, vias, components,
+  return { ...board, tracks, vias, components, ...(slots ? { slots } : {}),
     hasBottomLayerComponents: components === board.components ? board.hasBottomLayerComponents : components.some((c) => c.isBottomLayer) };
 }
 

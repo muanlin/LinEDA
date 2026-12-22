@@ -8,6 +8,8 @@
  */
 
 import type {
+  DesignPcbAutoPlaceOptions,
+  Eprj3PcbGeometry,
   EdaClientDrcResult,
   EdaCopperPourResult,
   EdaDeliveryReport,
@@ -22,8 +24,60 @@ import type {
 } from "../contracts/eda.ts";
 import { formatDesignRules } from "./design-rules.ts";
 import { evaluateRepairConvergence } from "../shared/convergence.ts";
-import { isGroundNet } from "../shared/pcb-geometry.ts";
+import { plannedGroundNet } from "../shared/pcb-geometry.ts";
+import { CLIENT_PCB_DRC_CHECK } from "../verify/service.ts";
+import { changedEdgePlacements } from "../design/edge-access.ts";
 export { evaluateRepairConvergence } from "../shared/convergence.ts";
+
+function clientDrcPassed(drc: EdaClientDrcResult | undefined): boolean {
+  return drc?.ok === true && drc.errorCount === 0 && (drc.status === undefined || drc.status === "passed");
+}
+
+export function onlyImportChanges(drc: { ok?: unknown; status?: unknown; errorCount?: unknown; violations?: unknown } | undefined): boolean {
+  if (drc?.ok !== false || (drc.status !== undefined && drc.status !== "failed") ||
+      drc.errorCount !== 1 || !Array.isArray(drc.violations)) return false;
+  let found = false;
+  for (const item of drc.violations as unknown[]) {
+    if (!item || typeof item !== "object" || !("severity" in item)) return false;
+    if (item.severity === "warning") continue;
+    if (found || item.severity !== "error" || !("rule" in item) || item.rule !== "Import Changes" ||
+        !("category" in item) || item.category !== "Netlist Error") return false;
+    found = true;
+  }
+  return found;
+}
+
+export function checkRouteConstraints(
+  pcb: Eprj3PcbGeometry | undefined,
+  trackRules: readonly EdaPcbTrackRuleSpec[],
+  placement: DesignPcbAutoPlaceOptions | boolean | undefined,
+  planeNet: string | undefined
+) {
+  const widths = trackRules.flatMap((rule) => rule.nets.map((net) => {
+    const tracks = pcb?.tracks.filter((track) => track.netName === net) ?? [];
+    const narrowest = tracks.reduce<typeof tracks[number] | undefined>(
+      (best, track) => !best || track.width < best.width ? track : best, undefined
+    );
+    const coveredByGndPlane = net === planeNet && tracks.length === 0;
+    return {
+      net,
+      requiredMil: rule.minMil,
+      actualMil: narrowest?.width,
+      narrowestTrack: narrowest?.recordId,
+      ok: coveredByGndPlane || (narrowest !== undefined && narrowest.width + 0.0001 >= rule.minMil)
+    };
+  }));
+  const parts = new Map(pcb?.components.map((part) => [part.designator, part]));
+  const proximity = typeof placement === "object" ? (placement.proximity ?? []).map((intent) => {
+    const first = parts.get(intent.ref);
+    const second = parts.get(intent.nearRef);
+    const a = intent.pin ? first?.pads.find((pad) => pad.number === intent.pin)?.pcbAt : first?.origin;
+    const b = intent.nearPin ? second?.pads.find((pad) => pad.number === intent.nearPin)?.pcbAt : second?.origin;
+    const actualMil = a && b ? Math.hypot(a.x - b.x, a.y - b.y) : undefined;
+    return { ...intent, actualMil, ok: actualMil !== undefined && actualMil <= intent.maxDistanceMil };
+  }) : [];
+  return { widths, proximity };
+}
 
 export async function routeAndReviewDesign(
   eprj3: Eprj3EngineService,
@@ -31,13 +85,16 @@ export async function routeAndReviewDesign(
   projectDir: string,
   trackRules: readonly EdaPcbTrackRuleSpec[],
   clearanceMil?: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  design = eprj3.getCachedDesignSpec?.(projectDir)
 ) {
   signal?.throwIfAborted();
   const before = await eprj3.queryGeometry(projectDir);
   if (before.pcbs.length !== 1 || !before.pcbs[0]) {
     return { ok: false, stage: "board", message: "规则布线工作流需要恰好一张 PCB" };
   }
+  const mismatches = changedEdgePlacements(before.pcbs[0], design);
+  if (mismatches.length) return { ok: false, stage: "placement", errors: mismatches, message: mismatches[0]!.message };
   const knownNets = new Set(before.pcbs[0].components.flatMap((part) =>
     part.pads.flatMap((pad) => pad.netName ? [pad.netName] : [])
   ));
@@ -51,13 +108,8 @@ export async function routeAndReviewDesign(
   if (!rules.ok || !trackRules.every((rule) => rules.appliedTrackRules?.includes(rule.name))) {
     return { ok: false, stage: "rules", rules, next: "核对客户端实际应用的网络类规则" };
   }
-  const grounds = [...knownNets].filter(isGroundNet);
-  const gndNet = grounds.length === 1 ? grounds[0] : undefined;
-  const useGndPlane =
-    Boolean(gndNet) &&
-    !before.pcbs[0].hasBottomLayerComponents &&
-    !before.pcbs[0].hasPours &&
-    typeof manufacture.createAndRebuildPour === "function";
+  const gndNet = plannedGroundNet(before.pcbs[0]);
+  const useGndPlane = !!gndNet && typeof manufacture.createAndRebuildPour === "function";
   let route = await manufacture.runClientAutoRoute(projectDir, {
     strategy: "netclass_astar",
     save: true,
@@ -88,19 +140,37 @@ export async function routeAndReviewDesign(
     route = { ...route, warnings: [...route.warnings, `已单独提交并回读局部让位：${move.ref} → (${move.xMil}, ${move.yMil}) mil，请复核机械适配。`] };
   }
   signal?.throwIfAborted();
-  if (route.persistence === "pending" && route.canResume && !route.stalled) {
-    route = await manufacture.runClientAutoRoute(projectDir, {
-      strategy: "netclass_astar", save: true, clearExisting: false, resumePending: true, signal
-    });
+  const resume = () => manufacture.runClientAutoRoute(projectDir, {
+    strategy: "netclass_astar", save: true, clearExisting: false, resumePending: true, signal
+  });
+  const attempted = route.persistence === "pending" && route.canResume && !route.stalled;
+  if (attempted) {
+    route = await resume();
     signal?.throwIfAborted();
   }
   if (route.persistence === "pending") {
+    // 仅回读一次。确认延迟落盘后仍需走下方铺铜和规则验收，不让角色重发布线。
+    const receipt = await manufacture.runClientAutoRoute(projectDir, { verifyOnly: true, signal });
+    signal?.throwIfAborted();
+    if (receipt.persistence === "pending") {
+      // 延迟落盘后才首次确认部分覆盖时，仍可走同一条受保护的增量路径。回读不能抹掉此前拒绝补线的原因。
+      if (!attempted && receipt.canResume && !receipt.stalled) {
+        route = await resume();
+        signal?.throwIfAborted();
+      } else {
+        route = { ...receipt, warnings: [...new Set([...(attempted ? [route.message, ...route.warnings] : []), ...receipt.warnings])] };
+      }
+    } else if (receipt.saved === true && (receipt.persistence === "verified" || receipt.persistence === "saved")) route = receipt;
+  }
+  if (route.persistence === "pending") {
+    const next = "布线落盘仍待核对，停止写入。仅可只读核对磁盘、飞线和网表，禁止再次补线、铺铜或重布。";
     return {
-      ok: false, stage: "routing", route: { ...route, stalled: true, canResume: false },
-      next: "布线回读未收敛，停止自动写入，报告未连网络和未确认项，禁止原生脚本绕过。"
+      ok: false, stage: "routing", route: { ...route, stalled: true, canResume: false, nextStep: next }, next
     };
   }
-  if (!route.saved && !route.ok) {
+  const awaitingPour = useGndPlane && route.pendingPlaneNet === gndNet && route.persistence === "saved" &&
+    route.saved === true && route.committed === true && !route.stalled;
+  if (!awaitingPour && !route.ok && (!route.saved || route.nextStep)) {
     return {
       ok: false, stage: "routing", route,
       next: route.nextStep ?? (route.unroutedNets?.length ? "查看未布通网络及端点，调整局部布局后再试" : route.message)
@@ -109,7 +179,7 @@ export async function routeAndReviewDesign(
   // 双层板 GND 平面感知路由后立即重建双面 GND 覆铜，使后续飞线与 DRC 检查直接基于真实地平面
   let pour: EdaCopperPourResult | undefined;
   let pourError: string | undefined;
-  if (useGndPlane && gndNet && route.ok && route.saved && typeof manufacture.createAndRebuildPour === "function") {
+  if (useGndPlane && gndNet && (route.ok || awaitingPour) && route.saved && typeof manufacture.createAndRebuildPour === "function") {
     signal?.throwIfAborted();
     try {
       pour = await manufacture.createAndRebuildPour(projectDir, {
@@ -128,31 +198,15 @@ export async function routeAndReviewDesign(
       pourError = error instanceof Error ? error.message : String(error);
     }
   }
-  const pcb = (await eprj3.queryGeometry(projectDir)).pcbs[0];
-  const widths = trackRules.flatMap((rule) => rule.nets.map((net) => {
-    const tracks = pcb?.tracks.filter((track) => track.netName === net) ?? [];
-    const narrowest = tracks.reduce<typeof tracks[number] | undefined>(
-      (best, track) => !best || track.width < best.width ? track : best, undefined
-    );
-    const coveredByGndPlane = pour?.ok && pour.rebuilt && net === gndNet && tracks.length === 0;
-    return {
-      net,
-      requiredMil: rule.minMil,
-      actualMil: narrowest?.width,
-      narrowestTrack: narrowest?.recordId,
-      ok: coveredByGndPlane || (narrowest !== undefined && narrowest.width + 0.0001 >= rule.minMil)
-    };
-  }));
-  const parts = new Map(pcb?.components.map((part) => [part.designator, part]));
-  const placement = eprj3.getCachedDesignSpec?.(projectDir)?.pcb?.autoPlace;
-  const proximity = typeof placement === "object" ? (placement.proximity ?? []).map((intent) => {
-    const first = parts.get(intent.ref);
-    const second = parts.get(intent.nearRef);
-    const a = intent.pin ? first?.pads.find((pad) => pad.number === intent.pin)?.pcbAt : first?.origin;
-    const b = intent.nearPin ? second?.pads.find((pad) => pad.number === intent.nearPin)?.pcbAt : second?.origin;
-    const actualMil = a && b ? Math.hypot(a.x - b.x, a.y - b.y) : undefined;
-    return { ...intent, actualMil, ok: actualMil !== undefined && actualMil <= intent.maxDistanceMil };
-  }) : [];
+  const boards = (await eprj3.queryGeometry(projectDir)).pcbs;
+  const pcb = boards[0];
+  if (boards.length !== 1 || !pcb || pcb.relPath !== before.pcbs[0].relPath) {
+    return { ok: false, stage: "board", route, pour, message: "布线后无法唯一回读原 PCB，停止写入并核对工程。" };
+  }
+  const changed = changedEdgePlacements(pcb, design);
+  if (changed.length) return { ok: false, stage: "placement", route, pour, errors: changed, message: changed[0]!.message };
+  const placement = design?.pcb?.autoPlace;
+  const { widths, proximity } = checkRouteConstraints(pcb, trackRules, placement, pour?.ok && pour.rebuilt ? gndNet : undefined);
   let drc: EdaClientDrcResult | undefined;
   let drcError: string | undefined;
   try {
@@ -173,14 +227,16 @@ export async function routeAndReviewDesign(
   } catch (err) {
     ratlineError = err instanceof Error ? err.message : String(err);
   }
-  const onlyImportChangesBadge =
-    drc?.ok === false &&
-    drc.violations.length > 0 &&
-    drc.violations.every((v) => v.rule === "Import Changes" || v.category === "Netlist Error");
-  const ok = route.ok && (!useGndPlane || (pour?.ok === true && pour.rebuilt)) &&
-    ratlinesRemaining === 0 && widths.every((item) => item.ok) && proximity.every((item) => item.ok) && drc?.ok === true;
+  const routingVerified = (route.ok || awaitingPour) && (!useGndPlane || (pour?.ok === true && pour.rebuilt)) &&
+    ratlinesRemaining === 0 && widths.every((item) => item.ok) && proximity.every((item) => item.ok);
+  const onlyImportChangesBadge = routingVerified && onlyImportChanges(drc);
+  const ok = routingVerified && clientDrcPassed(drc);
+  if (pour?.ok && pour.rebuilt) {
+    route = { ...route, pendingPlaneNet: undefined, nextStep: undefined, ok: awaitingPour ? routingVerified : route.ok,
+      ratlinesRemaining, unroutedNets: remainingNets, message: "铜线已保存并重建地平面，以铺铜后的检查为准。" };
+  }
   return {
-    ok, stage: "review", route, pour, pourError, widths, proximity, drc, drcError, ratlinesRemaining, ratlineError,
+    ok, stage: "review", routingVerified, route, pour, pourError, widths, proximity, drc, drcError, ratlinesRemaining, ratlineError,
     ...(remainingNets.length ? { remainingNets } : {}),
     next: ok ? "布线已复核，执行 eda_verify_all 并检查截图，勿重复铺铜。" : pourError
       ? "铺铜未确认，先核对填充和保存状态，禁止重复铺铜或重布。"
@@ -341,10 +397,11 @@ export function createEdaWorkflowService(deps: {
       const verifiedInClient: string[] = [];
       const pendingChecks = [...(offlineVerify.pendingLocally ?? [])];
       pendingChecks.push(...offlineVerify.findings.filter((finding) => finding.code === "I011").map((finding) => finding.message));
+      const overlaps = offlineVerify.findings.filter(f => f.code === "D021");
+      if (overlaps.length) pendingChecks.push(`复核 ${overlaps.length} 处同网钻孔压盘提示（D021），逐项对照制造文件和盘中孔工艺。`);
       let clientSchDrc: EdaClientDrcResult | undefined;
       let clientPcbDrc: EdaClientDrcResult | undefined;
       let ratlinesRemaining: number | undefined;
-      let clientDfm: EdaDeliveryReport["clientDfm"];
       let screenshots: readonly EdaScreenshotItem[] | undefined;
       const wantScreenshots = options?.includeScreenshots === true || Boolean(options?.screenshotOutDir);
       let screenshotsConfirmed = !wantScreenshots;
@@ -358,7 +415,7 @@ export function createEdaWorkflowService(deps: {
         try {
           const result = await run();
           const counts = `${result.errorCount} 错误 / ${result.warningCount} 警告`;
-          if (result.ok) verifiedInClient.push(`${label}：${counts}`);
+          if (clientDrcPassed(result)) verifiedInClient.push(`${label}：${counts}`);
           else pendingChecks.push(`${label}${result.status === "unavailable" ? " 未取得有效结果" : ` 未通过（${counts}）`}`);
           return result;
         } catch (err: unknown) {
@@ -381,14 +438,8 @@ export function createEdaWorkflowService(deps: {
         clientSchDrc = await runClientDrc("客户端原理图 DRC", manufacture ? () => manufacture.runClientSchDrc(projectDir) : undefined);
         const checkPcbDrc = manufacture?.runClientPcbDrc?.bind(manufacture);
         clientPcbDrc = await runClientDrc("客户端 PCB DRC", checkPcbDrc ? () => checkPcbDrc(projectDir) : undefined);
-        try {
-          clientDfm = await manufacture?.runClientDfm?.(projectDir);
-          if (clientDfm?.available && clientDfm.ok) verifiedInClient.push("客户端 DFM 通过");
-          else pendingChecks.push(`客户端 DFM：${clientDfm?.message ?? "当前服务无可用结果"}`);
-        } catch (error: unknown) {
-          pendingChecks.push(`客户端 DFM 执行失败（${error instanceof Error ? error.message : String(error)}）`);
-        }
       } else pendingChecks.push("本次未执行客户端飞线、原理图及 PCB DRC");
+      pendingChecks.push("客户端 DFM 默认未执行，投产前另行复核可制造性。");
       pendingChecks.push("人工确认实物插拔与丝印、装配工艺及功能测试；充电设计另需电芯、恒压、终止与温升实测");
 
       if (wantScreenshots && manufacture) {
@@ -420,8 +471,7 @@ export function createEdaWorkflowService(deps: {
       }
       const ok = offlineVerify.ok && screenshotsConfirmed && lastManufacturingExport?.ok !== false &&
         missingManufacturing.length === 0 &&
-        (!clientDfm?.available || clientDfm.ok) &&
-        (!options?.runClientChecks || (ratlinesRemaining === 0 && clientSchDrc?.ok === true && clientPcbDrc?.ok === true));
+        (!options?.runClientChecks || (ratlinesRemaining === 0 && clientDrcPassed(clientSchDrc) && clientDrcPassed(clientPcbDrc)));
       const baseReport: Omit<EdaDeliveryReport, "markdown"> = {
         ok,
         releaseStatus: ok ? "review-pending" : "blocked",
@@ -432,13 +482,13 @@ export function createEdaWorkflowService(deps: {
         ...(clientSchDrc ? { clientSchDrc } : {}),
         ...(clientPcbDrc ? { clientPcbDrc } : {}),
         ...(ratlinesRemaining !== undefined ? { ratlinesRemaining } : {}),
-        ...(clientDfm ? { clientDfm } : {}),
         ...(screenshots ? { screenshots } : {}),
         ...(lastManufacturingExport ? { lastManufacturingExport } : {}),
         pendingChecks,
         verifiedLocally: offlineVerify.verifiedLocally,
         verifiedInClient,
-        mustVerifyInClient: offlineVerify.mustVerifyInClient,
+        mustVerifyInClient: offlineVerify.mustVerifyInClient.filter(item =>
+          item !== CLIENT_PCB_DRC_CHECK || !clientDrcPassed(clientPcbDrc)),
         knownLimitations: KNOWN_LIMITATIONS
       };
 

@@ -63,6 +63,7 @@ plugins:
         - "eda_skill_guide"
         - "eda_skill_check"
       additionalBuildTools:
+        - "eda_design_workflow"
         - "eda_project_build"
         - "eda_project_copy"
         - "eda_project_retry_publish"
@@ -163,6 +164,7 @@ plugins:
         - "eda_lib_search"
         - "eda_lib_resolve"
         - "eda_design_plan"
+        - "eda_design_workflow"
         - "eda_project_build"
         - "eda_project_inspect"
         - "eda_route_design"
@@ -195,4 +197,4 @@ plugins:
   - id: cli-tui
     config:
       productName: "LinEDA"
-      productVersion: "1.3.1"
+      productVersion: "1.4.0"

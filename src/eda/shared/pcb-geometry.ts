@@ -1,11 +1,32 @@
 /** PCB 布线、回读与离线 DRC 共用的铜层和距离计算（mil）。 */
-import type { BoundingBox2D, Eprj3PadGeometry, Eprj3PcbSlotGeometry } from "../contracts/eda.ts";
+import { mmToMil } from "../eprj3/units.ts";
+import type { DesignSpec, BoundingBox2D, Eprj3PadGeometry, Eprj3PcbGeometry, Eprj3PcbSlotGeometry } from "../contracts/eda.ts";
+
+export function boardCornerRadiusMil(spec: DesignSpec): number {
+  const radius = spec.board.cornerRadiusMm ?? 2;
+  return mmToMil(Math.min(radius, spec.board.widthMm / 2, spec.board.heightMm / 2));
+}
+
+/** 圆角矩形内的有符号净距。最靠近板角的包围盒顶点决定最小余量。 */
+export function boardEdgeGap(box: BoundingBox2D, edge: BoundingBox2D, radius = 0): number {
+  const x = Math.min(box.minX - edge.minX, edge.maxX - box.maxX);
+  const y = Math.min(box.minY - edge.minY, edge.maxY - box.maxY);
+  return radius > 0 && x < radius && y < radius ? radius - Math.hypot(radius - x, radius - y) : Math.min(x, y);
+}
 
 const THERMAL_PAD_NUM_RE = /^(ep|pad|thermal|gnd_pad|0|9|17|25|33)$/i;
 const GND_NET_RE = /^(a|p|d)?gnd(\d*|_.*)?$|^vss(\d*|_.*)?$/i;
 
 export function isGroundNet(net: string): boolean {
   return GND_NET_RE.test(net);
+}
+
+/** 只有唯一地网、无既有铺铜且没有底面贴装时才规划双面地平面。 */
+export function plannedGroundNet(board: Eprj3PcbGeometry): string | undefined {
+  if (board.hasBottomLayerComponents || board.hasPours) return;
+  const nets = new Set(board.components.flatMap(c => c.pads.flatMap(p =>
+    p.netName && isGroundNet(p.netName) ? [p.netName] : [])));
+  return nets.size === 1 ? [...nets][0] : undefined;
 }
 
 export function classifyThermalPad(pad: Eprj3PadGeometry, area: number): boolean {

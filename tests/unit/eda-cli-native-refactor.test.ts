@@ -35,6 +35,7 @@ import { annotateRatlines } from "../../src/eda/design/ratline-annotation.ts";
 import { startEdaTestRuntime } from "../helpers/eda-runtime.ts";
 import edaEprj3Plugin from "../../src/eda/plugins/eprj3.ts";
 import edaManufacturePlugin from "../../src/eda/plugins/manufacture.ts";
+import { componentDisplayName, shouldInheritValue } from "../../src/eda/eprj3/project-loader.ts";
 import {
   definePlugin,
   JlcCliServiceKey,
@@ -46,6 +47,17 @@ import {
 } from "../../src/sdk.ts";
 
 describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
+  it("仅恢复误写为订货型号的 Name，保留自定义值与真实缺值", () => {
+    const attrs = { Name: "={Value}", Value: "100kΩ", "Manufacturer Part": "0603WAF1003T5E", "Supplier Part": "C25803" };
+    assert.equal(shouldInheritValue("0603WAF1003T5E", undefined, attrs), true);
+    assert.equal(shouldInheritValue("0603WAF1003T5E", "10kΩ", attrs), false);
+    assert.equal(shouldInheritValue("反馈电阻", undefined, attrs), false);
+    assert.equal(shouldInheritValue("0603WAF1003T5E", undefined, { ...attrs, Name: "={Manufacturer Part}" }), false);
+    assert.equal(componentDisplayName(undefined, undefined, attrs), "100kΩ");
+    assert.equal(componentDisplayName("={Value}", "10kΩ", attrs), "10kΩ");
+    assert.equal(componentDisplayName("反馈电阻", undefined, attrs), "反馈电阻");
+    assert.equal(componentDisplayName(undefined, undefined, { Name: "={Value}" }), undefined);
+  });
   it("1. Phase A: session-pool 支持 doc api/format/search、mode query/switch 与 format validate", async () => {
     const dir = await mkdtemp(join(tmpdir(), "lineda-native-a-"));
     try {
@@ -188,6 +200,7 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       let sawMirrorTrue = false;
       let sawGroupBoxScript = false;
       let sawCopperLayers6 = false;
+      let sawNamedFlagWires = false;
       let uuidPlacementCount = 0;
       let rejectOtherSourceError = false;
       const libraryUuid = "0819f05c4eef4c71ace90d822a990e87";
@@ -264,6 +277,14 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
             return { ok: true, value: { flags: [{ net: "VIN", ok: true }, { net: "GND", ok: true }] } };
           }
           if (code.includes("sch_SourcePrimitiveWire.add")) {
+            assert.ok(Array.isArray(plan["wires"]));
+            const wires: unknown[] = plan["wires"];
+            assert.equal(wires.length, 2);
+            assert.deepEqual(wires.map((wire) => {
+              assert.ok(typeof wire === "object" && wire !== null && "net" in wire && "hideLabel" in wire);
+              return [wire.net, wire.hideLabel];
+            }).sort(), [["GND", true], ["VIN", true]]);
+            sawNamedFlagWires = true;
             return { ok: true, value: { wires: [{ net: "VIN", ok: true, id: "w1" }] } };
           }
           if (code.includes("unstandardized")) {
@@ -340,6 +361,7 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       assert.equal(sawMirrorTrue, true, "PLACE_SYMBOLS_SCRIPT 必须透传 isMirror: true -> mirror: true");
       assert.equal(sawGroupBoxScript, true, "sch.groups 必须调用官方 SCH_SourcePrimitiveRectangle + Text");
       assert.equal(sawCopperLayers6, true, "6 层板必须在 Session 2 自动设置 copperLayers=6");
+      assert.equal(sawNamedFlagWires, true, "接触旗标的导线必须保留网名并隐藏重复标签");
       rejectOtherSourceError = true;
       await assert.rejects(() => instantiateDesignInClient({
         cli: mockCli, library: mockLib, workspaceRoot: dir, spec: validated,
@@ -628,7 +650,7 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       ], [
         { plugin: mockCliPlugin, config: {} },
         { plugin: edaEprj3Plugin, config: { rootDir: dir } },
-        { plugin: edaManufacturePlugin, config: { rootDir: dir } }
+        { plugin: edaManufacturePlugin, config: { rootDir: dir, enableClientDfm: true } }
       ]);
 
       const policy = runtime.getService(PolicyServiceKey);
@@ -641,7 +663,7 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       assert.equal((await policy.evaluate("eda_pcb_stackup", {})).decision, "deny");
       assert.equal((await policy.evaluate("eda_pcb_fanout", {})).decision, "deny");
 
-      // eda_client_drc(doc='all') 在 Plan 模式下可执行并汇总 sch + pcb + dfm
+      // eda_client_drc(doc='all') 在 Plan 模式下可执行并汇总 sch + pcb，DFM 仅显式执行
       const drcAllRes = await executor.execute({
         id: "tc-drc-all",
         name: "eda_client_drc",
@@ -650,7 +672,14 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       assert.equal(drcAllRes.ok, true);
       const drcAllJson = JSON.parse(drcAllRes.output) as Record<string, unknown>;
       assert.equal(drcAllJson["ok"], false, "PCB DRC 有 1 个 error，汇总 ok 应为 false");
-      assert.ok(drcAllJson["sch"] && drcAllJson["pcb"] && drcAllJson["dfm"]);
+      assert.ok(drcAllJson["sch"] && drcAllJson["pcb"]);
+      assert.equal(drcAllJson["dfmStatus"], "not_requested");
+      assert.equal(drcAllJson["dfm"], undefined);
+      const explicitDfm = await executor.execute({
+        id: "tc-dfm", name: "eda_client_drc",
+        rawArguments: JSON.stringify({ projectDir: "FourLayerBoard", doc: "dfm" })
+      });
+      assert.equal(JSON.parse(explicitDfm.output).warningCount, 1);
 
       // 切到 Build 模式后允许 eda_pcb_stackup
       await mode.setMode("build");
@@ -1041,6 +1070,12 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       assert.equal((await policy.evaluate("eda_project_patch", {})).decision, "deny");
 
       const executor = runtime.getService(ToolExecutorKey);
+      const schema = runtime.getService(ToolRegistryKey).get("eda_client_drc")?.parameters;
+      assert.ok(schema);
+      assert.doesNotMatch(JSON.stringify(schema), /dfm/i);
+      const disabled = await executor.execute({ id: "disabled-dfm", name: "eda_client_drc",
+        rawArguments: JSON.stringify({ projectDir: "FullNativeProj", doc: "dfm" }) });
+      assert.equal(disabled.ok, false);
       for (const [operations, expected] of [
         [[], /至少需要一项/],
         [[{ type: "add_via" }], /缺少必填字段 'op'/],

@@ -160,6 +160,7 @@ export interface Eprj3PcbViaGeometry {
 }
 
 export interface Eprj3PcbBoardOutline {
+  readonly cornerRadiusMil?: number | undefined;
   readonly recordId: string;
   readonly bbox: BoundingBox2D;
   readonly widthMil: PcbMil;
@@ -181,9 +182,20 @@ export interface Eprj3PcbGeometry {
   readonly components: readonly Eprj3PcbComponentGeometry[];
   readonly tracks: readonly Eprj3PcbTrackGeometry[];
   readonly vias: readonly Eprj3PcbViaGeometry[];
+  readonly topSilk?: readonly { readonly text: string; readonly anchor: PcbPoint; readonly box: BoundingBox2D }[];
   /** PCB 层 12 上的机械开槽，两层铜均须避让。 */
   readonly slots?: readonly Eprj3PcbSlotGeometry[] | undefined;
   readonly hasPours?: boolean | undefined;
+  readonly pours?: readonly {
+    readonly netName: string;
+    readonly layerId: number;
+    readonly path: unknown;
+    readonly pourType: unknown;
+    readonly width: unknown;
+    readonly order: unknown;
+    readonly keepIsland: unknown;
+    readonly filled: boolean;
+  }[] | undefined;
   readonly hasBottomLayerComponents: boolean;
   readonly warnings: readonly string[];
 }
@@ -274,6 +286,7 @@ export interface DesignSchGroupBoxSpec {
 }
 
 export interface DesignBoardSpec {
+  readonly cornerRadiusMm?: number | undefined;
   readonly widthMm: number;
   readonly heightMm: number;
   readonly layers?: 2 | 4 | 6 | 8 | undefined;
@@ -321,6 +334,8 @@ export interface DesignIntentRule {
 }
 
 export interface DesignPcbAutoPlaceOptions {
+  /** 主发光 LED 阵列布局，默认六颗及以上采用环形。 */
+  readonly emitterArrayStyle?: "row" | "ring" | undefined;
   /** 仅在无预布铜的新双层板上对候选落点进行离线试布。 */
   readonly trialRoute?: boolean | undefined;
   /** 未硬性锁定机械外形时，按器件总占板面积自动收缩过大板框至合理紧凑尺寸（2 层板目标占板率 ~24%–32%）。 */
@@ -412,7 +427,7 @@ export interface ConnectivityIssue {
   readonly code:
     | "PRE001" | "PRE002" | "PRE003" | "PRE004" | "PRE005" | "PRE006" | "PRE007"
     | "PRE008" | "PRE009" | "PRE010" | "PRE011" | "PRE012" | "PRE013" | "PRE014" | "PRE015" | "PRE016" | "PRE017"
-    | "PRE018" | "PRE019" | "PRE020" | "PRE021" | "PRE022";
+    | "PRE018" | "PRE019" | "PRE020" | "PRE021" | "PRE022" | "PRE023";
   readonly severity: "error" | "warning";
   readonly fieldPath?: string | undefined;
   readonly sheet?: string | undefined;
@@ -434,6 +449,8 @@ export interface Eprj3PlanReport {
     readonly note: string;
   } | undefined;
   readonly placementTrials?: readonly {
+    /** 仅计划以双面铺铜连通，尚未验证实际填充。 */
+    readonly plannedPlaneNet?: string | undefined;
     readonly marginMil: number;
     readonly gapMil: number;
     readonly angleOffset: number;
@@ -537,6 +554,8 @@ export interface Eprj3PatchResult {
 }
 
 export interface Eprj3EngineService {
+  /** 仅供已通过预检的同一份原理图交接，失效标识不可读取。 */
+  plannedSchematic?(planId: string): DesignSpec;
   inspectProject(projectDir: string): Promise<Eprj3ProjectSummary>;
   copyProject(projectDir: string, targetDir: string): Promise<Eprj3ProjectSummary>;
   queryGeometry(projectDir: string): Promise<Eprj3GeometryReport>;
@@ -550,6 +569,8 @@ export interface Eprj3EngineService {
   ): Promise<Eprj3PatchResult>;
   /** 获取该工程最近一次成功构建缓存的 DesignSpec，避免下游校验工具重复传递大段 JSON */
   getCachedDesignSpec?(projectDir: string): DesignSpec | undefined;
+  /** 重启后仅为尚未布线的单板查找匹配的原理图快照，不恢复待写批次或移件权限。 */
+  readUnroutedDesign?(projectDir: string): Promise<DesignSpec | undefined>;
   /** 仅本次新建客户端工程中由自动布局生成的位号。 */
   getAutoPlacedRefs?(projectDir: string): readonly string[] | undefined;
 }
@@ -1142,6 +1163,8 @@ export interface EdaAutoRouteResult {
   readonly missingTracks?: number | undefined;
   /** 原生保存后、关闭客户端前的几何缺段数，独立于磁盘回读。 */
   readonly clientMissingTracks?: number | undefined;
+  /** 替代铜线已核实，只有计划中的地平面待填充和复验。不能据此判定 DRC 通过。 */
+  readonly pendingPlaneNet?: string | undefined;
   /** 客户端仍打开时，磁盘最后一次采样未匹配的线段数。 */
   readonly diskMissingBeforeClose?: number | undefined;
   readonly canResume?: boolean | undefined;

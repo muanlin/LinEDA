@@ -92,7 +92,10 @@ try {
   // 工作区没有 .env 时，从独立凭证名装配百炼；退出交互，不发送模型请求。
   const credentialsPath = join(parent, "test-credentials.json");
   writeFileSync(credentialsPath, JSON.stringify({ BAILIAN_API_KEY: "offline-pack-test" }));
-  const bailianEnv = { ...process.env, LINCODE_CREDENTIALS_PATH: credentialsPath, LINEDA_MODEL_PREF_PATH: "off" };
+  const bailianEnv = { ...process.env, LINCODE_CREDENTIALS_PATH: credentialsPath, LINEDA_MODEL_PREF_PATH: "off",
+    LINCODE_MODELS_CONFIG_PATH: join(parent, "models.json"), LINCODE_CLIENT_PREFS_PATH: join(parent, "prefs.json") };
+  delete bailianEnv.DASHSCOPE_API_KEY;
+  delete bailianEnv.LINEDA_DEFAULT_PROFILE;
   delete bailianEnv.DEEPSEEK_API_KEY;
   delete bailianEnv.BAILIAN_API_KEY;
   const bailian = spawnSync(
@@ -101,7 +104,7 @@ try {
     { cwd: projectDir, env: bailianEnv, input: "/exit\n", encoding: "utf-8", timeout: 15_000 }
   );
   assert.equal(bailian.status, 0, `百炼凭证装配失败: ${bailian.stderr}`);
-  assert.match(bailian.stdout, /阿里云百炼.*deepseek-v4\.1-flash-1214/i);
+  assert.match(bailian.stdout, /阿里云百炼.*deepseek-v4-pro/i);
 
   // 4. 装配 + LDO 离线链路（脚本置于应用目录，cwd 为工程目录）
   copyFileSync(join(repoRoot, "examples/08-typec-ldo-benchmark/design.spec.json"), join(projectDir, "design.spec.json"));
@@ -142,6 +145,9 @@ try {
     };
     const capture = (line) => notices.push(line);
     const commands = runtime.getService(CommandRegistryKey);
+    for (const name of ["/eda-new", "/eda-layout"]) {
+      if (!commands.list().some((cmd) => cmd.name === name)) throw new Error("缺少设计命令 " + name);
+    }
     assertUpdateMenu(commands.search('/up'));
     updateCheck = await commands.executeWithResult('/update rely', ws, {
       info: capture, warn: capture, error: capture, raw: capture
@@ -182,7 +188,7 @@ function assertUpdateMenu(entries) {
   // 5. 断言：工具集、离线链路、单位红线、工程落点
   assert.equal(result.logoRows, 4, "安装包应能装配 LinEDA TUI Logo 插件");
   for (const name of [
-    "eda_project_inspect", "eda_geometry_query", "eda_design_plan", "eda_project_build",
+    "eda_design_workflow", "eda_project_inspect", "eda_geometry_query", "eda_design_plan", "eda_project_build",
     "eda_verify_all", "eda_verify_erc", "eda_verify_netlist", "eda_verify_drc"
   ]) {
     assert.ok(result.tools.includes(name), `缺少工具 ${name}`);

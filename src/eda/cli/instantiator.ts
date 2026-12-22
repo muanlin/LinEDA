@@ -26,193 +26,17 @@ import {
   type SchAttrItemForAvoidance,
   type WrittenSkeletonInfo
 } from "../design/project-builder.ts";
-import { computeLocalFootprintBox } from "../design/auto-place.ts";
-import { autoRoutePcbGeometry } from "../design/auto-route.ts";
-import { isGroundNet } from "../shared/pcb-geometry.ts";
+import { planPcbDesignators } from "../design/pcb-silkscreen.ts";
 import { extractProjectGeometry } from "../eprj3/geometry.ts";
 import { resolveSymbolPins } from "../design/presets.ts";
 import { appendRecordsToDocument } from "../eprj3/log-codec.ts";
-import { buildAttrIndex, getAttrString, loadEprj3Project, type LoadedEprj3Project } from "../eprj3/project-loader.ts";
+import { buildAttrIndex, deviceAttributes, getAttrString, loadEprj3Project, shouldInheritValue, type LoadedEprj3Project } from "../eprj3/project-loader.ts";
 import { publishEprj3Build } from "../eprj3/project-write.ts";
 import { computeBBox, roundCoord, sheetPoint, symbolBoxOnSheet, symbolPinToSheet } from "../eprj3/units.ts";
 import { chooseNetLabelAlign, estimateLabelBox, groupLabelObstacles, simplifySheetWires } from "../shared/sch-labels.ts";
+import { crossSheetPortNets } from "./schematic-ports.ts";
 
-/** 仅在新建工程的顶层重排可见位号。位置使用板坐标，不能跟随封装一起倒转。 */
-export function planPcbDesignators(project: LoadedEprj3Project, spec: DesignSpec) {
-  const pcb = project.pcbs[0];
-  const board = extractProjectGeometry(project).pcbs[0];
-  const edge = board?.outline?.bbox;
-  if (!pcb || !board || !edge) return [];
-  const bodies = new Map<string, BoundingBox2D>();
-  for (const c of board.components) {
-    if (c.isBottomLayer) continue;
-    const part = spec.components.find((p) => p.ref === c.designator);
-    if (part?.footprintBBox || part?.customPads?.length) {
-      const box = computeLocalFootprintBox(part, part.customPads ?? [], c.angle, c.layerId, false);
-      const padBox: BoundingBox2D = {
-        minX: c.origin.x + box.minX,
-        maxX: c.origin.x + box.maxX,
-        minY: c.origin.y + box.minY,
-        maxY: c.origin.y + box.maxY
-      };
-      bodies.set(
-        c.recordId,
-        c.bbox
-          ? {
-              minX: Math.min(padBox.minX, c.bbox.minX),
-              minY: Math.min(padBox.minY, c.bbox.minY),
-              maxX: Math.max(padBox.maxX, c.bbox.maxX),
-              maxY: Math.max(padBox.maxY, c.bbox.maxY)
-            }
-          : padBox
-      );
-    } else if (c.bbox) bodies.set(c.recordId, c.bbox);
-  }
-  const occupied: BoundingBox2D[] = [...bodies.values(), ...(board.slots ?? []).map((s) => s.bbox)];
-  const padViaOccupied: BoundingBox2D[] = [];
-  // 把全部顶层焊盘与过孔扩张框纳入避让区，杜绝丝印压焊盘/压过孔
-  for (const c of board.components) {
-    if (c.isBottomLayer) continue;
-    for (const pad of c.pads) {
-      if (pad.layerId !== 1 && pad.layerId !== 11 && pad.layerId !== 12) continue;
-      const hw = pad.width / 2 + 6;
-      const hh = pad.height / 2 + 6;
-      const box = {
-        minX: pad.pcbAt.x - hw,
-        minY: pad.pcbAt.y - hh,
-        maxX: pad.pcbAt.x + hw,
-        maxY: pad.pcbAt.y + hh
-      };
-      occupied.push(box);
-      padViaOccupied.push(box);
-    }
-  }
-  // 新建板的位号先于走线落盘。按导入后的实际封装试布，提前为过孔留白。
-  const rules = spec.pcb?.autoPlace;
-  const planned = typeof rules === "object" && rules.trialRoute && !board.tracks.length && !board.vias.length
-    ? autoRoutePcbGeometry(board, {
-        clearanceMil: rules.routeClearanceMil,
-        netTrackWidthsMil: Object.fromEntries((rules.trackRules ?? []).flatMap((rule) =>
-          rule.nets.map((net) => [net, { minMil: rule.minMil, defaultMil: rule.defaultMil }]))),
-        gndPlanePourPlanned: !board.hasPours && new Set(board.components.flatMap((c) =>
-          c.pads.flatMap((p) => p.netName && isGroundNet(p.netName) ? [p.netName] : []))).size === 1
-      }).vias : [];
-  for (const v of [...board.vias, ...planned]) {
-    const r = ("viaDiameter" in v ? v.viaDiameter : v.diameterMil) / 2 + 5;
-    const center = "center" in v ? v.center : { x: v.xMil, y: v.yMil };
-    const box = {
-      minX: center.x - r,
-      minY: center.y - r,
-      maxX: center.x + r,
-      maxY: center.y + r
-    };
-    occupied.push(box);
-    padViaOccupied.push(box);
-  }
-  const boxOverlapArea = (a: BoundingBox2D, b: BoundingBox2D): number => {
-    const ox = Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX);
-    const oy = Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY);
-    return ox > 0 && oy > 0 ? ox * oy : 0;
-  };
-  const edits = [];
-  const attrs = pcb.mainDoc.activeList.filter((r) => r.type === "ATTR" && r.body["key"] === "Designator" &&
-    r.body["layerId"] === 3 && r.body["valueVisible"] === true);
-  // 长位号先占位。宽度按字符数保守估算；贴边器件优先放板内侧，支持 38/32/26/22 mil 字号阶梯避免保留掉出板边的默认位号。
-  attrs.sort((a, b) => String(b.body["value"]).length - String(a.body["value"]).length);
-  const edgeMargin = 15;
-  for (const { id, body } of attrs) {
-    const box = bodies.get(String(body["parentId"]));
-    if (!box || body["locked"] || body["mirror"]) continue;
-    const cx = (box.minX + box.maxX) / 2, cy = (box.minY + box.maxY) / 2;
-    const nearLeft = box.minX - edge.minX < 90;
-    const nearRight = edge.maxX - box.maxX < 90;
-    let placed = false;
-    search: for (const h of [32, 26, 22]) {
-      for (const angle of [0, 90] as const) {
-        const textLen = Math.ceil(String(body["value"]).length * h * 0.85);
-        const w = angle === 0 ? textLen : h;
-        const bh = angle === 0 ? h : textLen;
-        for (const offset of [0, -20, 20, -40, 40, -65, 65]) {
-          const candidates: readonly (readonly [number, number])[] = nearLeft
-            ? [
-                [box.maxX + 10, cy - bh / 2 + offset],
-                [cx - w / 2 + offset, box.maxY + 10],
-                [cx - w / 2 + offset, box.minY - bh - 10],
-                [box.minX - w - 10, cy - bh / 2 + offset]
-              ]
-            : nearRight
-              ? [
-                  [box.minX - w - 10, cy - bh / 2 + offset],
-                  [cx - w / 2 + offset, box.maxY + 10],
-                  [cx - w / 2 + offset, box.minY - bh - 10],
-                  [box.maxX + 10, cy - bh / 2 + offset]
-                ]
-              : [
-                  [cx - w / 2 + offset, box.maxY + 9],
-                  [cx - w / 2 + offset, box.minY - bh - 9],
-                  [box.maxX + 9, cy - bh / 2 + offset],
-                  [box.minX - w - 9, cy - bh / 2 + offset]
-                ];
-          for (const [x, y] of candidates) {
-            if (x < edge.minX + edgeMargin || y < edge.minY + edgeMargin ||
-                x + w > edge.maxX - edgeMargin || y + bh > edge.maxY - edgeMargin ||
-                occupied.some((o) => x < o.maxX + 6 && x + w > o.minX - 6 && y < o.maxY + 6 && y + bh > o.minY - 6)) continue;
-            occupied.push({ minX: x, minY: y, maxX: x + w, maxY: y + bh });
-            edits.push({ type: "ATTR", id, body: { ...body, x: roundCoord(angle === 90 ? x + h : x, 2), y: roundCoord(y, 2),
-              origin: "LEFT_BOTTOM", angle, fontSize: h } });
-            placed = true;
-            break search;
-          }
-        }
-      }
-    }
-    // 兜底：若局部极度拥挤未能找到零碰撞空位，仍在器件紧邻区域按最小冲突代价落位，绝不遗留在板角 (0, 0) 堆叠
-    if (!placed) {
-      const h = 22;
-      let best: { x: number; y: number; angle: 0 | 90; w: number; bh: number; cost: number } | undefined;
-      for (const angle of [0, 90] as const) {
-        const textLen = Math.ceil(String(body["value"]).length * h * 0.85);
-        const w = angle === 0 ? textLen : h;
-        const bh = angle === 0 ? h : textLen;
-        for (const offset of [0, -25, 25, -55, 55, -90, 90]) {
-          const pts: readonly (readonly [number, number])[] = [
-            [cx - w / 2 + offset, box.maxY + 8],
-            [cx - w / 2 + offset, box.minY - bh - 8],
-            [box.maxX + 8, cy - bh / 2 + offset],
-            [box.minX - w - 8, cy - bh / 2 + offset]
-          ];
-          for (const [rawX, rawY] of pts) {
-            const x = Math.max(edge.minX + edgeMargin, Math.min(edge.maxX - edgeMargin - w, rawX));
-            const y = Math.max(edge.minY + edgeMargin, Math.min(edge.maxY - edgeMargin - bh, rawY));
-            const cand: BoundingBox2D = { minX: x, minY: y, maxX: x + w, maxY: y + bh };
-            let cost = Math.hypot(x + w / 2 - cx, y + bh / 2 - cy) * 0.2;
-            for (const pv of padViaOccupied) cost += boxOverlapArea(cand, pv) * 25;
-            for (const o of occupied) cost += boxOverlapArea(cand, o) * 5;
-            if (!best || cost < best.cost) {
-              best = { x, y, angle, w, bh, cost };
-            }
-          }
-        }
-      }
-      if (best) {
-        occupied.push({ minX: best.x, minY: best.y, maxX: best.x + best.w, maxY: best.y + best.bh });
-        edits.push({
-          type: "ATTR",
-          id,
-          body: {
-            ...body,
-            x: roundCoord(best.angle === 90 ? best.x + h : best.x, 2),
-            y: roundCoord(best.y, 2),
-            origin: "LEFT_BOTTOM",
-            angle: best.angle,
-            fontSize: h
-          }
-        });
-      }
-    }
-  }
-  return edits;
-}
+export { planPcbDesignators } from "../design/pcb-silkscreen.ts";
 
 const READY_HELPER = `
 async function waitReady() {
@@ -1278,17 +1102,7 @@ async function instantiateInStagedProject(
     }));
 
   const rawPortFlags = (spec.sch.flags ?? []).filter((f) => f.kind === "port");
-  const pagesByPortNet = new Map<string, Set<string>>();
-  for (const f of rawPortFlags) {
-    const pName = f.sheet ?? defaultSheet;
-    let set = pagesByPortNet.get(f.net);
-    if (!set) {
-      set = new Set<string>();
-      pagesByPortNet.set(f.net, set);
-    }
-    set.add(pName);
-  }
-  const hasMultiSheets = (spec.sheets?.length ?? 1) > 1;
+  const crossSheetNets = crossSheetPortNets(rawPortFlags, spec.sheets?.length ?? 1, defaultSheet);
   const netLabelItems: {
     readonly pageName: string;
     readonly net: string;
@@ -1306,7 +1120,7 @@ async function instantiateInStagedProject(
   }[] = [];
   for (const f of rawPortFlags) {
     const pageName = f.sheet ?? defaultSheet;
-    const isCrossSheetPort = hasMultiSheets && (pagesByPortNet.get(f.net)?.size ?? 0) > 1;
+    const isCrossSheetPort = crossSheetNets.has(f.net);
     if (isCrossSheetPort) {
       portItems.push({
         pageName,
@@ -1461,30 +1275,15 @@ async function instantiateInStagedProject(
     }
   }
 
-  const wireTouchesFlag = (w: typeof validWires[number]): boolean =>
-    Boolean(w.net && (spec.sch.flags ?? []).some((f) => {
-      const fPage = f.sheet ?? defaultSheet;
-      if (fPage !== w.pageName || f.net !== w.net) return false;
-      const first = w.points[0];
-      const last = w.points[w.points.length - 1];
-      return Boolean(
-        (first && Math.hypot(f.x - first[0], f.y - first[1]) <= 0.5) ||
-        (last && Math.hypot(f.x - last[0], f.y - last[1]) <= 0.5)
-      );
-    }));
-
   const wireItems = validWires.map((w, i) => {
     const root = findWire(i);
     const islandNamedByFlagOrLabel = compHasFlag.has(root) || compHasNetLabel.has(root);
-    // 嘉立创 sch_SourcePrimitiveWire.add 不会在多导线交汇点自动插入电气节点（Junction），
-    // 因此只有端点直接接触同网 NetFlag 或 NetLabel 的导线才可安全省略 net；
-    // 其余导线必须显式保留 net，以确保 importChanges 100% 无匿名 $1N* 网。
-    const directlyNamedByEndpoint = wireTouchesFlag(w) || wireTouchesNetLabel(w);
-    const shouldAttachNet = Boolean(w.net && !directlyNamedByEndpoint);
+    // 旗标或标签接触端点时，客户端仍可能未将网名传播到整条导线。
+    // 每条导线显式传递网名，标签显示由 hideLabel 单独控制。
     const hideLabel = !w.net || islandNamedByFlagOrLabel || bestLabelWireByComp.get(root) !== i;
     return {
       pageName: w.pageName,
-      ...(shouldAttachNet ? { net: w.net } : {}),
+      ...(w.net ? { net: w.net } : {}),
       hideLabel,
       points: w.points
     };
@@ -1905,8 +1704,9 @@ async function instantiateInStagedProject(
           const nameAttr = childAttrs?.get("Name");
           if (nameAttr) {
             const existingVal = typeof nameAttr.body["value"] === "string" ? nameAttr.body["value"].trim() : "";
-            // 仅当官方库 Name 是超长多逗号原始物料描述（会触发 L008）时才精简覆写；
-            // 否则保留官方库原有 Name / ={Value} / null 绑定，避免覆写标称值触发嘉立创 ATTRMATCHCODE 警告。
+            // 客户端有时将物料型号写成实例 Name。恢复库的标称值绑定，不改 Value 和订货属性。
+            const inherit = shouldInheritValue(existingVal, getAttrString(attrIndex, compRec.id, "Value"),
+              deviceAttributes(compRec, attrIndex, sheet.embeddedDocsByUuid));
             const needsTrim =
               existingVal.length > 28 || (existingVal.match(/[,，]/g)?.length ?? 0) >= 2;
             pending.push({
@@ -1914,7 +1714,7 @@ async function instantiateInStagedProject(
               id: nameAttr.id,
               body: {
                 ...nameAttr.body,
-                ...(needsTrim ? { value: namePlan.value } : {}),
+                ...(inherit ? { value: null } : needsTrim ? { value: namePlan.value } : {}),
                 x: namePlan.x,
                 y: namePlan.y,
                 align: namePlan.align,
@@ -2172,7 +1972,7 @@ async function instantiateInStagedProject(
     const index = boardFile.logFile.documents.indexOf(boardFile.mainDoc);
     if (index < 0) throw new Error("未找到 PCB 位号所属文档");
     await writeFile(boardFile.absPath, appendRecordsToDocument(boardFile.logFile, index, labels), "utf-8");
-    notes.push(`已水平排布 ${labels.length} 个顶层丝印位号，未找到空位的保留原属性`);
+    notes.push(`已排布 ${labels.length} 条顶层丝印，未找到空位的保留原属性`);
   }
 
   try {

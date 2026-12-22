@@ -9,6 +9,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { materializeDesignSpec } from "../design/project-builder.ts";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import {
   defineRichTool,
@@ -355,6 +356,8 @@ function reviseDesign(base: Record<string, unknown>, patch: unknown): Record<str
         for (const [net, pins] of Object.entries(value)) if (pins === null) delete section[net];
       }
       result[field] = section;
+    } else if (field === "intent" && Array.isArray(value) && value.length) {
+      result[field] = value;
     } else if (field === "schematicOnly" && typeof value === "boolean") {
       result[field] = value;
     } else {
@@ -394,7 +397,14 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
         getCli: () => ctx.getOptional(JlcCliServiceKey),
         getLibrary: () => ctx.getOptional(EdaLibraryServiceKey)
       });
-      ctx.provide(Eprj3EngineServiceKey, engine);
+      ctx.provide(Eprj3EngineServiceKey, { ...engine,
+        plannedSchematic(planId: string) {
+          if (!latestPlan || latestPlan.id !== planId || latestPlan.raw["schematicOnly"] !== true) {
+            throw new Error("原理图预检已失效，请重新预检");
+          }
+          return materializeDesignSpec(latestPlan.input.design);
+        }
+      });
 
       const tools = ctx.get(ToolRegistryKey);
 
@@ -527,7 +537,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
               ? {
                   pcbs: report.pcbs.map((p) => ({
                     pcbName: p.pcbName,
-                    outline: p.outline ? { bbox: p.outline.bbox, wMil: p.outline.widthMil, hMil: p.outline.heightMil } : null,
+                    outline: p.outline ? { bbox: p.outline.bbox, wMil: p.outline.widthMil, hMil: p.outline.heightMil, cornerRadiusMil: p.outline.cornerRadiusMil } : null,
                     trackCount: p.tracks.length,
                     viaCount: p.vias.length,
                     components: p.components.map((c) => ({
@@ -562,18 +572,18 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
 
       const DESIGN_SPEC_SCHEMA_HINT =
         "结构化 DesignSpec 对象：{ projectName, schematicTitle?, pcbTitle?, sheets?, schematicOnly?（仅用户明确只要原理图时设 true，否则必须提供 pcb 布局）, " +
-        "board: { widthMm, heightMm, layers?: 2|4 }, " +
+        "board: { widthMm, heightMm, cornerRadiusMm?: 圆角半径（默认2，0直角）, layers?: 2|4 }, " +
         "components: [{ ref, value, symbol, footprint, device?, lcsc, ncPins?: ['6'] }], " +
         "ncPins?: { [ref]: ['6'] }（顶层悬空声明语法糖，自动合并进组件级；两处都必须用引脚编号字符串，不能用引脚名如 'STDBY'）, " +
         "nets: { [netName]: ['U1.1','R1.2'] }（自动连线并试布时每网至少两个不同引脚，端口名不能代替实际连接）, " +
         "evidence?: [{ ref, sourceUrl, locator, finding }], " +
         "batteryCharging?: { chargerRef, cellMaxChargeVoltage, cellMaxChargeCurrentMa, usbInputLimitMa }（已覆盖的充电器必填，限值取自电芯与输入规格，不能为通过校验而抬高）, " +
         "sch: { autoWire: true, autoPlaceGroups?: [['J1','C1'],['U1','C2']], groupTitles?: ['输入','稳压'], place?: [{ ref, sheet?, x, y, rotation? }], flags?, wires? }, " +
-        "pcb?: { autoPlace?: boolean | { marginMil?, clearanceMil?, trialRoute?: boolean, routeClearanceMil?, trackRules?: [{ name, nets, minMil, defaultMil }], proximity?: [{ ref, nearRef, pin?, nearPin?, maxDistanceMil }] }, edgeAccess?: [{ ref, edge, mouthXMil, mouthYMil, outwardAngle, maxInsetMil }], place?: [{ ref, xMil, yMil, angle?, layer?, locked? }], tracks?, vias? }, " +
-        "intent?: [{ kind:'usb_c_cc'|'ldo_decoupling'|'voltage_divider'|'led_current_limit'|'diff_pair'|'buck_converter', description, refs, params? }] }。" +
+        "pcb?: { autoPlace?: boolean | { marginMil?, clearanceMil?, compactBoard?, emitterArrayStyle?: row|ring, trialRoute?: boolean, routeClearanceMil?, trackRules?: [{ name, nets, minMil, defaultMil }], proximity?: [{ ref, nearRef, pin?, nearPin?, maxDistanceMil }] }, edgeAccess?: [{ ref, edge, mouthXMil, mouthYMil, outwardAngle, maxInsetMil }], place?: [{ ref, xMil, yMil, angle?, layer?, locked? }], tracks?, vias? }, " +
+        "intent?: [{ kind:'usb_c_cc'|'ldo_decoupling'|'voltage_divider'|'led_current_limit'|'diff_pair'|'buck_converter', description, refs, params? }] }。ldo_decoupling 每芯片一条 [芯片,电容…]，led_current_limit 每灯一条 [LED,串联电阻]。patch.intent 整体替换非空规则数组。" +
         "铁律：① 所有器件必须先经 eda_lib_search + eda_lib_resolve 核验真实立创 C 编号与封装，填 lcsc 即可自动注入真实引脚/焊盘/封装外框；" +
         "② 设 sch.autoWire: true；以 autoPlaceGroups 按信号流（输入→充电/电源→主控→外围/定时→驱动/输出）均衡分组（中小板 4–6 组、每组尽量 3–8 颗，同组位号按输入→核心→输出排序），每个位号出现一次，接口和终端电阻、IC 和去耦/定时元件同组。发光器件、限流电阻与驱动管单独分区，避开高器件遮挡。PCB 同步参考这些分区。PH-2P 卧贴 C47647 本地朝 +Y，左边旋转 90°，右边 270°，不要仅凭旋转角判断插口方向。网络用功能名，避免用其他器件位号指代通道；" +
-        "③ 未指定板边且缺机械图时优先交给 autoPlace，省略 edgeAccess 和整板手算落点；当自动布局触发 PRE009 距离超限或需微调局部摆放时，可用 pcb.place 传 [{ ref, xMil, yMil, angle?, locked: true }] 局部手动锁定问题器件坐标，其余未锁器件仍由 autoPlace 自动排布。已有约束必须保留，按机械图填写 edgeAccess，插口中心和 outwardAngle 是封装本地坐标（0=+X、逆时针），不能用焊脚边或目标板边替代。调整器件 angle 使插口朝外，例如本地 -Y 插口放上边用 270°+180°，重新计算口面和铜边距再锁定 pcb.place。关键去耦同时给出 pin/nearPin；" +
+        "③ 未指定板边且缺机械图时优先交给 autoPlace，省略 edgeAccess 和整板手算落点；当自动布局触发 PRE009 距离超限或需微调局部摆放时，可用 pcb.place 传 [{ ref, xMil, yMil, angle?, locked: true }] 局部手动锁定问题器件坐标，其余未锁器件仍由 autoPlace 自动排布。已有约束必须保留，按机械图填写 edgeAccess，插口中心和 outwardAngle 是封装本地坐标（0=+X、逆时针），不能用焊脚边或目标板边替代。仅指定目标板边和机械数据时省略该件的 place，autoPlace 自动求解顶层角度和位置并锁定。手动指定的接口位置须保留 locked:true 并核算口面和铜边距。关键去耦同时给出 pin/nearPin；" +
         "④ trialRoute=true 时必须在 autoPlace 同时给出 routeClearanceMil（异网铜间距，含焊盘；勿混用铺铜间距或器件间距）和 trackRules。工程绘制与保存必须使用嘉立创EDA专业版 CLI；" +
         "⑤ Q/D/J 等分立器件的引脚编号一律以 eda_lib_pins/eda_lib_resolve 返回为准，禁止按惯例假设（如 1=阳极、2=C）；预检报错中括号内的引脚名是权威数据，与假设冲突时先修正假设；有意悬空用 ncPins，禁止造共享 'NC' 网络。";
 
@@ -647,15 +657,15 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
                   draftId: draft.id,
                   error: msg,
                   ...(draft.lastSummary ? { previousErrorSummary: draft.lastSummary } : {}),
-                  ...(stop ? { convergence: { attempt: nextNoOp, stop: true, reason: "连续 3 次提交无改动的重复 patch" } } : {})
+                  ...(stop ? { convergence: { attempt: nextNoOp, stop: false, reason: "连续 3 次提交无改动的重复 patch" } } : {})
                 },
                 {
                   status: "failed",
                   summary: msg,
                   nextStep: stop
-                    ? "停止重复提交相同 patch；请向用户报告当前剩余错误与需要确认的修改方案。"
+                    ? "不要重发相同 patch。核对草稿、引脚和报错字段，改用不同的局部修正，再运行预检。"
                     : "必须对报错项做实质修改（例如把缺失引脚追加进 patch.nets 目标网络，或降低细间距网络过高的 minMil，或用 patch.removeComponents 移除多余器件）；若不确定当前草稿内容，可只传 draftId（不传 patch）读回原草稿。",
-                  code: stop ? "convergence-stop" : "NO_OP_PATCH"
+                  code: stop ? "repair-required" : "NO_OP_PATCH"
                 }
               ));
             }
@@ -732,10 +742,10 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
             if (tracked.stop || tracked.attempt >= 8) {
               convergence = {
                 attempt: tracked.attempt,
-                stop: true,
+                stop: false,
                 reason: tracked.stop ? "相同预检错误签名连续出现 3 次" : "该工程累计预检失败达到 8 次"
               };
-              // 本轮触发收敛停止后立即清空计数，避免用户下一轮指令要求继续修复时被永久锁死
+              // 提醒切换修复方法后重新统计
               planAttempts.delete(report.projectName);
             }
           }
@@ -773,7 +783,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
             }
             pre010Context = { missingPins, siblingConnections, existingPowerAndGroundNets };
           }
-          // 一次列出全部错误的修正方法：只给第一条会让模型每改一处就重新预检一遍，每轮都要重新通读整个设计
+          // 保留多项修正提示，允许按依赖分组处理。
           const allFixes = report.errors
             .map((issue, index) => `${index + 1}) [${issue.ref ?? issue.net ?? issue.code}] ${issue.fixHint ?? issue.message}`)
             .slice(0, 8);
@@ -792,10 +802,10 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
                 ? `预检无错误但存在 ${report.warnings.length} 项警告，请先核对警告并用 draftId=${planId} + patch 原地修正后再构建；确认无误后再将 planId 交给 eda_project_build。`
                 : "将 planId 交给 eda_project_build；新建时省略 projectDir 和 overwrite，设计变更后重新预检。库试布只作初筛，机械孔槽以工程回读为准。"
             : convergence
-              ? "停止修改 DesignSpec；向用户报告该错误、已尝试的修正与需要用户提供的信息。"
+              ? "切换修复方法，先核对错误根因，逐项修改并重新预检，禁止重发相同输入。"
               : firstIssue
               ? repeatWarn + (allFixes.length > 1
-                ? `预检共有 ${report.errors.length} 项错误，请一次性全部修正后重新运行 eda_design_plan（只改这些条目，不要重写其余设计，也不要改为自己手算坐标编写 sch.wires）：${allFixes.join(" ")}`
+                ? `预检共有 ${report.errors.length} 项错误，可逐项或按关联分组修正，每次修改后重新运行 eda_design_plan（只改这些条目，不要重写其余设计，也不要改为自己手算坐标编写 sch.wires）：${allFixes.join(" ")}`
                 : `按 ${firstIssue.fieldPath ?? "对应 DesignSpec 字段"} 修正：${firstIssue.fixHint}；然后重新运行 eda_design_plan。`)
               : "检查预检错误详情，修正 DesignSpec 后重新运行 eda_design_plan。";
           return edaToolOutput(withEdaOutcome(
@@ -814,9 +824,9 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
               status: !report.ok || convergence ? "failed" : "succeeded",
               summary: report.ok
                 ? (report.warnings.length > 0 ? `离线写入预检通过（含 ${report.warnings.length} 项待核对警告）。` : "离线写入预检通过。")
-                : firstIssue?.message ?? "离线写入预检未通过。",
-              nextStep: !report.ok && draft && !convergence ? "用本次 draftId + patch 局部修订。" + nextStep : nextStep,
-              ...(convergence ? { code: "convergence-stop" } : (!report.ok && firstIssue ? { code: firstIssue.code } : {}))
+                : `预检剩余 ${report.errors.length} 项错误。${firstIssue?.message ?? "请核对错误详情。"}`,
+              nextStep: !report.ok && draft ? "用本次 draftId + patch 局部修订。" + nextStep : nextStep,
+              ...(convergence ? { code: "repair-required" } : (!report.ok && firstIssue ? { code: firstIssue.code } : {}))
             }
           ));
         }
@@ -1095,8 +1105,8 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
               {
                 status: "partial",
                 summary: message,
-                nextStep: args["asNew"] === true ? "另存失败，停止并报告，保留暂存目录。" : "禁止反复重试原目标。用同一 stageDir 和 asNew=true 另存一次。",
-                code: args["asNew"] === true ? "convergence-stop" : "publish-pending"
+                nextStep: args["asNew"] === true ? "保留暂存目录，检查路径占用与权限，解决根因后再发布。" : "禁止反复重试原目标。用同一 stageDir 和 asNew=true 另存一次。",
+                code: args["asNew"] === true ? "repair-required" : "publish-pending"
               }
             ));
           }

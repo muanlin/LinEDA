@@ -22,8 +22,10 @@ import type {
   Eprj3PlanReport
 } from "../contracts/eda.ts";
 import { resolveSafeWritePath } from "lincode/workspace";
-import { serializeV3LogRecord } from "../eprj3/log-codec.ts";
-import { summarizeLoadedProject } from "../eprj3/project-loader.ts";
+import { boardCornerRadiusMil } from "../shared/pcb-geometry.ts";
+import { planPcbDesignators } from "./pcb-silkscreen.ts";
+import { appendRecordsToDocument, serializeV3LogRecord } from "../eprj3/log-codec.ts";
+import { loadEprj3Project, summarizeLoadedProject } from "../eprj3/project-loader.ts";
 import { publishEprj3Build } from "../eprj3/project-write.ts";
 import { estimateLabelBox, groupLabelObstacles } from "../shared/sch-labels.ts";
 import { symbolBoxOnSheet, sheetPoint, symbolPinToSheet, footprintPadToPcb, pcbPoint, mmToMil, roundCoord } from "../eprj3/units.ts";
@@ -31,7 +33,7 @@ import { newProjectOutputDir } from "../shared/project-output.ts";
 import { VIA_DIAMETER_MIL } from "./auto-route.ts";
 import { autoPlacePcb } from "./auto-place.ts";
 import { autoPlaceSchematic, autoWireSchematic } from "./auto-wire.ts";
-import { runPrewriteConnectivityGate } from "./connectivity-gate.ts";
+import { checkEdgeAccess, runPrewriteConnectivityGate } from "./connectivity-gate.ts";
 import {
   buildA4FrameEmbeddedDocs,
   buildA4FrameSheetRecords,
@@ -929,12 +931,22 @@ function buildPcbContent(
     }
   }
 
-  // 板框（BOARD_OUTLINE, layerId: 11, ["R", minX, maxY, widthMil, heightMil, 0, 0]）
+  // 客户端会保留但忽略 R 末尾的半径参数，圆角改用四段原生逆时针圆弧。
   const originX = roundCoord(spec.board.originXMil ?? 0);
   const originY = roundCoord(spec.board.originYMil ?? 0);
+  const radius = boardCornerRadiusMil(spec);
   const widthMil = mmToMil(spec.board.widthMm);
   const heightMil = mmToMil(spec.board.heightMm);
   const maxY = roundCoord(originY + heightMil);
+  const maxX = roundCoord(originX + widthMil);
+  const left = roundCoord(originX + radius), right = roundCoord(maxX - radius);
+  const bottom = roundCoord(originY + radius), top = roundCoord(maxY - radius);
+  const outlinePath = radius ? [
+    left, originY, "L", right, originY, "ARC", 90, maxX, bottom,
+    "L", maxX, top, "ARC", 90, right, maxY,
+    "L", left, maxY, "ARC", 90, originX, top,
+    "L", originX, bottom, "ARC", 90, left, originY
+  ] : ["R", originX, maxY, widthMil, heightMil, 0, 0];
 
   mainLines.push(
     serializeV3LogRecord(
@@ -945,7 +957,7 @@ function buildPcbContent(
         netName: "",
         layerId: 11,
         width: 10,
-        path: ["R", originX, maxY, widthMil, heightMil, 0, 0],
+        path: outlinePath,
         locked: false,
         zIndex: -1,
         polyType: "BOARD_OUTLINE"
@@ -1127,14 +1139,26 @@ export interface WrittenSkeletonInfo {
 export function materializeDesignSpec(
   rawSpec: unknown, trials?: NonNullable<Eprj3PlanReport["placementTrials"]>[number][]
 ): DesignSpec {
-  const validated = validateDesignSpec(rawSpec);
+  return materializeValidated(validateDesignSpec(rawSpec), trials);
+}
+
+function materializeValidated(
+  validated: DesignSpec, trials?: NonNullable<Eprj3PlanReport["placementTrials"]>[number][]
+): DesignSpec {
   return autoPlacePcb(autoWireSchematic(autoPlaceSchematic(validated)), trials);
 }
 
 /** 仅运行 DesignSpec 校验、自动连线/布局物化、双尺度几何解析与写盘前连通性预检，绝不触碰磁盘 */
 export function planDesignSpec(rawSpec: unknown): Eprj3PlanReport {
+  const validated = validateDesignSpec(rawSpec);
+  const pcb = validated.pcb;
+  // 部分锁定的双层试布先检查固定接口。反向插拔通道会挤开其他器件，产生无效的邻近约束和布线诊断。
+  if (pcb?.autoPlace && pcb.edgeAccess?.length && pcb.place.length < validated.components.length) {
+    const errors = checkEdgeAccess(validated, true);
+    if (errors.length) return { ok: false, projectName: validated.projectName, errors, warnings: [], resolvedPins: {}, resolvedPads: {} };
+  }
   const trials: NonNullable<Eprj3PlanReport["placementTrials"]>[number][] = [];
-  const spec = materializeDesignSpec(rawSpec, trials);
+  const spec = materializeValidated(validated, trials);
   return checkMaterializedDesign(rawSpec, spec, trials);
 }
 
@@ -1153,11 +1177,11 @@ export function checkMaterializedDesign(
   });
   const report: Eprj3PlanReport = { ...checked, ok: false, placementTrials: trials, errors: [...checked.errors, {
     code: "PRE020", severity: "error", fieldPath: "pcb",
-    message: `选中布局试布未通过：${failed.join("、") || selected.drcErrors[0]}。已拦截构建。`,
+    message: `选中布局试布未通过：${[failed.join("、"), selected.drcErrors[0]].filter(Boolean).join("；")}。已拦截构建。`,
     fixHint: selected.drcErrors.some((error) => error.startsWith("D004"))
       ? "核对 D004 焊盘间距和工艺要求。同封装内部冲突无法通过平移解决，应复核封装或换型，不得擅自降低指定间距（若用户未指定更高值且封装固有净距满足 >= 6.5 mil 工艺下限，可核对 routeClearanceMil）。"
       : highMinFailed.length > 0
-        ? `未布通网络 ${highMinFailed.join("、")} 的 trackRules.minMil >= 16 mil，在 USB-C/SOIC 等细间距焊盘间容易因线太宽无法穿线；建议将 ${highMinFailed.join("、")} 的 minMil 降至 10–12 mil（保留 defaultMil=20），或适当放宽板框/调整布局后重试布。`
+        ? `未布通网络 ${highMinFailed.join("、")} 的 trackRules.minMil >= 16 mil。优先检查细间距焊盘出线方向，调整附近未锁定器件或增加布线空间。不得为通过试布下调用户、工艺或电气下限；自主设定的线宽需依据电流、铜厚及压降复核后再调整。`
         : "检查板边出线空间和布局，保持电气下限，用 draftId + patch 修订后重试布。"
   }] };
   // 对锁定板边件只做一次对照试算，不改变原计划或锁定坐标。
@@ -1359,6 +1383,15 @@ async function writeProjectFiles(
   const pcbAbs = await resolveSafeWritePath(projectDir, `pcb/${pcbTitle}.epcb2`);
   await mkdir(dirname(pcbAbs), { recursive: true });
   await writeFile(pcbAbs, pcbContent, "utf-8");
+  if (!skeletonOnly) {
+    const project = await loadEprj3Project(workspaceRoot, projectDir);
+    const board = project.pcbs[0];
+    const labels = planPcbDesignators(project, spec);
+    if (board && labels.length) {
+      const index = board.logFile.documents.indexOf(board.mainDoc);
+      await writeFile(pcbAbs, appendRecordsToDocument(board.logFile, index, labels), "utf-8");
+    }
+  }
 
   return {
     projectDir,

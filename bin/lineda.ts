@@ -175,7 +175,7 @@ function printProductHelp(): void {
   --help / -h            输出本帮助
 
 EDA 配置: configs/eda-{mock-tui,web,deepseek-tui,deepseek-web,bailian-pro-tui,bailian-pro-web,benchmark}.yaml
-文档: docs/DESIGN_PROPOSAL.md · docs/LINEDA_PLUGIN_MIGRATION_PLAN.md`);
+文档: README.md`);
 }
 
 async function runPackageUpdate(apply: boolean): Promise<void> {

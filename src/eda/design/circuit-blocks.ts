@@ -56,7 +56,7 @@ export const CIRCUIT_BLOCKS: readonly CircuitBlockSpec[] = [
     summary: "DW01A 保护 IC + FS8205A 双 N-MOS + 100Ω/100nF VDD RC 滤波 + 1kΩ CS 电流检测电阻。",
     ports: ["BAT+ (in/out)", "B- (cell negative)", "GND (system negative)"],
     schematicLayoutHint: "J_BAT(左) → R_VDD(100Ω)+C_VDD(100nF) → U_DW01A(中) → Q_8205A(右，OD/OC 分别接 G1/G2，S1 接 B-，S2 接 GND，D1/D2 内部互通)。",
-    pcbLayoutHint: "电池座贴左板边下方与 USB-C 垂直对齐；保护 IC 与双 MOS 紧邻电池座右侧摆放；BAT+/B-/GND 主回路线宽 ≥ 20–30 mil。",
+    pcbLayoutHint: "电池座贴下板边，USB-C 贴左板边；保护 IC 与双 MOS 紧邻电池座右侧摆放；BAT+/B-/GND 主回路线宽 ≥ 20–30 mil。",
     keyFormulas: ["VDD 滤波：100Ω 串联 + 100nF 到 B-；CS 脚经 1kΩ 接系统 GND"],
     pitfalls: ["严禁将电池负端 B- 直接短接到系统 GND（否则保护管被旁路失效）"]
   },
@@ -104,7 +104,7 @@ export const CIRCUIT_BLOCKS: readonly CircuitBlockSpec[] = [
     summary: "低侧 N-MOSFET（如 2N7002/AO3400）统一 PWM 调光驱动 4–8 颗并联 LED，每颗 LED 独立串联限流电阻。",
     ports: ["VLOAD (in)", "PWM_IN (gate)", "GND"],
     schematicLayoutHint: "驱动管 Q(左，栅极接 PWM_IN) → 右侧上下双横母线并行挂接 N 路「限流电阻 + LED」支路（禁止多颗 LED 共用单颗限流电阻）。",
-    pcbLayoutHint: "置于板面右半区独立视觉展示中心：多颗 LED 自动排成对称环形/阵列，对应限流电阻径向紧随外圈，周围留足净空并远离大型白色接插件。",
+    pcbLayoutHint: "置于板面右半区独立视觉展示中心：主灯 6 颗起默认环形，4 颗起可指定 emitterArrayStyle=ring，LED 在外圈、限流电阻在内圈，周围留足净空并远离大型白色接插件。",
     keyFormulas: ["单路限流电阻 R = (V_LOAD − V_f) / I_LED（如 3.7V 红光 Vf≈2.0V、单颗 6–8mA → 220–270Ω）"],
     pitfalls: ["核对 LED 封装真实阴极/阳极编号（立创基础库 LED 常见 1=K, 2=A）", "栅极建议留 100kΩ 下拉防上电瞬间误亮"]
   },

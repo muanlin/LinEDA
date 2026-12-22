@@ -17,13 +17,14 @@ import type {
   Eprj3PlanReport,
   DesignSpec
 } from "../contracts/eda.ts";
-import { isGroundNet } from "../shared/pcb-geometry.ts";
+import { boardCornerRadiusMil, boardEdgeGap, isGroundNet, plannedGroundNet, routeSegmentToAabbDist } from "../shared/pcb-geometry.ts";
 import { collectSemanticPowerNets } from "../shared/net-semantics.ts";
 import { runLocalDrcGate } from "../verify/local-drc.ts";
-import { projectCopper } from "./route-readback.ts";
-import { autoRoutePcbGeometry, VIA_DIAMETER_MIL, type AutoRoutePcbOptions } from "./auto-route.ts";
-import { asPcbMil, footprintPadToPcb, mmToMil, normalizeAngleDeg, padBounds, pcbPoint, roundCoord } from "../eprj3/units.ts";
+import { prepareRouteTracks, projectCopper } from "./route-readback.ts";
+import { autoRoutePcbGeometry, pruneSignalBranches, VIA_DIAMETER_MIL, type AutoRoutePcbOptions } from "./auto-route.ts";
+import { aabbGap, asPcbMil, footprintPadToPcb, mmToMil, normalizeAngleDeg, padBounds, pcbPoint, rotateCcw2D, roundCoord } from "../eprj3/units.ts";
 import { resolveFootprintPads } from "./presets.ts";
+import { connectorProfile, edgeNormal, edgeSpacing } from "./edge-access.ts";
 
 interface LocalFootprintBox {
   readonly minX: number;
@@ -56,6 +57,8 @@ interface PlacedState {
   readonly angle: number;
   readonly layer: "top" | "bottom";
   readonly locked: boolean;
+  /** 本轮联合放置的内部刚体，避免精调拆散。 */
+  readonly rigid?: boolean;
   readonly box: LocalFootprintBox;
   readonly rect: PlacedRect;
   readonly pads: readonly PlacedPadInfo[];
@@ -81,27 +84,13 @@ export function isConnectorComponent(comp: DesignComponentSpec): boolean {
   return CONNECTOR_HINT_RE.test(descriptor);
 }
 
-/** 已对照工程封装与 3D 图的卧贴插座。PCB 回读没有料号，须匹配完整封装名及本地焊脚排方向。 */
-export function connectorMouth(part: {
-  readonly footprint: string;
-  readonly lcsc?: string | undefined;
-  readonly customPads?: readonly Pick<DesignPadSpec, "number" | "y">[] | undefined;
-}): 90 | 270 | undefined {
-  const pads = part.customPads ?? [];
-  const matches = (id: string, name: string) => (!part.lcsc || part.lcsc === id) && part.footprint === name;
-  if (matches("C47647", "CONN-SMD_2P-P2.00_PH2.0-SPWB") && pads.length === 4 &&
-      ["1", "2"].every((n) => pads.some((p) => p.number === n && p.y < 0)) &&
-      ["3", "4"].every((n) => pads.some((p) => p.number === n && p.y > 0))) return 90;
-  const usb = matches("C165948", "USB-C_SMD-TYPE-C-31-M-12_1");
-  const xh = matches("C2830182", "CONN-SMD_2P-P2.54-H");
-  if (!usb && !xh) return undefined;
-  const contacts = pads.filter((p) => usb ? /^[AB]\d/i.test(p.number) : /^[12]$/.test(p.number));
-  return contacts.length === (usb ? 12 : 2) && contacts.every((p) => p.y > 0) && pads.some((p) => p.y < 0) ? 270 : undefined;
+export function connectorMouth(part: Parameters<typeof connectorProfile>[0]) {
+  return connectorProfile(part)?.outwardAngle;
 }
 
 /** 计算已知侧插口连接器从插口面延伸至对应板边的插拔通道矩形。 */
 export function connectorMouthCorridor(
-  mouth: 90 | 270,
+  mouth: number,
   angle: number,
   rect: BoundingBox2D,
   board: BoundingBox2D
@@ -221,6 +210,24 @@ function computePlacedPads(
   });
 }
 
+/** 由局部焊盘相对封装中心的位置推导朝外的封装边法线。 */
+function padOutwardNormal(pads: readonly DesignPadSpec[], number: string, angle: number) {
+  const pad = pads.find((p) => p.number === number);
+  if (!pad || !pads.length) return undefined;
+  const cx = (Math.min(...pads.map((p) => p.x)) + Math.max(...pads.map((p) => p.x))) / 2;
+  const cy = (Math.min(...pads.map((p) => p.y)) + Math.max(...pads.map((p) => p.y))) / 2;
+  const dx = pad.x - cx, dy = pad.y - cy;
+  if (Math.hypot(dx, dy) < 0.01) return undefined;
+  const spanX = Math.max(...pads.map((p) => p.x)) - Math.min(...pads.map((p) => p.x));
+  const spanY = Math.max(...pads.map((p) => p.y)) - Math.min(...pads.map((p) => p.y));
+  const horizontal = Math.abs(dx) / Math.max(1, spanX) >= Math.abs(dy) / Math.max(1, spanY);
+  return rotateCcw2D(horizontal ? Math.sign(dx) : 0, horizontal ? 0 : Math.sign(dy), angle);
+}
+
+function directionAngle(x: number, y: number): number {
+  return normalizeAngleDeg(Math.atan2(y, x) * 180 / Math.PI);
+}
+
 function rectFor(xMil: number, yMil: number, box: LocalFootprintBox): PlacedRect {
   return {
     minX: roundCoord(xMil + box.minX, 2),
@@ -268,6 +275,28 @@ type FunctionalRole =
   | "indicator"
   | "other";
 
+function trialRouteOnBoard(board: Eprj3PcbGeometry, projectName: string, rules: AutoRoutePcbOptions) {
+  const plannedPlaneNet = rules.gndPlanePourPlanned ? plannedGroundNet(board) : undefined;
+  const route = autoRoutePcbGeometry(board, rules);
+  const tracks = pruneSignalBranches(board, prepareRouteTracks(board, route.tracks, route.vias), route.vias);
+  const projected = projectCopper(board, [
+    ...route.vias.map((via) => ({ op: "add_via" as const, ...via })),
+    ...tracks.map((track) => ({ op: "add_track" as const, ...track }))
+  ]);
+  const findings = runLocalDrcGate({
+    projectName, projectDir: "", sheets: [], pcbs: [projected]
+  }, { checkRouted: true, minClearanceMil: rules.clearanceMil });
+  const unrouted = new Set(route.unroutedNets);
+  const drcErrors: string[] = [];
+  for (const finding of findings) {
+    if (finding.severity !== "error") continue;
+    if (plannedPlaneNet && finding.code === "D011" && finding.objects?.[0] === plannedPlaneNet) continue;
+    if (finding.code === "D011" && finding.objects?.[0]) unrouted.add(finding.objects[0]);
+    else drcErrors.push(`${finding.code} ${finding.message}`);
+  }
+  return { ...route, tracks, plannedPlaneNet, unroutedNets: [...unrouted], drcErrors };
+}
+
 /** 仅在实际回读的空板上为拥堵焊盘让出通道。保持机械件不动，每个候选独立试布。 */
 export function findPlacementRepair(
   pcb: Eprj3PcbGeometry, spec: DesignSpec, movable: readonly string[], failed: readonly string[],
@@ -276,9 +305,18 @@ export function findPlacementRepair(
   const cfg = spec.pcb?.autoPlace;
   const outline = pcb.outline;
   if (typeof cfg !== "object" || !cfg.trialRoute || !movable.length || !outline || pcb.hasBottomLayerComponents ||
-      pcb.hasPours || pcb.tracks.length || pcb.vias.length || (spec.board.layers ?? 2) !== 2 ||
-      outline.polygon.length !== 4 || outline.polygon.some(({ x, y }) =>
-        ![outline.bbox.minX, outline.bbox.maxX].includes(x) || ![outline.bbox.minY, outline.bbox.maxY].includes(y))) return;
+      pcb.hasPours || pcb.tracks.length || pcb.vias.length || (spec.board.layers ?? 2) !== 2) return;
+  // 仅接受矩形及工程生成器写入的四段圆角，异形板不能用包围盒代替实际边界。
+  const { minX, minY, maxX, maxY } = outline.bbox;
+  const r = outline.cornerRadiusMil ?? 0;
+  if (outline.polygon.length === 4) {
+    if (outline.polygon.some(({ x, y }) => ![minX, maxX].includes(x) || ![minY, maxY].includes(y))) return;
+  } else {
+    const expected = [[minX + r, minY], [maxX - r, minY], [maxX, minY + r], [maxX, maxY - r],
+      [maxX - r, maxY], [minX + r, maxY], [minX, maxY - r], [minX, minY + r], [minX + r, minY]] as const;
+    if (r <= 0 || outline.polygon.length !== expected.length || expected.some(([x, y], i) =>
+      Math.hypot(outline.polygon[i]!.x - x, outline.polygon[i]!.y - y) > 0.001)) return;
+  }
   if (pcb.components.length !== spec.components.length) return;
   const specs = new Map(spec.components.map((c) => [c.ref, c]));
   const placements = new Map(spec.pcb?.place.map((p) => [p.ref, p]));
@@ -298,19 +336,37 @@ export function findPlacementRepair(
     });
   }
   const involved = pcb.components.filter((c) => c.pads.some((p) => p.netName && failed.includes(p.netName)));
-  const anchored = involved.filter((c) => c.locked || !movable.includes(c.designator) ||
-    placements.get(c.designator)?.locked || isConnectorComponent(specs.get(c.designator)!) ||
-    pcb.slots?.some((s) => s.id.startsWith(c.recordId + ":")));
-  const pairs = anchored.flatMap((anchor) => involved.filter((c) =>
-    !anchored.includes(c) && !restricted.has(c.designator) &&
-    c.pads.some((p) => p.netName && failed.includes(p.netName) && anchor.pads.some((q) => q.netName === p.netName))
-  ).map((part) => {
-    const a = boxes.get(anchor.designator)!, b = boxes.get(part.designator)!;
-    const dx = Math.max(a.minX - b.maxX, b.minX - a.maxX, 0);
-    const dy = Math.max(a.minY - b.maxY, b.minY - a.maxY, 0);
-    return { part, box: b, distance: Math.hypot(dx, dy), horizontal: dx >= dy,
-      direction: dx >= dy ? Math.sign(part.origin.x - anchor.origin.x) : Math.sign(part.origin.y - anchor.origin.y) };
-  })).sort((a, b) => a.distance - b.distance);
+  const corridors = pcb.components.flatMap((part) => {
+    const mouth = spec.pcb?.edgeAccess?.find((a) => a.ref === part.designator)?.outwardAngle ??
+      connectorMouth(specs.get(part.designator)!);
+    if (mouth === undefined) return [];
+    const corridor = connectorMouthCorridor(mouth, part.angle, boxes.get(part.designator)!, outline.bbox);
+    return corridor ? [corridor] : [];
+  });
+  const movableRefs = new Set(movable);
+  const anchored = new Set(pcb.components.filter((c) => c.locked || !movableRefs.has(c.designator) || restricted.has(c.designator) ||
+    placements.get(c.designator)?.locked || c.angle % 90 !== 0 || isPanelSwitch(specs.get(c.designator)!) || isConnectorComponent(specs.get(c.designator)!) ||
+    pcb.slots?.some((s) => s.id.startsWith(c.recordId + ":"))));
+  // 相邻异网器件也可能堵住出线。只考虑距离失败焊盘不足一个过孔和两侧净距的邻件。
+  const escape = (rules.viaDiameterMil ?? VIA_DIAMETER_MIL) + 2 * Math.max(6.5, rules.clearanceMil ?? 0);
+  const candidates = pcb.components.filter((c) => !anchored.has(c) && connectorMouth(specs.get(c.designator)!) === undefined);
+  const pairs = involved.filter((c) => anchored.has(c)).flatMap((anchor) => {
+    const failedPads = anchor.pads.filter((p) => p.netName && failed.includes(p.netName));
+    const padBoxes = failedPads.map((p) => padBounds(p.pcbAt, p.width, p.height, anchor.angle + (p.padAngleDeg ?? 0)));
+    const a = boxes.get(anchor.designator)!;
+    return candidates.flatMap((part) => {
+      const b = boxes.get(part.designator)!;
+      const shared = failedPads.some((p) => part.pads.some((q) => q.netName === p.netName));
+      if (!shared && (aabbGap(a, b) > escape || !part.pads.some((q) => {
+        const neighbor = padBounds(q.pcbAt, q.width, q.height, part.angle + (q.padAngleDeg ?? 0));
+        return padBoxes.some((pad) => aabbGap(pad, neighbor) <= escape);
+      }))) return [];
+      const dx = Math.max(a.minX - b.maxX, b.minX - a.maxX, 0);
+      const dy = Math.max(a.minY - b.maxY, b.minY - a.maxY, 0);
+      return [{ part, box: b, distance: Math.hypot(dx, dy), horizontal: dx >= dy,
+        direction: dx >= dy ? Math.sign(part.origin.x - anchor.origin.x) : Math.sign(part.origin.y - anchor.origin.y) }];
+    });
+  }).sort((a, b) => a.distance - b.distance);
   const margin = Math.max(14, cfg.marginMil ?? 14), gap = Math.max(10, cfg.clearanceMil ?? 10);
   const edge = outline.bbox;
   const tried = new Set<string>();
@@ -320,8 +376,9 @@ export function findPlacementRepair(
     if (!direction) continue;
     const dx = horizontal ? step * direction : 0, dy = horizontal ? 0 : step * direction;
     const shifted = { minX: box.minX + dx, minY: box.minY + dy, maxX: box.maxX + dx, maxY: box.maxY + dy };
-    if (!rectInsideUsable(shifted, edge.minX + margin, edge.minY + margin, edge.maxX - margin, edge.maxY - margin) ||
+    if (boardEdgeGap(shifted, edge, outline.cornerRadiusMil) < 12 || !rectInsideUsable(shifted, edge.minX + margin, edge.minY + margin, edge.maxX - margin, edge.maxY - margin) ||
         pcb.components.some((c) => c !== part && rectsOverlapWithGap(shifted, boxes.get(c.designator)!, gap)) ||
+        corridors.some((corridor) => rectsOverlapWithGap(shifted, corridor, 0)) ||
         pcb.slots?.some((s) => rectsOverlapWithGap(shifted, s.bbox, gap))) continue;
     const key = JSON.stringify([part.designator, dx, dy]);
     if (tried.has(key)) continue;
@@ -332,18 +389,15 @@ export function findPlacementRepair(
     const candidate = { ...pcb, components: pcb.components.map((c) => c !== part ? c : {
       ...part, origin, bbox: shifted, pads: part.pads.map((p) => ({ ...p, pcbAt: pcbPoint(p.pcbAt.x + dx, p.pcbAt.y + dy) }))
     }) };
-    const route = autoRoutePcbGeometry(candidate, rules);
-    if (!route.ok) continue;
-    const projected = projectCopper(candidate, [
-      ...route.tracks.map((t) => ({ op: "add_track" as const, ...t })),
-      ...route.vias.map((v) => ({ op: "add_via" as const, ...v }))
-    ]);
-    const findings = runLocalDrcGate({ projectName: spec.projectName, projectDir: "", sheets: [], pcbs: [projected] },
-      { checkRouted: true, minClearanceMil: rules.clearanceMil });
-    if (!findings.some((f) => f.severity === "error")) {
+    const route = trialRouteOnBoard(candidate, spec.projectName, rules);
+    if (route.ok && !route.drcErrors.length && !route.unroutedNets.length) {
       return { op: "move_component" as const, ref: part.designator, xMil: origin.x, yMil: origin.y };
     }
   }
+}
+
+function isPanelSwitch(comp: DesignComponentSpec): boolean {
+  return /^(SW|KEY|BTN)\d/i.test(comp.ref) || /按键|拨动开关|push.?button|tact.?switch/i.test(comp.value);
 }
 
 function classifyComponentRole(
@@ -366,10 +420,10 @@ function classifyComponentRole(
     [...nets].some((n) => /led/i.test(n));
 
   const hasBattery = [...nets].some((n) => BATTERY_NET_RE.test(n));
-  const isConn = isConnectorComponent(comp) ||
+  const isConn = isPanelSwitch(comp) || isConnectorComponent(comp) ||
     (refUpper.startsWith("P") && (hasInput || hasOutput || hasBattery));
   if (isConn) {
-    // 连接器一律锚定板边、插口朝板外：纯输出接口靠右板边，其余（含电池/电源输入）靠左板边
+    // 连接器一律锚定板边、插口朝板外：纯输出接口靠右，其余按机械功能分边
     return hasOutput && !hasInput && !hasBattery ? "output_conn" : "input_conn";
   }
   if (refUpper.startsWith("U")) return "main_ic";
@@ -471,8 +525,9 @@ export function autoPlacePcb(
   if (compactBoardRequested && existingPlacesInitial.length === 0) {
     const rec = recommendCompactBoardSizeMm(spec);
     if (spec.board.widthMm * spec.board.heightMm > rec.widthMm * rec.heightMm * 1.15) {
-      effectiveWidthMm = Math.min(spec.board.widthMm, rec.widthMm);
-      effectiveHeightMm = Math.min(spec.board.heightMm, rec.heightMm);
+      const diameter = (spec.board.cornerRadiusMm ?? 0) * 2;
+      effectiveWidthMm = Math.min(spec.board.widthMm, Math.max(diameter, rec.widthMm));
+      effectiveHeightMm = Math.min(spec.board.heightMm, Math.max(diameter, rec.heightMm));
     }
   }
   const trialRoute = typeof autoPlaceCfg === "object" && autoPlaceCfg.trialRoute === true &&
@@ -495,6 +550,9 @@ export function autoPlacePcb(
   const boardH = mmToMil(effectiveHeightMm);
   const boardMaxX = roundCoord(boardMinX + boardW);
   const boardMaxY = roundCoord(boardMinY + boardH);
+  const radius = Math.min(boardCornerRadiusMil(spec), boardW / 2, boardH / 2);
+  const boardBounds = { minX: boardMinX, maxX: boardMaxX, minY: boardMinY, maxY: boardMaxY };
+  const clearsCorners = (rect: BoundingBox2D) => !radius || boardEdgeGap(rect, boardBounds, radius) >= 12;
 
   // 构建 ref -> nets 与 ref.pin -> net 映射
   const netsByRef = new Map<string, Set<string>>();
@@ -524,10 +582,28 @@ export function autoPlacePcb(
   const compByRef = new Map(spec.components.map((c) => [c.ref, c]));
   const padsByRef = new Map<string, readonly DesignPadSpec[]>();
   const roleByRef = new Map<string, FunctionalRole>();
+  const accesses = new Map(spec.pcb.edgeAccess?.map((entry) => [entry.ref, entry]));
+  const mouths = new Map<string, number>();
   for (const c of spec.components) {
     padsByRef.set(c.ref, resolveFootprintPads(c.footprint, c.customPads));
-    roleByRef.set(c.ref, classifyComponentRole(c, netsByRef));
+    const role = classifyComponentRole(c, netsByRef);
+    const mouth = accesses.get(c.ref)?.outwardAngle ?? connectorMouth(c);
+    roleByRef.set(c.ref, mouth !== undefined && role !== "output_conn" ? "input_conn" : role);
+    if (mouth !== undefined) mouths.set(c.ref, mouth);
   }
+
+  const multiEdge = [...roleByRef.values()].filter((role) => role === "input_conn" || role === "output_conn").length > 1;
+  const preferredEdge = (comp: DesignComponentSpec) => {
+    const explicit = accesses.get(comp.ref);
+    if (explicit) return explicit.edge;
+    if (isPanelSwitch(comp)) return "top";
+    if (!multiEdge) return undefined;
+    const name = [comp.value, comp.device, comp.footprint, comp.symbol].join(" ");
+    if (/usb|type[-_ ]?c/i.test(name)) return "left";
+    if (/电池|电源端子|lipo|battery|\bbat[t+_-]?\b|power.?terminal/i.test(name) ||
+        [...(netsByRef.get(comp.ref) ?? [])].some((net) => BATTERY_NET_RE.test(net) || /^BAT[+-]$/i.test(net))) return "bottom";
+    return undefined;
+  };
 
   // 功能组只提供软约束。优先把同组电源旁路电容的非地端对准 IC 的真实供电脚。
   const groupOf = new Map(spec.sch.autoPlaceGroups?.flatMap((refs, i) => refs.map((ref) => [ref, i] as const)));
@@ -540,11 +616,55 @@ export function autoPlacePcb(
     netName,
     refs: new Set(pins.map((pin) => pin.split(".")[0]!))
   }));
+  const semanticPowerNets = collectSemanticPowerNets(spec);
+  const filterNodes = new Map<string, { readonly ref: string; readonly pin: string }>();
+  // 仅独占信号网连接两个双脚器件时组成串联对，避免把公共电源当作模块内部网。
+  const macroPairs = new Map<string, { readonly peer: string; readonly pin: string; readonly peerPin: string }>();
+  for (const [net, endpoints] of Object.entries(spec.nets)) {
+    if ((endpoints.length < 2 || endpoints.length > 4) || isGroundNet(net)) continue;
+    const pins = endpoints.map((ep) => {
+      const dot = ep.indexOf(".");
+      return { ref: ep.slice(0, dot), pin: ep.slice(dot + 1) };
+    });
+    const icPins = pins.filter((p) => roleByRef.get(p.ref) === "main_ic");
+    const isFilter = endpoints.length >= 3 && icPins.length === endpoints.length - 2 &&
+      new Set(icPins.map((p) => p.ref)).size === 1 &&
+      pins.filter((p) => /^R(?:\d|_)/i.test(p.ref)).length === 1 &&
+      pins.filter((p) => /^C(?:\d|_)/i.test(p.ref)).length === 1;
+    // 局部电源滤波只接受串联电阻、回流电容和唯一 IC 电源脚构成的三端网。
+    const localSupplyFilter = isFilter && endpoints.length === 3 && icPins.some((p) =>
+      /^(?:VCC|VDD|VIN|AVDD|DVDD|AVCC|DVCC|PVDD)$/i.test(
+        compByRef.get(p.ref)?.customPins?.find((pin) => pin.number === p.pin)?.name ?? "")) &&
+      pins.filter((p) => /^R(?:\d|_)/i.test(p.ref)).every((p) =>
+        [...(netsByRef.get(p.ref) ?? [])].some((n) => n !== net && semanticPowerNets.has(n))) &&
+      pins.filter((p) => /^C(?:\d|_)/i.test(p.ref)).every((p) =>
+        [...(netsByRef.get(p.ref) ?? [])].some((n) => n !== net && (isGroundNet(n) || /^(?:B-|BAT-)$/i.test(n))));
+    if (semanticPowerNets.has(net) && !localSupplyFilter) continue;
+    if (endpoints.length > 2 && !isFilter) continue;
+    const [a, b] = isFilter ? pins.filter((p) => roleByRef.get(p.ref) !== "main_ic") : pins;
+    if (!a || !b || a.ref === b.ref || !/^(?:R|C|LED|D)(?:\d|_)/i.test(a.ref) ||
+        !/^(?:R|C|LED|D)(?:\d|_)/i.test(b.ref) ||
+        /^R(?:\d|_)/i.test(a.ref) === /^R(?:\d|_)/i.test(b.ref) ||
+        padsByRef.get(a.ref)?.length !== 2 || padsByRef.get(b.ref)?.length !== 2) continue;
+    // 同一器件至多加入一个模块。
+    if (macroPairs.has(a.ref) || macroPairs.has(b.ref)) continue;
+    macroPairs.set(a.ref, { peer: b.ref, pin: a.pin, peerPin: b.pin });
+    macroPairs.set(b.ref, { peer: a.ref, pin: b.pin, peerPin: a.pin });
+    if (isFilter && icPins[0]) {
+      const ic = compByRef.get(icPins[0].ref);
+      const preferred = icPins.find((p) => /^(?:CONT|THRES|COMP|VREF|FB|BYP|CAP)$/i.test(
+        ic?.customPins?.find((pin) => pin.number === p.pin)?.name ?? "")) ?? icPins[0];
+      filterNodes.set(net, preferred);
+    }
+  }
   const isChargeStatusNet = (netName: string): boolean => /(?:CHRG|STDBY|CHG_LED|CHARGE|DONE)/i.test(netName);
   const emitterResistorMap = new Map<string, string>();
+  const arrayStyle = typeof autoPlaceCfg === "object" ? autoPlaceCfg.emitterArrayStyle : undefined;
+  const isLedPart = (part: DesignComponentSpec) => /^(?:D|LED)(?:\d|_)/i.test(part.ref) &&
+    /LED|白光|发光/i.test([part.ref, part.footprint, part.symbol, part.value, part.device].join(" "));
+  const ledCount = spec.components.filter(isLedPart).length;
   for (const c of spec.components) {
-    const ledMarker = [c.footprint, c.symbol, c.value, c.device ?? ""].join(" ");
-    if (!/LED|白光|发光/i.test(ledMarker) || !/^(?:D|LED)(?:\d|_)/i.test(c.ref)) continue;
+    if (!isLedPart(c)) continue;
     const ledNets = netRefSets.filter((n) => n.refs.has(c.ref));
     if (ledNets.some((n) => isChargeStatusNet(n.netName))) continue;
     let matchedResistor: string | undefined;
@@ -563,7 +683,9 @@ export function autoPlacePcb(
         }
       }
     }
-    if (!matchedDriver) continue;
+    const seriesPeer = macroPairs.get(c.ref)?.peer;
+    if (seriesPeer && /^R(?:\d|_)/i.test(seriesPeer)) matchedResistor = seriesPeer;
+    if (!matchedDriver && !(seriesPeer && (arrayStyle || ledCount >= 6))) continue;
     emitters.add(c.ref);
     emitterList.push(c.ref);
     lightStage.add(c.ref);
@@ -573,15 +695,17 @@ export function autoPlacePcb(
       emitterResistorMap.set(matchedResistor, c.ref);
       groupOf.set(matchedResistor, -1);
     }
-    lightStage.add(matchedDriver);
-    groupOf.set(matchedDriver, -1);
+    if (matchedDriver) {
+      lightStage.add(matchedDriver);
+      groupOf.set(matchedDriver, -1);
+    }
   }
   const emitterRank = new Map(emitterList.map((ref, idx) => [ref, idx] as const));
+  const ringArray = arrayStyle === "ring" ? emitterList.length >= 4 : arrayStyle !== "row" && emitterList.length >= 6;
   const proximityConstrainedRefs = new Set<string>();
   for (const pr of proximity) {
     proximityConstrainedRefs.add(pr.ref);
   }
-  const semanticPowerNets = collectSemanticPowerNets(spec);
   // 全局跨组识别去耦/滤波电容（不再受限于同一 sch.autoPlaceGroups 分组），同时覆盖电源脚与 CONT/VREF/COMP 滤波脚
   const bypass = new Map<string, { ref: string; pin: string; net: string }>();
   const BYPASS_TARGET_PIN_RE = /^(?:VCC|VDD|VIN|VBUS|AVDD|DVDD|PVIN|AVCC|DVCC|CONT|1\/CONT|2\/CONT|VREF|COMP|BYP|CAP)$/i;
@@ -635,10 +759,39 @@ export function autoPlacePcb(
       }
     }
   }
+  const pinBound = new Map<string, { readonly ref: string; readonly pin: string; readonly ownPin: string }>();
+  for (const comp of spec.components) {
+    if (!/^[RC](?:\d|_)/i.test(comp.ref) || padsByRef.get(comp.ref)?.length !== 2) continue;
+    const compNets = netsByRef.get(comp.ref) ?? new Set<string>();
+    if (compNets.size > 2 || (![...compNets].some((net) => filterNodes.has(net)) && [...compNets].filter((net) =>
+      !isGroundNet(net) && !semanticPowerNets.has(net) && (refsByNet.get(net)?.size ?? 0) > 1).length > 1)) continue;
+    const matches: { ref: string; pin: string; ownPin: string }[] = [];
+    const filterMatches: typeof matches = [];
+    for (const [net, endpoints] of Object.entries(spec.nets)) {
+      const own = endpoints.find((ep) => ep.startsWith(comp.ref + "."));
+      if (!own) continue;
+      const supply = bypass.get(comp.ref);
+      if (supply && net !== supply.net) continue;
+      for (const ep of endpoints) {
+        const dot = ep.indexOf(".");
+        const ref = ep.slice(0, dot), pin = ep.slice(dot + 1);
+        const role = roleByRef.get(ref);
+        if (ref !== comp.ref && (role === "main_ic" || role === "input_conn" || role === "output_conn") &&
+            (supply ? supply.ref === ref && supply.pin === pin :
+              endpoints.length === 2 || (filterNodes.get(net)?.ref === ref && filterNodes.get(net)?.pin === pin))) {
+          const match = { ref, pin, ownPin: own.slice(comp.ref.length + 1) };
+          matches.push(match);
+          if (filterNodes.has(net)) filterMatches.push(match);
+        }
+      }
+    }
+    if (filterMatches.length === 1) pinBound.set(comp.ref, filterMatches[0]!);
+    else if (matches.length === 1) pinBound.set(comp.ref, matches[0]!);
+  }
   const fixedPlaces: DesignPcbPlaceSpec[] = [];
   const fixedRefs = new Set<string>();
   for (const p of existingPlaces) {
-    if (p.locked === true || hasSubsetOnly) {
+    if (p.locked === true || hasSubsetOnly || spec.pcb.edgeAccess?.some((entry) => entry.ref === p.ref)) {
       fixedPlaces.push(p);
       fixedRefs.add(p.ref);
     }
@@ -802,7 +955,7 @@ export function autoPlacePcb(
     const board: Eprj3PcbGeometry = {
       pcbName: spec.projectName, relPath: "", warnings: [], tracks: [], vias: [],
       hasBottomLayerComponents: fixedPlaces.some((item) => item.layer === "bottom"),
-      outline: { recordId: "outline", widthMil: boardW, heightMil: boardH, polygon: [],
+      outline: { recordId: "outline", widthMil: boardW, heightMil: boardH, cornerRadiusMil: radius, polygon: [],
         bbox: { minX: boardMinX, minY: boardMinY, maxX: boardMaxX, maxY: boardMaxY } },
       components: spec.components.map((comp) => {
         const p = placements.get(comp.ref)!;
@@ -825,26 +978,13 @@ export function autoPlacePcb(
       })
     };
     const rules = typeof autoPlaceCfg === "object" ? autoPlaceCfg : undefined;
-    const route = autoRoutePcbGeometry(board, {
+    const plannedPlaneNet = plannedGroundNet(board);
+    return trialRouteOnBoard(board, spec.projectName, {
+      gndPlanePourPlanned: !!plannedPlaneNet,
       clearanceMil: rules?.routeClearanceMil,
       netTrackWidthsMil: Object.fromEntries((rules?.trackRules ?? []).flatMap((rule) =>
         rule.nets.map((net) => [net, { minMil: rule.minMil, defaultMil: rule.defaultMil }])))
     });
-    const projected = projectCopper(board, [
-      ...route.vias.map((via) => ({ op: "add_via" as const, ...via })),
-      ...route.tracks.map((track) => ({ op: "add_track" as const, ...track }))
-    ]);
-    const findings = runLocalDrcGate({
-      projectName: spec.projectName, projectDir: "", sheets: [], pcbs: [projected]
-    }, { checkRouted: true, minClearanceMil: rules?.routeClearanceMil });
-    const unrouted = new Set(route.unroutedNets);
-    const drcErrors: string[] = [];
-    for (const finding of findings) {
-      if (finding.severity !== "error") continue;
-      if (finding.code === "D011" && finding.objects?.[0]) unrouted.add(finding.objects[0]);
-      else drcErrors.push(`${finding.code} ${finding.message}`);
-    }
-    return { ...route, unroutedNets: [...unrouted], drcErrors };
   };
 
   for (const [marginHint, gapHint, angleOffset] of attempts) {
@@ -888,6 +1028,146 @@ export function autoPlacePcb(
       });
     }
 
+    const fitsGroup = (group: PlacedState[], spacing: number) => group.every(({ rect }, i) =>
+      clearsCorners(rect) && rectInsideUsable(rect, usableMinX, usableMinY, usableMaxX, usableMaxY) &&
+      !group.slice(0, i).some((s) => rectsOverlapWithGap(rect, s.rect, spacing)) &&
+      ![...placedMap.values()].some((s) => {
+        if (s.layer !== "top") return false;
+        const mouth = mouths.get(s.comp.ref);
+        const corridor = mouth === undefined ? undefined : connectorMouthCorridor(mouth, s.angle, s.rect, boardBounds);
+        return rectsOverlapWithGap(rect, s.rect, gap) || (corridor && rectsOverlapWithGap(rect, corridor, 0));
+      }));
+
+    // 灯阵整体试放。公共端分居两侧，串联焊盘相向，环形空间不足时整组回退到行布局。
+    const placeArray = (radial: boolean): PlacedState[] => {
+      if (emitterList.length < 2 || emitterList.some((ref) => {
+        const pair = macroPairs.get(ref);
+        if (!pair || emitterResistorMap.get(pair.peer) !== ref || fixedRefs.has(ref) || fixedRefs.has(pair.peer)) return true;
+        return [ref, pair.peer].some((id) => {
+          const pads = padsByRef.get(id)!;
+          return pads.filter((p) => p.number === macroPairs.get(id)!.pin).length !== 1;
+        });
+      })) return [];
+      const timer = mainIcRefs.find((ref) => {
+        const c = compByRef.get(ref)!;
+        return /55[56]/.test([c.device, c.symbol, c.value].join(" "));
+      }) ?? (mainIcRefs.length === 1 ? mainIcRefs[0] : undefined);
+      const center = timer ? placedMap.get(timer) : undefined;
+      const span = Math.min(usableW, usableH);
+      const cx = center?.xMil ?? (spec.components.length > 2 * emitterList.length + 1 ? usableMaxX - span / 2 : (usableMinX + usableMaxX) / 2);
+      const cy = center?.yMil ?? (usableMinY + usableMaxY) / 2;
+      const make = (ref: string, x: number, y: number, angle: number): PlacedState => {
+        const comp = compByRef.get(ref)!;
+        const pads = padsByRef.get(ref)!;
+        const xMil = roundCoord(x, 2), yMil = roundCoord(y, 2);
+        const box = computeLocalFootprintBox(comp, pads, angle, 1, false);
+        return { comp, xMil, yMil, angle, layer: "top", locked: true, box, rect: rectFor(xMil, yMil, box),
+          pads: computePlacedPads(comp, pads, padNetMap, xMil, yMil, angle, 1) };
+      };
+      const reserveDecoupling = (group: PlacedState[]): boolean => {
+        if (!timer) return true;
+        const chip = group.find((s) => s.comp.ref === timer) ?? placedMap.get(timer);
+        if (!chip) return true;
+        for (const constraint of proximity) {
+          const ref = constraint.nearRef === timer ? constraint.ref : constraint.ref === timer ? constraint.nearRef : "";
+          if (!/^C(?:\d|_)/i.test(ref) || placedMap.has(ref) || group.some((s) => s.comp.ref === ref)) continue;
+          const cap = compByRef.get(ref);
+          const capPads = padsByRef.get(ref) ?? [];
+          const supply = bypass.get(ref);
+          if (!cap || !supply || supply.ref !== timer) continue;
+          const target = chip.pads.find((p) => p.padNumber === supply.pin);
+          const own = capPads.find((p) => padNetMap.get(`${ref}.${p.number}`) === supply.net);
+          const normal = padOutwardNormal(padsByRef.get(timer) ?? [], supply.pin, chip.angle);
+          const dir = own && padOutwardNormal(capPads, own.number, 0);
+          if (!target || !own || !normal || !dir) return false;
+          const angle = normalizeAngleDeg(directionAngle(-normal.x, -normal.y) - directionAngle(dir.x, dir.y));
+          const local = rotateCcw2D(own.x, own.y, angle);
+          let best: PlacedState | undefined, bestDistance = Number.POSITIVE_INFINITY;
+          for (const d of [24, 40, 56, 72, 88, 104, 120, 144, 168, 200, 240]) {
+            for (const side of [0, 40, -40, 80, -80, 120, -120, 160, -160]) {
+              const state = { ...make(ref, target.x + normal.x * d - normal.y * side - local.x,
+                target.y + normal.y * d + normal.x * side - local.y, angle), locked: false, rigid: true };
+              const capPoint = (constraint.ref === ref ? constraint.pin : constraint.nearPin);
+              const chipPoint = (constraint.ref === ref ? constraint.nearPin : constraint.pin);
+              const cp = capPoint ? state.pads.find((p) => p.padNumber === capPoint) : { x: state.xMil, y: state.yMil };
+              const ip = chipPoint ? chip.pads.find((p) => p.padNumber === chipPoint) : { x: chip.xMil, y: chip.yMil };
+              if (!cp || !ip || Math.hypot(cp.x - ip.x, cp.y - ip.y) > constraint.maxDistanceMil ||
+                  !fitsGroup([state], gap) || group.some((s) => rectsOverlapWithGap(s.rect, state.rect, gap))) continue;
+              const distance = Math.hypot(target.x - state.pads.find((p) => p.padNumber === own.number)!.x,
+                target.y - state.pads.find((p) => p.padNumber === own.number)!.y);
+              if (distance < bestDistance) { best = state; bestDistance = distance; }
+            }
+          }
+          if (!best) return false;
+          group.push(best);
+        }
+        return true;
+      };
+      const withPreferredDecoupling = (group: PlacedState[]): PlacedState[] => {
+        const candidate = [...group];
+        return reserveDecoupling(candidate) ? candidate : group;
+      };
+      const spokes = emitterList.map((ref, i) => {
+        const pair = macroPairs.get(ref)!;
+        const degrees = radial ? (i + (emitterList.length === 4 ? 0 : 0.5)) * 360 / emitterList.length : 90;
+        const rad = degrees * Math.PI / 180;
+        const angleFor = (id: string, pin: string, heading: number) => {
+          const pads = padsByRef.get(id)!;
+          const a = pads.find((p) => p.number === pin)!;
+          const b = pads.find((p) => p.number !== pin)!;
+          return normalizeAngleDeg(heading - directionAngle(a.x - b.x, a.y - b.y));
+        };
+        return { ref, peer: pair.peer, dx: Math.cos(rad), dy: Math.sin(rad),
+          ledAngle: angleFor(ref, pair.pin, degrees + 180), resistorAngle: angleFor(pair.peer, pair.peerPin, degrees) };
+      });
+      const spacing = Math.max(minGap, 24);
+      // 所有支路共用同一中心距，按最不利角度的实际封装包围盒求解。
+      let pitch = 0, columnWidth = 0;
+      for (const { ref, peer, dx, dy, ledAngle, resistorAngle } of spokes) {
+        const a = make(ref, 0, 0, ledAngle).box, b = make(peer, 0, 0, resistorAngle).box;
+        columnWidth = Math.max(columnWidth, a.width, b.width);
+        const sx = (dx > 0 ? b.maxX - a.minX : a.maxX - b.minX) + spacing;
+        const sy = (dy > 0 ? b.maxY - a.minY : a.maxY - b.minY) + spacing;
+        pitch = Math.max(pitch, Math.min(sx / Math.abs(dx), sy / Math.abs(dy)));
+      }
+      pitch = Math.ceil(pitch + 0.05);
+      if (!radial) {
+        const step = Math.max(150, Math.ceil(columnWidth + gap));
+        const start = usableMaxX - columnWidth / 2 - step * (spokes.length - 1);
+        for (const fraction of [0.44, 0.7, 0.25]) {
+          const y = usableMinY + usableH * fraction;
+          const group = spokes.flatMap(({ ref, peer, ledAngle, resistorAngle }, i) =>
+            [make(ref, start + step * i, y, ledAngle), make(peer, start + step * i, y - pitch, resistorAngle)]);
+          if (fitsGroup(group, spacing)) return withPreferredDecoupling(group);
+        }
+        return [];
+      }
+      for (let outer = span * 0.47; outer > pitch + 60; outer -= 20) {
+        const group: PlacedState[] = [];
+        if (timer && !center) group.push(make(timer, cx, cy, existingByRef.get(timer)?.angle ?? angleOffset));
+        for (const { ref, peer, dx, dy, ledAngle, resistorAngle } of spokes) {
+          group.push(make(ref, cx + outer * dx, cy + outer * dy, ledAngle),
+            make(peer, cx + (outer - pitch) * dx, cy + (outer - pitch) * dy, resistorAngle));
+        }
+        if (fitsGroup(group, spacing)) return withPreferredDecoupling(group);
+      }
+      return [];
+    };
+    const ring = ringArray ? placeArray(true) : [];
+    for (const state of ring.length ? ring : placeArray(false)) placedMap.set(state.comp.ref, state);
+    // 留出相邻公共焊盘间的直连通道，防止后放的小器件截断母线。
+    const busEdges = [true, false].flatMap((outer) => {
+      const points = ring.filter((s) => outer ? emitters.has(s.comp.ref) : emitterResistorMap.has(s.comp.ref))
+        .map((s) => s.pads.find((p) => p.padNumber !== macroPairs.get(s.comp.ref)!.pin)!);
+      if (!points.length || !points[0]!.net || points.some((p) => p.net !== points[0]!.net)) return [];
+      const cfg = typeof autoPlaceCfg === "object" ? autoPlaceCfg : undefined;
+      const rule = cfg?.trackRules?.find((rule) => rule.nets.includes(points[0]!.net));
+      const margin = (rule?.defaultMil ?? 10) / 2 + (cfg?.routeClearanceMil ?? 6);
+      return points.map((a, i) => ({ a, b: points[(i + 1) % points.length]!, margin, outer }));
+    });
+    const blocksBus = (rect: BoundingBox2D) => busEdges.some(({ a, b, margin }) =>
+      routeSegmentToAabbDist(a.x, a.y, b.x, b.y, rect) < margin);
+
     const computeIdealTarget = (
       comp: DesignComponentSpec,
       excludeRef?: string
@@ -900,7 +1180,12 @@ export function autoPlacePcb(
       let zoneX = usableMinX + usableW * 0.5;
       let zoneY = midY;
       let zonePull = 0.25;
-      if (role === "input_conn") {
+      const edge = role === "input_conn" || role === "output_conn" ? preferredEdge(comp) : undefined;
+      if (edge === "top" || edge === "bottom") {
+        zoneX = usableMinX + usableW * (edge === "top" ? 0.42 : 0.22);
+        zoneY = edge === "top" ? usableMaxY : usableMinY;
+        zonePull = 8;
+      } else if (role === "input_conn") {
         zoneX = usableMinX + usableW * 0.1;
         const idx = inputConnRank.get(comp.ref);
         zoneY =
@@ -1025,6 +1310,15 @@ export function autoPlacePcb(
         // 配对限流电阻沿平行行一一对齐正上方/正下方，驱动管紧邻阵列中心下方。
         const led = emitters.has(comp.ref);
         const pairedLed = emitterResistorMap.get(comp.ref);
+        const outer = busEdges.filter((e) => e.outer && myNets.has(e.a.net))
+          .sort((a, b) => a.a.x + a.b.x - b.a.x - b.b.x)[0];
+        if (outer && !led && !pairedLed) {
+          const inner = busEdges.filter((e) => !e.outer)
+            .sort((a, b) => a.a.x + a.b.x - b.a.x - b.b.x)[0];
+          const x = inner ? (inner.a.x + inner.b.x + outer.a.x + outer.b.x) / 4 : (outer.a.x + outer.b.x) / 2;
+          const y = inner ? (inner.a.y + inner.b.y + outer.a.y + outer.b.y) / 4 : (outer.a.y + outer.b.y) / 2;
+          return { tx: x, ty: y, swPads };
+        }
         const hasRightConn = outputConnRefs.length > 0;
         const heroCenterX = usableMinX + usableW * (emitterList.length >= 4 ? 0.72 : emitterList.length >= 2 ? 0.76 : 0.85);
         const heroCenterY = usableMinY + usableH * (hasRightConn ? 0.28 : 0.44);
@@ -1070,7 +1364,35 @@ export function autoPlacePcb(
       const cx = (candRect.minX + candRect.maxX) / 2;
       const cy = (candRect.minY + candRect.maxY) / 2;
       let score = 0;
+      // 主控和接口落位时，为尚未放置的专属阻容评估实际引脚出线空间。
+      for (const [passiveRef, binding] of pinBound) {
+        if (binding.ref !== comp.ref || placedMap.has(passiveRef)) continue;
+        const passive = compByRef.get(passiveRef);
+        const passivePads = padsByRef.get(passiveRef) ?? [];
+        const own = passivePads.find((p) => p.number === binding.ownPin);
+        const anchor = candPads.find((p) => p.padNumber === binding.pin);
+        const normal = padOutwardNormal(padsByRef.get(comp.ref) ?? [], binding.pin, angle);
+        const ownNormal = padOutwardNormal(passivePads, binding.ownPin, 0);
+        if (!passive || !own || !anchor || !normal || !ownNormal) continue;
+        const rotation = normalizeAngleDeg(directionAngle(-normal.x, -normal.y) - directionAngle(ownNormal.x, ownNormal.y));
+        const local = rotateCcw2D(own.x, own.y, rotation);
+        const box = computeLocalFootprintBox(passive, passivePads, rotation, 1, false);
+        const body = rectFor(origin.xMil, origin.yMil, computeLocalFootprintBox(comp, padsByRef.get(comp.ref) ?? [], angle, 1, false));
+        const available = [40, 56, 72, 88, 104, 120].some((distance) => {
+          const r = rectFor(anchor.x + normal.x * distance - local.x, anchor.y + normal.y * distance - local.y, box);
+          return rectInsideUsable(r, usableMinX, usableMinY, usableMaxX, usableMaxY) &&
+            clearsCorners(r) && !rectsOverlapWithGap(r, body, gap) &&
+            ![...placedMap].some(([ref, state]) => ref !== comp.ref && ref !== excludeRef &&
+              state.layer === "top" && rectsOverlapWithGap(r, state.rect, gap));
+        });
+        if (!available) score += 50000;
+      }
+
       if (lightStage.has(comp.ref)) score += (emitters.has(comp.ref) ? 65 : emitterResistorMap.has(comp.ref) ? 28 : 16) * Math.hypot(cx - target.tx, cy - target.ty);
+      if (ring.length && lightStage.has(comp.ref) && !emitters.has(comp.ref) && !emitterResistorMap.has(comp.ref)) {
+        const drive = candPads.find((p) => busEdges.some((e) => e.outer && e.a.net === p.net));
+        if (drive) score += Math.hypot(cx - target.tx, cy - target.ty) * 60 + (drive.x - cx) * 20;
+      }
       if (emitters.size) {
         const keepoutMil = outputConnRefs.length > 0 ? 120 : 140;
         for (const [ref, other] of placedMap) {
@@ -1087,6 +1409,34 @@ export function autoPlacePcb(
       const capPad = supply && candPads.find((p) => p.net === supply.net);
       const icPad = supply && placedMap.get(supply.ref)?.pads.find((p) => p.padNumber === supply.pin);
       if (capPad && icPad) score += 35 * Math.hypot(capPad.x - icPad.x, capPad.y - icPad.y);
+      const bound = pinBound.get(comp.ref);
+      const pair = macroPairs.get(comp.ref);
+      const mateRef = bound?.ref ?? pair?.peer;
+      const matePin = bound?.pin ?? pair?.peerPin;
+      const ownPin = bound?.ownPin ?? pair?.pin;
+      const mate = mateRef && mateRef !== excludeRef ? placedMap.get(mateRef) : undefined;
+      const mp = mate && matePin ? mate.pads.find((p) => p.padNumber === matePin) : undefined;
+      const cp = ownPin ? candPads.find((p) => p.padNumber === ownPin) : undefined;
+      const normal = mate && matePin ? padOutwardNormal(padsByRef.get(mate.comp.ref) ?? [], matePin, mate.angle) : undefined;
+      if (mp && cp && normal) {
+        const dx = cp.x - mp.x, dy = cp.y - mp.y;
+        const outward = dx * normal.x + dy * normal.y;
+        const sideways = Math.abs(dx * normal.y - dy * normal.x);
+        score += (bound ? 65 : 90) * (Math.hypot(dx, dy) + 2 * sideways + 4 * Math.max(0, -outward));
+        const ownNormal = ownPin ? padOutwardNormal(padsByRef.get(comp.ref) ?? [], ownPin, angle) : undefined;
+        if (ownNormal) score += 4000 * (1 + ownNormal.x * normal.x + ownNormal.y * normal.y);
+        if (bound && /^R/i.test(comp.ref)) for (const [peerRef, peerBound] of pinBound) {
+          if (peerRef === comp.ref || peerBound.ref !== bound.ref) continue;
+          const peer = placedMap.get(peerRef);
+          if (!peer || peer.comp.footprint !== comp.footprint || peerBound.ownPin !== bound.ownPin) continue;
+          const peerPad = mate?.pads.find((p) => p.padNumber === peerBound.pin);
+          const peerNormal = padOutwardNormal(padsByRef.get(bound.ref) ?? [], peerBound.pin, mate?.angle ?? 0);
+          if (!peerPad || !peerNormal || normal.x * peerNormal.x + normal.y * peerNormal.y < 0.99 ||
+              Math.abs((mp.x - peerPad.x) * normal.x + (mp.y - peerPad.y) * normal.y) > 20) continue;
+          score += 5000 * Math.abs((origin.xMil - peer.xMil) * normal.x + (origin.yMil - peer.yMil) * normal.y);
+          if (normalizeAngleDeg(angle - peer.angle) !== 0) score += 10000;
+        }
+      }
       const groupCenter = groupCenters.get(group ?? -1);
       if (groupCenter && !supply && role !== "main_ic" && role !== "input_conn" && role !== "output_conn" && !lightStage.has(comp.ref)) {
         const distance = Math.hypot(cx - groupCenter.x, cy - groupCenter.y);
@@ -1116,7 +1466,8 @@ export function autoPlacePcb(
         const a = pin ? candPads.find((pad) => pad.padNumber === pin) : { x: origin.xMil, y: origin.yMil };
         const b = peerPin ? anchor.pads.find((pad) => pad.padNumber === peerPin) : { x: anchor.xMil, y: anchor.yMil };
         const distance = a && b ? Math.hypot(a.x - b.x, a.y - b.y) : Number.POSITIVE_INFINITY;
-        score += Math.max(0, distance - constraint.maxDistanceMil) * 200;
+        // 显式距离约束优先于自动对齐与功能区偏好。
+        if (distance > constraint.maxDistanceMil) score += 100000 + (distance - constraint.maxDistanceMil) * 200;
       }
 
       // 1. 精确焊盘间加权曼哈顿线长（短走线原则核心目标）
@@ -1156,27 +1507,28 @@ export function autoPlacePcb(
       const zoneWeight = role === "input_conn" || role === "output_conn" ? 10.0 : role === "main_ic" ? 2.8 : 0.45;
       score += (Math.abs(cx - target.tx) + Math.abs(cy - target.ty)) * zoneWeight;
 
-      // 2b. 板边连接器朝向规范：焊盘朝板内（利于短走线出线）、塑壳出线口朝板外，且引脚排布优先平行于左右板边
+      // 2b. 连接器焊盘朝板内，塑壳出线口朝板外，引脚排布优先平行于目标板边。
       if ((role === "input_conn" || role === "output_conn") && candPads.length > 0) {
-        let sumPx = 0;
+        const edge = preferredEdge(comp) ?? (role === "input_conn" ? "left" : "right");
+        const horizontal = edge === "top" || edge === "bottom";
+        let inward = 0;
         let minPx = Number.POSITIVE_INFINITY;
         let maxPx = Number.NEGATIVE_INFINITY;
         let minPy = Number.POSITIVE_INFINITY;
         let maxPy = Number.NEGATIVE_INFINITY;
         for (const p of candPads) {
-          sumPx += p.x;
+          inward += horizontal ? p.y - cy : p.x - cx;
           if (p.x < minPx) minPx = p.x;
           if (p.x > maxPx) maxPx = p.x;
           if (p.y < minPy) minPy = p.y;
           if (p.y > maxPy) maxPy = p.y;
         }
-        const avgPx = sumPx / candPads.length;
-        const inwardOffset = role === "input_conn" ? avgPx - cx : cx - avgPx;
+        const inwardOffset = (edge === "bottom" || edge === "left" ? 1 : -1) * inward / candPads.length;
         // 焊盘偏向板内（inwardOffset > 0）大幅加分；塑壳偏向板内（inwardOffset < 0）重罚
         score -= inwardOffset * 12;
         const padSpanX = maxPx - minPx;
         const padSpanY = maxPy - minPy;
-        if (padSpanX > padSpanY + 5) {
+        if (horizontal ? padSpanY > padSpanX + 5 : padSpanX > padSpanY + 5) {
           score += 240;
         }
       }
@@ -1210,8 +1562,21 @@ export function autoPlacePcb(
       const prevAngle = existingByRef.get(comp.ref)?.angle ?? 0;
       const target = computeIdealTarget(comp, excludeRef);
 
-      const mouth = connectorMouth(comp);
+      const mouth = mouths.get(comp.ref);
+      const bound = pinBound.get(comp.ref);
+      const pair = macroPairs.get(comp.ref);
+      const mateRef = bound?.ref ?? pair?.peer;
+      const matePin = bound?.pin ?? pair?.peerPin;
+      const ownPin = bound?.ownPin ?? pair?.pin;
+      const mate = mateRef && mateRef !== excludeRef ? placedMap.get(mateRef) : undefined;
+      const matePad = mate && matePin ? mate.pads.find((p) => p.padNumber === matePin) : undefined;
+      const mateNormal = mate && matePin ? padOutwardNormal(padsByRef.get(mate.comp.ref) ?? [], matePin, mate.angle) : undefined;
+      const ownNormal = ownPin ? padOutwardNormal(pads, ownPin, 0) : undefined;
+      const alignedAngle = mateNormal && ownNormal
+        ? normalizeAngleDeg(directionAngle(-mateNormal.x, -mateNormal.y) - directionAngle(ownNormal.x, ownNormal.y))
+        : undefined;
       const candidateAngles: readonly number[] =
+        alignedAngle !== undefined ? [alignedAngle, ...[0, 90, 180, 270].filter((a) => a !== alignedAngle)] :
         role === "main_ic"
           ? [normalizeAngleDeg(existingByRef.get(comp.ref)?.angle ?? angleOffset)]
           : emitters.has(comp.ref) && emitterList.length >= 2
@@ -1246,7 +1611,7 @@ export function autoPlacePcb(
             role: roleByRef.get(oRef) ?? "other",
             padCount: st.pads.length
           });
-          const otherMouth = connectorMouth(st.comp);
+          const otherMouth = mouths.get(st.comp.ref);
           if (otherMouth !== undefined) {
             const c = connectorMouthCorridor(otherMouth, st.angle, st.rect, boardBBox);
             if (c) existingCorridors.push(c);
@@ -1290,9 +1655,27 @@ export function autoPlacePcb(
         }
         return false;
       };
+      const overlapsPlaced = (rect: PlacedRect, x: number, y: number, angle: number) =>
+        blocksBus(rect) || otherEntries.some((oe) => {
+          const peerBound = pinBound.get(oe.ref);
+          if (oe.ref === mateRef || (bound && peerBound?.ref === bound.ref)) {
+            const peer = placedMap.get(oe.ref);
+            if (peer) {
+              // 配对器件使用真实封装外框，间距由 gap 单独计算，避免两次预留丝印空间。
+              const a = rectFor(x, y, computeLocalFootprintBox(comp, pads, angle, 1, false));
+              const b = rectFor(peer.xMil, peer.yMil, computeLocalFootprintBox(
+                peer.comp, padsByRef.get(peer.comp.ref) ?? [], peer.angle, 1, false));
+              return rectsOverlapWithGap(a, b, computePairGap(oe));
+            }
+          }
+          return rectsOverlapWithGap(rect, oe.rect, computePairGap(oe));
+        });
 
       // 构造候选中心点集合：板边连接器严格沿目标板边采样；普通器件采用目标质心 + 邻居贴边 + 螺旋网格
       const isEdgeConn = role === "input_conn" || role === "output_conn";
+      const preferred = isEdgeConn
+        ? preferredEdge(comp) ?? (mouth !== undefined ? (role === "input_conn" ? "left" : "right") : undefined)
+        : undefined;
       const anchorPoints: [number, number][] = [];
       if (isEdgeConn) {
         const edgeX = role === "input_conn" ? boardMinX : boardMaxX;
@@ -1350,7 +1733,7 @@ export function autoPlacePcb(
       let bestState: PlacedState | undefined;
       let bestScore = Number.POSITIVE_INFINITY;
 
-      for (const angle of candidateAngles) {
+      for (const angle of preferred ? [] : candidateAngles) {
         const box = computeLocalFootprintBox(comp, pads, angle, 1);
         const halfW = box.width / 2;
         const halfH = box.height / 2;
@@ -1380,9 +1763,48 @@ export function autoPlacePcb(
         const maxCy = usableMaxY - halfH;
         if (minCx > maxCx + 0.05 || minCy > maxCy + 0.05) continue;
 
+        const anglePoints = [...anchorPoints];
+        if (matePad && mateNormal && ownPin) {
+          const own = pads.find((p) => p.number === ownPin);
+          if (own) {
+            const local = rotateCcw2D(own.x, own.y, angle);
+            const offX = (box.minX + box.maxX) / 2, offY = (box.minY + box.maxY) / 2;
+            // 从两端真实封装边缘求最近合法中心距，避免按固定步长多留一段空隙。
+            const distances = [24, 32, 40, 48, 56, 60, 72, 84, 96, 104, 112, 120, 128, 144, 160];
+            const peer = otherEntries.find((e) => e.ref === mateRef);
+            if (mate && peer) {
+              const body = computeLocalFootprintBox(comp, pads, angle, 1, false);
+              const anchor = rectFor(mate.xMil, mate.yMil, computeLocalFootprintBox(
+                mate.comp, padsByRef.get(mate.comp.ref) ?? [], mate.angle, 1, false));
+              const dx = matePad.x - local.x, dy = matePad.y - local.y;
+              const offset = mateNormal.x > 0.99 ? anchor.maxX - dx - body.minX
+                : mateNormal.x < -0.99 ? dx + body.maxX - anchor.minX
+                : mateNormal.y > 0.99 ? anchor.maxY - dy - body.minY
+                : mateNormal.y < -0.99 ? dy + body.maxY - anchor.minY : undefined;
+              if (offset !== undefined) distances.push(Math.max(24, Math.ceil((offset + computePairGap(peer)) * 100) / 100));
+            }
+            for (const distance of distances) {
+              anglePoints.unshift([
+                roundCoord(matePad.x + mateNormal.x * distance - local.x + offX, 2),
+                roundCoord(matePad.y + mateNormal.y * distance - local.y + offY, 2)
+              ]);
+            }
+            if (bound && /^R/i.test(comp.ref)) for (const [peerRef, peerBound] of pinBound) {
+              const peer = placedMap.get(peerRef);
+              if (!peer || peerBound.ref !== bound.ref || peer.angle !== angle ||
+                  peer.comp.footprint !== comp.footprint || peerBound.ownPin !== bound.ownPin) continue;
+              const peerNormal = padOutwardNormal(padsByRef.get(bound.ref) ?? [], peerBound.pin, mate?.angle ?? 0);
+              if (!peerNormal || peerNormal.x * mateNormal.x + peerNormal.y * mateNormal.y < 0.99) continue;
+              const x = matePad.x - local.x, y = matePad.y - local.y;
+              const shift = (peer.xMil - x) * mateNormal.x + (peer.yMil - y) * mateNormal.y;
+              anglePoints.unshift([roundCoord(x + shift * mateNormal.x + offX, 2),
+                roundCoord(y + shift * mateNormal.y + offY, 2)]);
+            }
+          }
+        }
         const seenPt = new Set<string>();
         let validFound = 0;
-        for (const [rawCx, rawCy] of anchorPoints) {
+        for (const [rawCx, rawCy] of anglePoints) {
           const cx = roundCoord(Math.max(minCx, Math.min(maxCx, rawCx)), 2);
           const cy = roundCoord(Math.max(minCy, Math.min(maxCy, rawCy)), 2);
           const ptKey = `${Math.round(cx)}:${Math.round(cy)}`;
@@ -1392,16 +1814,9 @@ export function autoPlacePcb(
           const xMil = roundCoord(cx - boxCenterOffsetX, 2);
           const yMil = roundCoord(cy - boxCenterOffsetY, 2);
           const rect = rectFor(xMil, yMil, box);
-          if (!rectInsideUsable(rect, left, usableMinY, right, usableMaxY)) continue;
+          if (!clearsCorners(rect) || !rectInsideUsable(rect, left, usableMinY, right, usableMaxY)) continue;
 
-          let collides = false;
-          for (const oe of otherEntries) {
-            if (rectsOverlapWithGap(rect, oe.rect, computePairGap(oe))) {
-              collides = true;
-              break;
-            }
-          }
-          if (collides || violatesCorridors(rect, angle)) continue;
+          if (overlapsPlaced(rect, xMil, yMil, angle) || violatesCorridors(rect, angle)) continue;
 
           const candPads = computePlacedPads(comp, pads, padNetMap, xMil, yMil, angle, 1);
           const sc = scoreCandidate(comp, candPads, rect, { xMil, yMil }, angle, target, excludeRef);
@@ -1429,29 +1844,41 @@ export function autoPlacePcb(
 
       // 板边连接器首选板边放不下时，依次尝试其余板边并保持插口朝板外，绝不塞入板内被其他器件遮挡。
       if (!bestState && isEdgeConn) {
-        const altEdges: readonly ("bottom" | "top" | "right" | "left")[] =
-          role === "input_conn" ? ["bottom", "top", "right"] : ["bottom", "top", "left"];
-        const headingOf = { left: 180, right: 0, bottom: 270, top: 90 } as const;
+        const fallbackEdges = role === "input_conn" ? ["bottom", "top", "right"] as const : ["bottom", "top", "left"] as const;
+        const explicitEdge = accesses.get(comp.ref);
+        const edgeOrder = isPanelSwitch(comp) ? ["top", "right", "bottom", "left"] as const
+          : ["left", "bottom", "top", "right"] as const;
+        const altEdges = explicitEdge ? [explicitEdge.edge] : preferred
+          ? [preferred, ...edgeOrder.filter((edge) => edge !== preferred)] : fallbackEdges;
         for (const edge of altEdges) {
           const edgeAngles =
             mouth !== undefined
-              ? [normalizeAngleDeg(headingOf[edge] - mouth)]
+              ? [normalizeAngleDeg(edgeNormal[edge] - mouth)]
               : candidateAngles;
           for (const angle of edgeAngles) {
-            const box = computeLocalFootprintBox(comp, pads, angle, 1);
+            // 插口按实际封装前缘贴边，焊盘单独保留铜边距。未知口面不推断外壳伸出量。
+            const mechanical = !!explicitEdge || (mouth !== undefined && !!comp.footprintBBox);
+            const box = computeLocalFootprintBox(comp, pads, angle, 1, !mechanical);
+            const copper = computeLocalFootprintBox({ ...comp, footprintBBox: undefined }, pads, angle, 1, false);
+            const lip = { left: copper.minX - box.minX, right: box.maxX - copper.maxX,
+              bottom: copper.minY - box.minY, top: box.maxY - copper.maxY }[edge];
+            const extent = { left: -box.minX, right: box.maxX, bottom: -box.minY, top: box.maxY }[edge];
+            const spacing = explicitEdge && edgeSpacing(explicitEdge, extent, extent - lip);
+            if (spacing && spacing.min > spacing.max + 0.001) continue;
+            const inset = spacing?.preferred ?? (mechanical ? Math.max(0, 16 - lip) : 16);
             const halfW = box.width / 2;
             const halfH = box.height / 2;
             const offX = (box.minX + box.maxX) / 2;
             const offY = (box.minY + box.maxY) / 2;
-            const altFlushSide =
+            const altFlushSide = preferred !== undefined ||
               mouth !== undefined ||
               /usb|type[-_ ]?c|\bph[-_ ]?\d|\bxh[-_ ]?\d|jst|wafer/i.test(
                 [comp.device, comp.symbol, comp.footprint, comp.value].join(" ")
               );
-            const eLeft = altFlushSide && edge === "left" ? boardMinX + 16 : usableMinX;
-            const eRight = altFlushSide && edge === "right" ? boardMaxX - 16 : usableMaxX;
-            const eBottom = altFlushSide && edge === "bottom" ? boardMinY + 16 : usableMinY;
-            const eTop = altFlushSide && edge === "top" ? boardMaxY - 16 : usableMaxY;
+            const eLeft = altFlushSide && edge === "left" ? boardMinX + inset : usableMinX;
+            const eRight = altFlushSide && edge === "right" ? boardMaxX - inset : usableMaxX;
+            const eBottom = altFlushSide && edge === "bottom" ? boardMinY + inset : usableMinY;
+            const eTop = altFlushSide && edge === "top" ? boardMaxY - inset : usableMaxY;
             const horizontalEdge = edge === "bottom" || edge === "top";
             const start = horizontalEdge ? eLeft + halfW : eBottom + halfH;
             const end = horizontalEdge ? eRight - halfW : eTop - halfH;
@@ -1470,11 +1897,13 @@ export function autoPlacePcb(
             for (const pos of samples) {
               const cx = horizontalEdge ? pos : fixedCoord;
               const cy = horizontalEdge ? fixedCoord : pos;
-              const xMil = roundCoord(cx - offX, 2);
-              const yMil = roundCoord(cy - offY, 2);
+              const xMil = roundCoord(cx - offX, explicitEdge ? 4 : 2);
+              const yMil = roundCoord(cy - offY, explicitEdge ? 4 : 2);
               const rect = rectFor(xMil, yMil, box);
-              if (!rectInsideUsable(rect, eLeft, eBottom, eRight, eTop)) continue;
-              if (otherEntries.some((oe) => rectsOverlapWithGap(rect, oe.rect, computePairGap(oe)))) continue;
+              if (!rectInsideUsable(rect, eLeft, eBottom, eRight, eTop) ||
+                  boardEdgeGap(rect, boardBounds, radius) < -0.01 ||
+                  boardEdgeGap(rectFor(xMil, yMil, copper), boardBounds, radius) < 12) continue;
+              if (overlapsPlaced(rect, xMil, yMil, angle)) continue;
               if (violatesCorridors(rect, angle)) continue;
               const candPads = computePlacedPads(comp, pads, padNetMap, xMil, yMil, angle, 1);
               const sc = scoreCandidate(comp, candPads, rect, { xMil, yMil }, angle, target, excludeRef);
@@ -1486,7 +1915,7 @@ export function autoPlacePcb(
                   yMil,
                   angle,
                   layer: "top",
-                  locked: false,
+                  locked: !!explicitEdge,
                   box,
                   rect,
                   pads: candPads
@@ -1508,8 +1937,8 @@ export function autoPlacePcb(
               const rx = roundCoord(x, 2);
               const ry = roundCoord(y, 2);
               const rect = rectFor(rx, ry, box);
-              if (!rectInsideUsable(rect, usableMinX, usableMinY, usableMaxX, usableMaxY)) continue;
-              if (otherEntries.some((oe) => rectsOverlapWithGap(rect, oe.rect, computePairGap(oe)))) continue;
+              if (!clearsCorners(rect) || !rectInsideUsable(rect, usableMinX, usableMinY, usableMaxX, usableMaxY)) continue;
+              if (overlapsPlaced(rect, rx, ry, angle)) continue;
               if (violatesCorridors(rect, angle)) continue;
               const candPads = computePlacedPads(comp, pads, padNetMap, rx, ry, angle, 1);
               const sc = scoreCandidate(comp, candPads, rect, { xMil: rx, yMil: ry }, angle, target, excludeRef);
@@ -1536,14 +1965,104 @@ export function autoPlacePcb(
       return bestState;
     };
 
-    // 动态贪心顺序：先固定锚点（主控 IC、输入/输出端子），再每轮挑选与已摆器件连接权重最高的器件
-    const remaining = [...unplacedAll];
+    const satisfiesKnownProximity = (group: readonly PlacedState[]): boolean => proximity.every((p) => {
+      if (!group.some((s) => s.comp.ref === p.ref || s.comp.ref === p.nearRef)) return true;
+      const a = group.find((s) => s.comp.ref === p.ref) ?? placedMap.get(p.ref);
+      const b = group.find((s) => s.comp.ref === p.nearRef) ?? placedMap.get(p.nearRef);
+      if (!a || !b) return true;
+      const pa = p.pin ? a.pads.find((pad) => pad.padNumber === p.pin) : { x: a.xMil, y: a.yMil };
+      const pb = p.nearPin ? b.pads.find((pad) => pad.padNumber === p.nearPin) : { x: b.xMil, y: b.yMil };
+      return !!pa && !!pb && Math.hypot(pa.x - pb.x, pa.y - pb.y) <= p.maxDistanceMil;
+    });
+
+    // 同一滤波节点的 R/C 共用 IC 引脚，沿引脚外法线并排试放。
+    const placeFilterPair = (first: DesignComponentSpec, second: DesignComponentSpec): PlacedState[] => {
+      if (proximity.some((p) => {
+        const a = p.ref === first.ref || p.ref === second.ref;
+        const b = p.nearRef === first.ref || p.nearRef === second.ref;
+        return a !== b && !placedMap.has(a ? p.nearRef : p.ref);
+      })) return [];
+      const a = pinBound.get(first.ref), b = pinBound.get(second.ref);
+      if (!a || !b || a.ref !== b.ref || a.pin !== b.pin) return [];
+      const anchor = placedMap.get(a.ref);
+      const preferred = anchor?.pads.find((p) => p.padNumber === a.pin);
+      if (!anchor || !preferred) return [];
+      const net = preferred.net;
+      const anchors = [preferred, ...anchor.pads.filter((p) => p.padNumber !== a.pin && p.net === net)];
+      // 优先指定引脚，拥挤时才从同一滤波网的邻脚方向寻找完整模块。
+      for (const pad of anchors) {
+        const normal = padOutwardNormal(padsByRef.get(a.ref) ?? [], pad.padNumber, anchor.angle);
+        if (!normal) continue;
+        const make = (comp: DesignComponentSpec, pin: string, distance: number, lateral: number): PlacedState | undefined => {
+          const pads = padsByRef.get(comp.ref) ?? [];
+          const own = pads.find((p) => p.number === pin), dir = padOutwardNormal(pads, pin, 0);
+          if (!own || !dir) return;
+          const angle = normalizeAngleDeg(directionAngle(-normal.x, -normal.y) - directionAngle(dir.x, dir.y));
+          const local = rotateCcw2D(own.x, own.y, angle);
+          const xMil = roundCoord(pad.x + normal.x * distance - normal.y * lateral - local.x, 2);
+          const yMil = roundCoord(pad.y + normal.y * distance + normal.x * lateral - local.y, 2);
+          const box = computeLocalFootprintBox(comp, pads, angle, 1, false);
+          return { comp, xMil, yMil, angle, layer: "top", locked: false, rigid: true, box, rect: rectFor(xMil, yMil, box),
+            pads: computePlacedPads(comp, pads, padNetMap, xMil, yMil, angle, 1) };
+        };
+        const atZero = make(first, a.ownPin, 0, 0), btZero = make(second, b.ownPin, 0, 0);
+        if (!atZero || !btZero) return [];
+        const tangentExtent = (s: PlacedState) => Math.abs(normal.y) * s.box.width / 2 + Math.abs(normal.x) * s.box.height / 2;
+        const spacing = tangentExtent(atZero) + tangentExtent(btZero) + gap + 0.1;
+        const minDistance = Math.max(...[atZero, btZero].map((s) =>
+          normal.x > 0.99 ? anchor!.rect.maxX - s.rect.minX :
+          normal.x < -0.99 ? s.rect.maxX - anchor!.rect.minX :
+          normal.y > 0.99 ? anchor!.rect.maxY - s.rect.minY :
+          normal.y < -0.99 ? s.rect.maxY - anchor!.rect.minY : 0)) + gap + 0.1;
+        let best: PlacedState[] = [], bestScore = Number.POSITIVE_INFINITY;
+        const searches = [
+          { distances: [Math.max(24, minDistance), 24, 40, 56, 72, 88, 104, 120, 144, 168],
+            shifts: [0, 0.5, -0.5, 1, -1, 1.5, -1.5, 2, -2] },
+          { distances: [Math.max(24, minDistance), 104, 136, 168, 200, 240, 288],
+            shifts: [0, 0.5, -0.5, 1, -1, 1.5, -1.5, 2, -2, 2.5, -2.5, 3, -3] }
+        ];
+        for (const search of searches) {
+          for (const distance of search.distances) for (const sign of [1, -1]) for (const shiftUnits of search.shifts) {
+            const shift = shiftUnits * spacing;
+            const sa = make(first, a.ownPin, distance, shift - sign * spacing / 2);
+            const sb = make(second, b.ownPin, distance, shift + sign * spacing / 2);
+            if (!sa || !sb || !fitsGroup([sa, sb], gap) || blocksBus(sa.rect) || blocksBus(sb.rect) ||
+                !satisfiesKnownProximity([sa, sb])) continue;
+            const ra = sa.pads.find((p) => p.padNumber === a.ownPin);
+            const rb = sb.pads.find((p) => p.padNumber === b.ownPin);
+            if (!ra || !rb || Math.max(Math.hypot(ra.x - preferred.x, ra.y - preferred.y),
+                Math.hypot(rb.x - preferred.x, rb.y - preferred.y)) > 350) continue;
+            const score = scoreCandidate(first, sa.pads, sa.rect, sa, sa.angle, computeIdealTarget(first)) +
+              scoreCandidate(second, sb.pads, sb.rect, sb, sb.angle, computeIdealTarget(second));
+            if (score < bestScore) { bestScore = score; best = [sa, sb]; }
+          }
+          if (best.length) break;
+        }
+        if (best.length) return best;
+      }
+      return [];
+    };
+
+    // 动态贪心顺序：先固定锚点，再优先放置与已摆器件连接的器件。
+    const remaining = unplacedAll.filter((part) => !placedMap.has(part.ref));
     let allFit = true;
 
+    const placementPriority = (ref: string, role: FunctionalRole): number => {
+      if (accesses.has(ref)) return -1;
+      const bound = pinBound.get(ref);
+      if (proximity.some((p) => p.ref === ref && placedMap.has(p.nearRef) ||
+          p.nearRef === ref && placedMap.has(p.ref))) return 0;
+      if (bound && placedMap.has(bound.ref)) return 1;
+      if (role === "input_conn" || role === "output_conn") return 2;
+      if (role === "main_ic") return 3;
+      return 4;
+    };
     while (remaining.length > 0) {
       remaining.sort((a, b) => {
         const ra = roleByRef.get(a.ref) ?? "other";
         const rb = roleByRef.get(b.ref) ?? "other";
+        const priorityA = placementPriority(a.ref, ra), priorityB = placementPriority(b.ref, rb);
+        if (priorityA !== priorityB) return priorityA - priorityB;
         const aIsAnchor = ra === "main_ic" || ra === "input_conn" || ra === "output_conn";
         const bIsAnchor = rb === "main_ic" || rb === "input_conn" || rb === "output_conn";
         if (aIsAnchor !== bIsAnchor) return aIsAnchor ? -1 : 1;
@@ -1557,6 +2076,9 @@ export function autoPlacePcb(
         const aTight = bypass.has(a.ref) || proximityConstrainedRefs.has(a.ref);
         const bTight = bypass.has(b.ref) || proximityConstrainedRefs.has(b.ref);
         if (aTight !== bTight) return aTight ? -1 : 1;
+        const aPaired = placedMap.has(macroPairs.get(a.ref)?.peer ?? "");
+        const bPaired = placedMap.has(macroPairs.get(b.ref)?.peer ?? "");
+        if (aPaired !== bPaired) return aPaired ? -1 : 1;
         if (dedicatedAnchorPassive.has(a.ref) !== dedicatedAnchorPassive.has(b.ref)) {
           return dedicatedAnchorPassive.has(a.ref) ? -1 : 1;
         }
@@ -1570,6 +2092,72 @@ export function autoPlacePcb(
       });
 
       const nextComp = remaining.shift()!;
+      const pair = macroPairs.get(nextComp.ref);
+      const follow = pair && compByRef.get(pair.peer);
+      // 内部成组标记只冻结本轮精调，不写入用户的 locked 属性。
+      if (follow && remaining.includes(follow) && !lightStage.has(nextComp.ref) && !lightStage.has(follow.ref)) {
+        const group = placeFilterPair(nextComp, follow);
+        if (group.length && satisfiesKnownProximity(group)) {
+          for (const state of group) placedMap.set(state.comp.ref, state);
+          remaining.splice(remaining.indexOf(follow), 1);
+          continue;
+        }
+      }
+      // 同组同封装的串联指示支路沿首对的法向平移，两个落点同时合法才接纳。
+      if (pair && !placedMap.has(pair.peer) && !lightStage.has(nextComp.ref) && !lightStage.has(pair.peer) &&
+          ![nextComp.ref, pair.peer].some((ref) => pinBound.has(ref) ||
+            proximity.some((p) => p.ref === ref || p.nearRef === ref))) {
+        const follow = compByRef.get(pair.peer)!;
+        const template = [...placedMap.values()].reverse().find((s) => {
+          const other = macroPairs.get(s.comp.ref);
+          if (!other || s.layer !== "top" || lightStage.has(s.comp.ref) || s.locked ||
+              pair.pin !== other.pin || pair.peerPin !== other.peerPin || s.comp.footprint !== nextComp.footprint ||
+              groupOf.get(s.comp.ref) !== groupOf.get(nextComp.ref)) return false;
+          const partner = placedMap.get(other.peer);
+          return partner && !partner.locked && partner.layer === "top" && partner.comp.footprint === follow.footprint &&
+            s.pads.some((p) => p.padNumber !== pair.pin && p.net && netsByRef.get(nextComp.ref)?.has(p.net));
+        });
+        if (template) {
+          const partner = placedMap.get(macroPairs.get(template.comp.ref)!.peer)!;
+          const alongX = Math.abs(template.xMil - partner.xMil) >= Math.abs(template.yMil - partner.yMil);
+          const step = Math.max(...[template, partner].map((s) => alongX ? s.box.height : s.box.width)) + gap;
+          const move = (c: DesignComponentSpec, source: PlacedState, d: number): PlacedState => {
+            const pads = padsByRef.get(c.ref)!;
+            const xMil = roundCoord(source.xMil + (alongX ? 0 : d), 2), yMil = roundCoord(source.yMil + (alongX ? d : 0), 2);
+            const box = computeLocalFootprintBox(c, pads, source.angle, 1, false);
+            return { ...source, comp: c, xMil, yMil, box, rect: rectFor(xMil, yMil, box),
+              pads: computePlacedPads(c, pads, padNetMap, xMil, yMil, source.angle, 1) };
+          };
+          for (const d of [step, -step]) {
+            const a = move(nextComp, template, d), b = move(follow, partner, d);
+            if (!fitsGroup([a, b], minGap) || blocksBus(a.rect) || blocksBus(b.rect)) continue;
+            for (const state of [template, partner, a, b]) placedMap.set(state.comp.ref, { ...state, rigid: true });
+            remaining.splice(remaining.indexOf(follow), 1);
+            break;
+          }
+          if (placedMap.has(nextComp.ref)) continue;
+        }
+      }
+      if (follow && remaining.includes(follow) && !lightStage.has(nextComp.ref) && !lightStage.has(follow.ref) &&
+          !pinBound.has(follow.ref) &&
+          (!pinBound.has(nextComp.ref) || placedMap.has(pinBound.get(nextComp.ref)!.ref)) &&
+          !proximity.some((p) => [p.ref, p.nearRef].some((r) => r === nextComp.ref || r === follow.ref))) {
+        const lead = findBestPlacement(nextComp);
+        if (lead) {
+          placedMap.set(nextComp.ref, lead);
+          const tail = findBestPlacement(follow);
+          placedMap.delete(nextComp.ref);
+          const a = lead.pads.find((p) => p.padNumber === pair?.pin);
+          const b = tail?.pads.find((p) => p.padNumber === pair?.peerPin);
+          if (tail && a && b && Math.hypot(a.x - b.x, a.y - b.y) <= gap + 120 &&
+              satisfiesKnownProximity([lead, tail])) {
+            placedMap.set(nextComp.ref, { ...lead, rigid: true });
+            placedMap.set(follow.ref, { ...tail, rigid: true });
+            remaining.splice(remaining.indexOf(follow), 1);
+            continue;
+          }
+        }
+      }
       const placed = findBestPlacement(nextComp);
       if (!placed) {
         allFit = false;
@@ -1583,10 +2171,10 @@ export function autoPlacePcb(
     }
 
     // 局部精调轮：在全板器件均就位后，重新评估非板边器件是否能进一步缩短与全部邻居的加权焊盘距离
-    // （输入/输出接口始终锚定在左/右板边，绝不被内部引力拉离板边）
+    // 接口和已成组锁定的器件保留原落点。
     for (const comp of unplacedAll) {
       const current = placedMap.get(comp.ref);
-      if (!current || current.locked) continue;
+      if (!current || current.locked || current.rigid) continue;
       const role = roleByRef.get(comp.ref) ?? "other";
       if (role === "input_conn" || role === "output_conn") continue;
       const target = computeIdealTarget(comp, comp.ref);
@@ -1602,7 +2190,7 @@ export function autoPlacePcb(
 
     // 成对交换 + 4 角度协同精调：解决贪心顺序下早期阻容占掉关键近邻黄金槽位导致的跨板长线问题
     const corridors = [...placedMap.values()].flatMap((st) => {
-      const mouth = connectorMouth(st.comp);
+      const mouth = mouths.get(st.comp.ref);
       if (st.layer !== "top" || mouth === undefined) return [];
       const corridor = connectorMouthCorridor(mouth, st.angle, st.rect,
         { minX: boardMinX, minY: boardMinY, maxX: boardMaxX, maxY: boardMaxY });
@@ -1610,7 +2198,8 @@ export function autoPlacePcb(
     });
     const swappable = unplacedAll.filter((c) => {
       const st = placedMap.get(c.ref);
-      if (!st || st.locked || connectorMouth(c) !== undefined) return false;
+      if (!st || st.locked || st.rigid || mouths.has(c.ref)) return false;
+      if (pinBound.has(c.ref) || macroPairs.has(c.ref)) return false;
       const r = roleByRef.get(c.ref) ?? "other";
       return r !== "input_conn" && r !== "output_conn" && r !== "main_ic" && !lightStage.has(c.ref);
     });
@@ -1648,7 +2237,7 @@ export function autoPlacePcb(
           const target = computeIdealTarget(comp, comp.ref);
           for (const ang of [0, 90, 180, 270]) {
             const st = buildStateAt(comp, xMil, yMil, ang);
-            if (!rectInsideUsable(st.rect, usableMinX, usableMinY, usableMaxX, usableMaxY)) continue;
+            if (blocksBus(st.rect) || !clearsCorners(st.rect) || !rectInsideUsable(st.rect, usableMinX, usableMinY, usableMaxX, usableMaxY)) continue;
             if (others.some((or) => rectsOverlapWithGap(st.rect, or, gap))) continue;
             if (corridors.some((c) => rectsOverlapWithGap(st.rect, c, 0))) continue;
             const sc = scoreCandidate(comp, st.pads, st.rect, st, ang, target, comp.ref);
@@ -1697,7 +2286,8 @@ export function autoPlacePcb(
         const old = trials.findIndex((item) => item.selected);
         if (old >= 0) trials[old] = { ...trials[old]!, selected: false };
       }
-      trials?.push({ marginMil: margin, gapMil: gap, angleOffset, drcErrors: route.drcErrors, unroutedNets: route.unroutedNets, vias, lengthMil: length, selected });
+      trials?.push({ marginMil: margin, gapMil: gap, angleOffset, plannedPlaneNet: route.plannedPlaneNet,
+        drcErrors: route.drcErrors, unroutedNets: route.unroutedNets, vias, lengthMil: length, selected });
       if (!selected) {
         if (trialCount >= 3) break;
         continue;
@@ -1714,6 +2304,7 @@ export function autoPlacePcb(
           xMil: st.xMil,
           yMil: st.yMil,
           ...(st.angle !== 0 ? { angle: st.angle } : {}),
+          ...(st.locked && accesses.has(c.ref) ? { locked: true } : {}),
           layer: st.layer
         };
       })

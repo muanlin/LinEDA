@@ -117,6 +117,35 @@ function parseUuidFromJsonField(record: unknown, field: string): string | undefi
   return undefined;
 }
 
+export function deviceAttributes(
+  comp: V3MaterializedRecord,
+  attrIndex: ReadonlyMap<string, ReadonlyMap<string, V3MaterializedRecord>>,
+  embeddedDocsByUuid: ReadonlyMap<string, V3DocumentBlock>
+): Readonly<Record<string, unknown>> | undefined {
+  const uuid = nonEmptyString(getAttrString(attrIndex, comp.id, "Device")) ??
+    parseUuidFromJsonField(comp.body["attrs"], "DeviceName");
+  const attrs = uuid ? embeddedDocsByUuid.get(uuid)?.activeRecords.get("META")?.body["attributes"] : undefined;
+  return isPlainRecord(attrs) ? attrs : undefined;
+}
+
+// 原生实例上的 null 表示继承 DEVICE 属性。只解析单字段绑定，不执行表达式。
+export function componentDisplayName(
+  name: string | undefined, value: string | undefined, attrs: Readonly<Record<string, unknown>> | undefined
+): string | undefined {
+  const template = nonEmptyString(name) ?? nonEmptyString(attrs?.["Name"]);
+  const key = template?.match(/^=\{([^{}]+)\}$/)?.[1];
+  if (!key) return template ?? nonEmptyString(value) ?? nonEmptyString(attrs?.["Value"]);
+  return (key === "Value" ? nonEmptyString(value) : undefined) ?? nonEmptyString(attrs?.[key]);
+}
+
+export function shouldInheritValue(
+  name: string, value: string | undefined, attrs: Readonly<Record<string, unknown>> | undefined
+): boolean {
+  const nominal = nonEmptyString(attrs?.["Value"]);
+  return !!nominal && attrs?.["Name"] === "={Value}" && !!name && name === attrs["Manufacturer Part"] &&
+    !!nonEmptyString(attrs["Supplier Part"]) && (!value || value === nominal);
+}
+
 function resolveComponentLinkedDocUuid(
   comp: V3MaterializedRecord,
   attrIndex: ReadonlyMap<string, ReadonlyMap<string, V3MaterializedRecord>>,
@@ -131,14 +160,7 @@ function resolveComponentLinkedDocUuid(
 
   // 嘉立创EDA V3 格式中，部分官方库器件（如 AO3401A_P / C15127）在 COMPONENT 上仅挂 Device UUID，
   // 其 Symbol/Footprint UUID 继承自嵌入式 DEVICE 文档的 META.attributes。
-  const deviceUuid =
-    nonEmptyString(getAttrString(attrIndex, comp.id, "Device")) ??
-    parseUuidFromJsonField(comp.body["attrs"], "DeviceName");
-  if (deviceUuid === undefined) return "";
-
-  const deviceDoc = embeddedDocsByUuid.get(deviceUuid);
-  const metaBody = deviceDoc?.activeRecords.get("META")?.body;
-  const metaAttrs = isPlainRecord(metaBody?.["attributes"]) ? metaBody["attributes"] : undefined;
+  const metaAttrs = deviceAttributes(comp, attrIndex, embeddedDocsByUuid);
   if (!metaAttrs) return "";
 
   return nonEmptyString(metaAttrs[attrKey]) ?? parseUuidFromJsonField(metaAttrs, jsonKey) ?? "";

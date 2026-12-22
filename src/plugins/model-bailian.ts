@@ -455,6 +455,7 @@ const CORE_LAZY_TOOLS = new Set<string>([
   "read_file",
   "list_files",
   "eda_workflow_stage",
+  "eda_design_workflow",
   "eda_design_rules",
   "eda_decision_log",
   "eda_research",
@@ -523,7 +524,11 @@ function parseUsage(raw: unknown): ModelUsage | undefined {
     typeof completionTokens === "number" &&
     typeof totalTokens === "number"
   ) {
-    return { promptTokens, completionTokens, totalTokens };
+    const details = raw["prompt_tokens_details"];
+    const hit = (isRecord(details) ? details["cached_tokens"] : undefined) ?? raw["prompt_cache_hit_tokens"];
+    return { promptTokens, completionTokens, totalTokens,
+      ...(typeof hit === "number" && Number.isSafeInteger(hit) && hit >= 0 && hit <= promptTokens
+        ? { cachedPromptTokens: hit } : {}) };
   }
   return undefined;
 }
@@ -788,16 +793,16 @@ export class BailianModelProvider implements ModelProvider {
     if (!this.options.enableThinking && this.options.temperature !== undefined) {
       payload["temperature"] = this.options.temperature;
     }
-    if (this.options.enableThinking && this.options.reasoningEffort &&
-        !(this.options.reasoningEffort === "low" && this.options.model === "deepseek-v4-pro")) {
-      payload["reasoning_effort"] = this.options.reasoningEffort;
+    const effort = request.reasoningEffort ?? this.options.reasoningEffort;
+    if (this.options.enableThinking && effort && !(effort === "low" && this.options.model === "deepseek-v4-pro")) {
+      payload["reasoning_effort"] = effort;
     }
     const wrapUp = routeStopped(request.messages);
-    if (!wrapUp && this.options.webSearch === "bailian") {
+    if (!request.restrictTools && !wrapUp && this.options.webSearch === "bailian") {
       payload["enable_search"] = true;
     }
     const functionTools = wrapUp ? [] : serializeTools(toolsForRequest(request, this.options.compactTools === true));
-    if (!wrapUp && this.options.webSearch === "deepseek") {
+    if (!request.restrictTools && !wrapUp && this.options.webSearch === "deepseek") {
       payload["tools"] = [{ type: "deepseek_web_search" }, { type: "deepseek_read_url" }, ...functionTools];
     } else if (functionTools.length > 0) {
       payload["tools"] = functionTools;

@@ -37,13 +37,14 @@ function near(a: Point, b: Point): boolean {
 function annotateEndpoint(
   point: Point,
   net: string,
-  board: Eprj3PcbGeometry
+  board: Eprj3PcbGeometry,
+  requireNet: boolean
 ): RatlineEndpointAnnotation {
   for (const component of board.components) {
     for (const pad of component.pads) {
-      if (pad.netName !== undefined && pad.netName !== net) continue;
+      if ((requireNet || pad.netName !== undefined) && pad.netName !== net) continue;
       if (!near(point, pad.pcbAt)) continue;
-      const throughHole = pad.holeDiameter !== undefined && pad.holeDiameter > 0;
+      const throughHole = Boolean(pad.holeDiameter) || pad.layerId === 11 || pad.layerId === 12;
       return {
         kind: "pad",
         label: `${component.designator}.${pad.number}`,
@@ -69,7 +70,8 @@ function annotateEndpoint(
 
 export function annotateRatlines(
   items: readonly Readonly<Record<string, unknown>>[],
-  board: Eprj3PcbGeometry | undefined
+  board: Eprj3PcbGeometry | undefined,
+  requireNet = false
 ): readonly AnnotatedRatline[] {
   if (!board) return [];
   const out: AnnotatedRatline[] = [];
@@ -92,8 +94,8 @@ export function annotateRatlines(
     ) {
       continue;
     }
-    const from = annotateEndpoint(start as Point, net, board);
-    const to = annotateEndpoint(end as Point, net, board);
+    const from = annotateEndpoint(start as Point, net, board, requireNet);
+    const to = annotateEndpoint(end as Point, net, board, requireNet);
     const startEnd = { x: start.x, y: start.y };
     const endEnd = { x: end.x, y: end.y };
     const shared = from.layerIds.filter((layer) => to.layerIds.includes(layer));

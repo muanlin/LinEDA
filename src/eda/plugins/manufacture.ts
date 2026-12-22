@@ -39,6 +39,7 @@ import { edaToolOutput, withEdaOutcome } from "../shared/outcome.ts";
 
 export interface EdaManufacturePluginConfig {
   readonly rootDir: string;
+  readonly enableClientDfm?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -72,7 +73,11 @@ function validateConfig(raw: unknown): EdaManufacturePluginConfig {
   if (rootDirRaw !== undefined && typeof rootDirRaw !== "string") {
     throw new Error("eda-manufacture.rootDir 必须是字符串");
   }
+  if (raw["enableClientDfm"] !== undefined && typeof raw["enableClientDfm"] !== "boolean") {
+    throw new Error("enableClientDfm 必须是布尔值");
+  }
   return {
+    enableClientDfm: raw["enableClientDfm"] === true,
     rootDir: resolve(rootDirRaw && rootDirRaw.trim() !== "" ? rootDirRaw : defaultRoot)
   };
 }
@@ -269,22 +274,22 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
         tools.register({
           name: "eda_client_drc",
           description:
-            "通过嘉立创EDA专业版无头会话运行客户端原生原理图 DRC（sch_Drc.check）、PCB 详细 DRC（pcb_Drc.checkDetailed）及嘉立创 DFM 可制造性检查（pcb_Dfm.checkDfm，只读）。nativeDistance、nativeClearance 是客户端原始值，禁止直接标为 mm 或 mil；用真实焊盘几何和规则核对。",
+            "只读检查原理图或 PCB 的客户端 DRC。nativeDistance、nativeClearance 是客户端原始值，禁止直接标为 mm 或 mil；用真实焊盘几何和规则核对。",
           parameters: {
             type: "object",
             properties: {
               projectDir: { type: "string", description: "工作区内的 .eprj3 工程目录相对路径" },
               doc: {
                 type: "string",
-                enum: ["sch", "pcb", "dfm", "all"],
-                description:
-                  "检查范围：sch=原理图 DRC（默认，向后兼容），pcb=客户端真实 PCB 详细 DRC，dfm=嘉立创 DFM 产线规则检查，all=同时执行 sch+pcb+dfm"
+                enum: config.enableClientDfm ? ["sch", "pcb", "dfm", "all"] : ["sch", "pcb", "all"],
+                description: "sch=原理图（默认），pcb=PCB，all=原理图和 PCB" +
+                  (config.enableClientDfm ? "。仅用户明确要求制造检查时选 dfm。" : "")
               },
-              dfmRules: {
+              ...(config.enableClientDfm ? { dfmRules: {
                 type: "array",
                 items: { type: "string" },
-                description: "可选：仅在 doc='dfm' 或 'all' 时指定要运行的 DFM 规则名列表；省略则运行全部可用规则"
-              }
+                description: "可选：仅在 doc='dfm' 时指定要运行的 DFM 规则名列表；省略则运行全部可用规则"
+              } } : {})
             },
             required: ["projectDir"],
             additionalProperties: false
@@ -326,6 +331,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               return JSON.stringify(note ? { ...compact, note } : compact);
             }
             if (doc === "dfm") {
+              if (!config.enableClientDfm) throw new Error("客户端 DFM 未启用，请勿重试。");
               if (!mfg.runClientDfm) throw new Error("当前服务未启用 runClientDfm");
               return JSON.stringify(
                 await mfg.runClientDfm(projectDir, dfmRules ? { rules: dfmRules } : undefined)
@@ -333,18 +339,14 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
             }
             const sch = await mfg.runClientSchDrc(projectDir);
             const pcb = mfg.runClientPcbDrc ? await mfg.runClientPcbDrc(projectDir) : undefined;
-            const dfm = mfg.runClientDfm
-              ? await mfg.runClientDfm(projectDir, dfmRules ? { rules: dfmRules } : undefined)
-              : undefined;
             const note = drcDiagnosticNote(pcb);
             return JSON.stringify({
-              ok: sch.ok && pcb?.ok === true && dfm?.available === true && dfm.ok,
+              ok: sch.ok && pcb?.ok === true,
               drcPassed: sch.ok && pcb?.ok === true,
-              ...(!dfm?.available ? { incomplete: "DFM 不可用，不能确认制造检查通过。分别报告原理图、PCB 与 DFM 结果。" } : {}),
               ...(note ? { note } : {}),
               sch: compactClientDrc(sch),
               ...(pcb ? { pcb: compactClientDrc(pcb) } : {}),
-              ...(dfm ? { dfm } : {})
+              dfmStatus: "not_requested"
             });
           }
         }),
@@ -901,7 +903,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               nextStep: res.nextStep ?? (!save ? "试布不作为已保存工程。" : res.saved || res.ok
                 ? "查询 eda_pcb_ratlines，并核对网表、铺铜和客户端 DRC。"
                 : "停止写入，核对客户端状态和缺失网络，不要切换引擎重发。"),
-              ...(res.stalled ? { code: "convergence-stop" } : {})
+              ...(res.stalled ? { code: "repair-required" } : {})
             }));
           }
         })),
@@ -1283,7 +1285,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               operations: {
                 type: "array",
                 description:
-                  "execute 时必填。add_polyline: net,layerId(1=顶层,2=底层),widthMil,points:[{x,y},...]（2–4 脚信号网推荐手画折线）；route_net: net,widthMil,minWidthMil?（≥5 脚高扇出电源网如 VBUS/VDD555 或拥挤难绕单网推荐使用，基于现有铜线避让生成单网 0 冲突走线并保持其余网络不变，避免在思考中手算几十段坐标耗尽 Token）；add_track: net,layerId,startX,startY,endX,endY,widthMil；add_via: net,xMil,yMil,holeMil,diameterMil；delete_net_routing: nets:[...] 或 net:'...'（拆指定网络全部走线与过孔，保留其余网络）；delete_track: ids:[...]；delete_via: ids:[...]；move_component: ref,xMil?,yMil?,angle?,layer?；move_silkscreen: ref,xMil,yMil,angle?（平移器件顶层位号丝印消除 D018 压过孔/焊盘）；clear_routing 无其他字段。所有坐标以 mil 为单位。",
+                  "execute 时必填。add_polyline: net,layerId(1=顶层,2=底层),widthMil,points:[{x,y},...]（2–4 脚信号网推荐手画折线）；route_net: net,widthMil,minWidthMil?（按全部焊盘布整网，不计铜皮连通。已有铺铜的残余飞线请用 eda_pcb_ratlines 的 planRepair 候选）；add_track: net,layerId,startX,startY,endX,endY,widthMil；add_via: net,xMil,yMil,holeMil,diameterMil；delete_net_routing: nets:[...] 或 net:'...'（拆指定网络全部走线与过孔，保留其余网络）；delete_track: ids:[...]；delete_via: ids:[...]；move_component: ref,xMil?,yMil?,angle?,layer?；move_silkscreen: ref,xMil,yMil,angle?（平移器件顶层位号丝印消除 D018 压过孔/焊盘）；clear_routing 无其他字段。所有坐标以 mil 为单位。",
                 items: {
                   type: "object",
                   properties: {
@@ -1347,7 +1349,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
                   : res.rolledBack && res.rollbackConfirmed && res.diskConfirmed
                     ? "事务已恢复至写入前，不要 undo。按 errors 核对操作和参数；若客户端报内部异常，先只读核对对应图元，不要仅换事务名或重复删除。"
                     : res.committed && res.saved
-                      ? "其余操作已提交并保存，只有 errors 中列出的走线未能写入。调用 eda_pcb_ratlines 重新获取飞线，用 planRepair=true 对单网试算合法路径；同一条飞线两次未成功则停止并在交付报告中列出。"
+                      ? "其余操作已提交并保存，只有 errors 中列出的走线未能写入。调用 eda_pcb_ratlines 重新获取飞线，用 planRepair=true 对单网试算合法路径；同一条飞线两次未成功则切换修复方案或先处理其他网络，最终复核所有飞线。"
                       : "画布或磁盘状态未确认；隔离会话已关闭。先用 eda_geometry_query(detail='routing') 核对实际几何后再补缺段。"
             }));
           }

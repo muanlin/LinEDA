@@ -39,7 +39,7 @@ export const EDA_READ_ONLY_TOOLS: readonly string[] = [
 
 /** EDA 写入工具名单（与 configs/eda-*.yaml 的 additionalBuildTools 保持一致） */
 export const EDA_BUILD_TOOLS: readonly string[] = [
-  "eda_project_build", "eda_project_copy", "eda_project_retry_publish",
+  "eda_design_workflow", "eda_project_build", "eda_project_copy", "eda_project_retry_publish",
   "eda_cli_open_preview", "eda_cli_invoke", "eda_cli_mode", "eda_cli_server",
   "eda_sch_replace_component", "eda_sch_auto_layout",
   "eda_pcb_stackup", "eda_pcb_rules", "eda_pcb_auto_layout", "eda_pcb_fanout", "eda_pcb_pour",

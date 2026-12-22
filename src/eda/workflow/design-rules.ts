@@ -22,7 +22,7 @@ const EDA_DESIGN_DEFAULTS: readonly { readonly key: string; readonly value: stri
   { key: "usb_c.sink", value: "CC1/CC2 各 5.1 kΩ 下拉，VBUS 入口加 ESD/TVS" },
   { key: "ref.naming", value: "位号统一使用简短标准 IPC 流水号（R1..Rn、C1..Cn、U1..Un、Q1..Qn、LED1..LEDn、J1..Jn、SW1），禁止使用 R_prog、C_dec1 等带下划线的长变量名，避免 PCB 丝印超长遮挡" },
   { key: "board.proportions", value: "未指定板框尺寸时，按「左供电/通信接口 → 中电源与主控 → 右主功能展示/输出」三段式留足布局余量，优先采用约 1.6:1–2:1 横向卡片比例（如 60×36 mm 至 85×42 mm），避免把 25+ 器件挤进 40×30 mm 小方块导致接插件遮蔽核心功能" },
-  { key: "connector.placement", value: "连接器贴板边、插口朝外；同类供电入口（如 USB-C 与锂电池座）默认同侧垂直对齐在左板边统一进电（直接交由 pcb.autoPlace 自动贴左板边，禁止无机械依据填写 edgeAccess 把输入口与电池座拆散到上下对角板边）" },
+  { key: "connector.placement", value: "连接器贴板边、插口朝外；多接口板默认 USB-C 靠左、电池座或电源端子靠下、开关靠上，显式机械约束优先，未知插口朝向须核对机械图" },
   { key: "pcb.hero_function", value: "识别电路板面向用户的核心主功能器件（如主发光 LED/灯阵、显示屏、传感器、按键/旋钮或主输出端口）：主功能为灯光/状态视觉展示且用户未限定单灯时，优先设计 4–8 颗对称多灯阵列（每颗串联独立限流电阻）置于板面右半区或中心独立视觉区并留足净空；电源/充电等辅助状态指示灯贴近对应管理芯片与接口，与主功能区明确区隔" }
 ];
 
@@ -59,7 +59,7 @@ export const SCHEMATIC_DESIGN_RULES: readonly string[] = [
 ];
 
 export const POWER_PCB_DESIGN_RULES: readonly string[] = [
-  "功能与板边分区：输入端子锚左板边、输出端子锚右板边、主控居中偏左，螺钉端子出线口朝板外、焊盘朝板内；",
+  "功能与板边分区：USB-C 靠左、电池座靠下、开关靠上、输出端子靠右、主控居中偏左，螺钉端子出线口朝板外、焊盘朝板内；",
   "Buck/Boost 热回路最小化：输入高频电容 Cin 紧贴 IC VIN/GND，功率电感紧贴 SW，BOOT 自举电容紧贴 BOOT/SW，同层宽短布线；",
   "SW 开关节点铜皮「够载流但不过大」（避免变成 EMI 辐射天线），FB 敏感采样线从输出电容后端凯尔文回引并远离 SW 与电感（>=40 mil）；",
   "载流线宽参考 IPC-2221（1oz 外层 ΔT≈10°C）：信号 8–10 mil、1A 电源 >=16–20 mil、2A 电源 >=28–36 mil、3A 电源 >=45–55 mil；",

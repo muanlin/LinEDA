@@ -38,7 +38,7 @@ import { newProjectOutputDir, projectOutputDir } from "../shared/project-output.
 import { extractProjectGeometry } from "./geometry.ts";
 import { applyEprj3Patch } from "./patcher.ts";
 import { loadEprj3Project, summarizeLoadedProject } from "./project-loader.ts";
-import { markOfflineDraft, saveDesignSnapshot } from "./project-metadata.ts";
+import { isOfflineDraft, markOfflineDraft, readDesignSnapshot, saveDesignSnapshot } from "./project-metadata.ts";
 import { copyEprj3Project, retryEprj3Publication } from "./project-write.ts";
 
 export interface Eprj3EngineServiceDeps {
@@ -75,7 +75,7 @@ export function createEprj3EngineService(
   workspaceRoot: string,
   deps?: Eprj3EngineServiceDeps
 ): Eprj3EngineService {
-  const pendingDesigns = new Map<string, DesignSpec>();
+  const pendingDesigns = new Map<string, { spec: DesignSpec; movable: string[] }>();
   const designSpecCache = new Map<string, DesignSpec>();
   const autoPlaced = new Map<string, string[]>();
   const cacheKeyFor = (projectDir: string): string =>
@@ -87,6 +87,15 @@ export function createEprj3EngineService(
     },
     getCachedDesignSpec(projectDir: string): DesignSpec | undefined {
       return designSpecCache.get(cacheKeyFor(projectDir));
+    },
+    async readUnroutedDesign(projectDir) {
+      const loaded = await loadEprj3Project(workspaceRoot, projectDir);
+      if (loaded.pcbs.length !== 1 || isOfflineDraft(loaded.projectDir)) return;
+      const snapshot = await readDesignSnapshot(workspaceRoot, loaded);
+      const placement = snapshot?.pcb?.autoPlace;
+      if (typeof placement !== "object" || !placement.trialRoute || !placement.trackRules?.length || !placement.routeClearanceMil) return;
+      const board = extractProjectGeometry(loaded).pcbs[0];
+      if (board && !board.tracks.length && !board.vias.length && !board.hasPours) return snapshot;
     },
 
     async inspectProject(projectDir: string): Promise<Eprj3ProjectSummary> {
@@ -168,12 +177,14 @@ export function createEprj3EngineService(
         return { ok: false, written: false, projectDir, plan };
       }
 
+      const placed = new Set(validated.pcb?.place.map((p) => p.ref));
+      const movable = options.overwrite ? [] : materialized.components.filter((c) => !placed.has(c.ref)).map((c) => c.ref);
       const inst = await instantiateDesignInClient({
         cli, library, workspaceRoot, spec: materialized, resolvedByRef,
         options: { ...options, projectDir, overwrite: options.projectDir !== undefined && options.overwrite === true }
       }).catch((error: unknown) => {
         if (error instanceof Error && "stageDir" in error && typeof error.stageDir === "string") {
-          pendingDesigns.set(cacheKeyFor(error.stageDir), materialized);
+          pendingDesigns.set(cacheKeyFor(error.stageDir), { spec: materialized, movable });
         }
         throw error;
       });
@@ -184,9 +195,7 @@ export function createEprj3EngineService(
       await saveDesignSnapshot(workspaceRoot, loaded, materialized).catch(() => {
         clientNotes.push("跨会话验证缓存未保存，重启后请为验证提供原 DesignSpec。");
       });
-      const placed = new Set(validated.pcb?.place.map((p) => p.ref));
-      autoPlaced.set(cacheKeyFor(loaded.projectDir), options.overwrite ? [] :
-        materialized.components.filter((c) => !placed.has(c.ref)).map((c) => c.ref));
+      autoPlaced.set(cacheKeyFor(loaded.projectDir), movable);
       return {
         ok: true,
         written: true,
@@ -201,13 +210,17 @@ export function createEprj3EngineService(
 
     async retryPublish(stageDir: string, asNew = false): Promise<Eprj3ProjectSummary> {
       const loaded = await retryEprj3Publication(workspaceRoot, stageDir, asNew);
-      const spec = pendingDesigns.get(cacheKeyFor(stageDir));
-      if (spec) {
-        designSpecCache.set(cacheKeyFor(loaded.projectDir), spec);
-        await saveDesignSnapshot(workspaceRoot, loaded, spec).catch(() => undefined);
-      } else designSpecCache.delete(cacheKeyFor(loaded.projectDir));
+      const pending = pendingDesigns.get(cacheKeyFor(stageDir));
+      const key = cacheKeyFor(loaded.projectDir);
+      if (pending) {
+        designSpecCache.set(key, pending.spec);
+        autoPlaced.set(key, pending.movable);
+        await saveDesignSnapshot(workspaceRoot, loaded, pending.spec).catch(() => undefined);
+      } else {
+        designSpecCache.delete(key);
+        autoPlaced.delete(key);
+      }
       pendingDesigns.delete(cacheKeyFor(stageDir));
-      autoPlaced.delete(cacheKeyFor(loaded.projectDir));
       return summarizeLoadedProject(loaded);
     },
 

@@ -18,7 +18,7 @@ const readOnlyTools = [
   "eda_workflow_stage", "eda_skill_guide", "eda_skill_check"
 ];
 const buildTools = [
-  "eda_project_build", "eda_project_copy", "eda_project_retry_publish", "eda_cli_open_preview", "eda_cli_invoke",
+  "eda_design_workflow", "eda_project_build", "eda_project_copy", "eda_project_retry_publish", "eda_cli_open_preview", "eda_cli_invoke",
   "eda_cli_mode", "eda_cli_server", "eda_sch_replace_component", "eda_sch_mark_nc", "eda_sch_auto_layout", "eda_sch_polish",
   "eda_pcb_import_changes", "eda_pcb_stackup", "eda_pcb_rules", "eda_pcb_auto_layout", "eda_pcb_fanout", "eda_pcb_pour",
   "eda_pcb_autoroute", "eda_route_design", "eda_pcb_transaction", "eda_pcb_optimize", "eda_pcb_import_exchange", "eda_export_mfg"
@@ -65,7 +65,7 @@ const loop = (maxSteps, maxToolCalls, budgetRunwaySteps, workspaceRules) => plug
   initialTools: [
     "update_plan", "question", "read_file", "eda_workflow_stage", "eda_design_rules", "eda_circuit_blocks",
     "eda_decision_log", "eda_research", "eda_lib_search", "eda_lib_resolve", "eda_design_plan",
-    "eda_project_build", "eda_project_inspect", "eda_route_design", "eda_verify_all"
+    "eda_design_workflow", "eda_project_build", "eda_project_inspect", "eda_route_design", "eda_verify_all"
   ],
   discoveryTool: "eda_tool_search",
   ...(budgetRunwaySteps === undefined ? {} : { budgetRunwaySteps }),

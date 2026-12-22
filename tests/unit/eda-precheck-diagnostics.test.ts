@@ -159,6 +159,51 @@ function makeEdgeAccessSpec(outwardAngle: number, opts?: {
 }
 
 describe("edgeAccess PRE009 精确报因", () => {
+  it("局部锁定的插口错误先于自动布局返回，避免错误插拔通道挤开器件后误报邻近约束", () => {
+    const spec = makeEdgeAccessSpec(270);
+    const report = planDesignSpec({ ...spec, components: [...spec.components, { ...spec.components[0]!, ref: "J2" }],
+      pcb: { ...spec.pcb, autoPlace: { trialRoute: true, routeClearanceMil: 8,
+        trackRules: [{ name: "signals", nets: ["N1", "N2"], minMil: 8, defaultMil: 10 }],
+        proximity: [{ ref: "J2", nearRef: "J1", maxDistanceMil: 1 }] } }
+    });
+    assert.equal(report.ok, false);
+    assert.deepEqual(report.errors.map((e) => [e.code, e.ref, e.fieldPath]), [["PRE009", "J1", "pcb.edgeAccess"]]);
+    assert.equal(report.placementTrials, undefined);
+    assert.deepEqual(report.resolvedPads, {});
+  });
+
+  it("封装局部口面不能误填板坐标，正常轴向外伸仍允许", () => {
+    const spec = makeEdgeAccessSpec(90);
+    const part = { ...spec.components[0]!, footprintBBox: { minX: -100, minY: -40, maxX: 100, maxY: 80 } };
+    const check = (mouthXMil: number, mouthYMil: number) => runPrewriteConnectivityGate({
+      ...spec, components: [part], pcb: { ...spec.pcb!,
+        edgeAccess: [{ ...spec.pcb!.edgeAccess![0]!, mouthXMil, mouthYMil }] }
+    }).errors.filter((e) => e.code === "PRE009");
+    assert.equal(check(0, 95).length, 0);
+    assert.match(check(0, 780)[0]!.message, /误填板坐标/);
+    assert.match(check(250, 80)[0]!.message, /封装原点/);
+  });
+
+  it("USB616FC 上板边的插口须旋转 180°，不能将焊脚排当作插口", () => {
+    const spec = makeEdgeAccessSpec(90);
+    const part = { ...spec.components[0]!, lcsc: "C55064168", footprint: "USB-TYPE-C-SMD_TYPE-C-16P-USB616FC",
+      footprintBBox: { minX: -231.0975, minY: -207.255, maxX: 231.0975, maxY: 112.688 },
+      customPads: [...Array.from({ length: 12 }, (_, i) => ({
+        number: "A" + (i + 1), x: (i - 5.5) * 20, y: 90.05, width: 10, height: 45
+      })), ...[13, 14, 15, 16].map((n) => ({
+        number: String(n), x: n % 2 ? -201.57 : 201.57, y: n < 15 ? 67.43 : -90.05, width: 59, height: 59
+      }))] };
+    const check = (angle: number, yMil: number, outwardAngle: number, mouthXMil: number, mouthYMil: number) =>
+      runPrewriteConnectivityGate({ ...spec, board: { widthMm: 55, heightMm: 35 }, components: [part], pcb: {
+        place: [{ ref: "J1", locked: true, xMil: 700, yMil, angle }],
+        edgeAccess: [{ ref: "J1", edge: "top", maxInsetMil: 20, outwardAngle, mouthXMil, mouthYMil }]
+      } }).errors.filter((e) => e.code === "PRE009");
+    const original = check(0, 1250, 90, 700, 1363);
+    assert.ok(original.some((e) => /1400, 2613.*误填板坐标.*270°.*180°/.test(e.message)));
+    assert.ok(check(0, 1250, 90, 0, 112).some((e) => /焊脚排/.test(e.message)));
+    assert.deepEqual(check(180, 1165, 270, 0, -202.255), []);
+  });
+
   it("PH-2P 卧贴未声明 edgeAccess 仍须拦截移到对侧后未旋转的插口", () => {
     const spec = makeEdgeAccessSpec(90);
     const part = { ...spec.components[0]!, lcsc: "C47647", footprint: "CONN-SMD_2P-P2.00_PH2.0-SPWB",

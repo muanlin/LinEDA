@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import test from "node:test";
@@ -32,7 +32,8 @@ import { evaluateRepairConvergence } from "../../src/eda/workflow/orchestrator.t
 import { createDecisionLedger } from "../../src/eda/workflow/decision-ledger.ts";
 import { formatDesignRules } from "../../src/eda/workflow/design-rules.ts";
 import { trackRepeatedSignature } from "../../src/eda/shared/convergence.ts";
-import { clearOfflineDraftMark } from "../../src/eda/eprj3/project-metadata.ts";
+import { clearOfflineDraftMark, saveDesignSnapshot } from "../../src/eda/eprj3/project-metadata.ts";
+import { loadEprj3Project } from "../../src/eda/eprj3/project-loader.ts";
 import type { CliExecOutput, CliProcessRunner } from "../../src/eda/cli/locator.ts";
 
 // 1x1 透明 PNG 的 Base64 数据，用于离线验证多模态 PNG 截图落盘与 ToolArtifact 透传
@@ -288,6 +289,47 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
       // 真机护栏语义（客户端拒绝打开离线草稿）由 eda-publish-resilience 测试覆盖
       await clearOfflineDraftMark(join(workDir, "demo"));
 
+      // 模拟重新打开的工程，内存中没有 DesignSpec，显式给线宽也不能跳过逐脚比对。
+      await cp(join(workDir, "demo"), join(workDir, "reopened"), { recursive: true });
+      const reopened = runtime.getService(Eprj3EngineServiceKey);
+      assert.equal(reopened.getCachedDesignSpec?.("reopened"), undefined);
+      const planned: DesignSpec = { ...SIMPLE_SPEC, pcb: { place: SIMPLE_SPEC.pcb!.place,
+        autoPlace: { trialRoute: true, routeClearanceMil: 8,
+          trackRules: [{ name: "signal", nets: ["SIG", "GND"], minMil: 8, defaultMil: 10 }] } } };
+      await saveDesignSnapshot(workDir, await loadEprj3Project(workDir, "reopened"), planned);
+      assert.equal(await reopened.readUnroutedDesign?.("reopened"), undefined, "已有铜线时不恢复首次布线");
+      const fresh = await reopened.buildDesign({ ...SIMPLE_SPEC, pcb: { place: planned.pcb!.place } },
+        { projectDir: "empty", mode: "offline" });
+      assert.ok(fresh.written);
+      await cp(fresh.projectDir, join(workDir, "restart"), { recursive: true });
+      const loaded = await loadEprj3Project(workDir, "restart");
+      await saveDesignSnapshot(workDir, loaded, planned);
+      assert.equal(await reopened.readUnroutedDesign?.("restart"), undefined, "离线草稿不能复用客户端布线规则");
+      await clearOfflineDraftMark(loaded.projectDir);
+      assert.deepEqual((await reopened.readUnroutedDesign?.("restart"))?.pcb?.autoPlace, planned.pcb?.autoPlace);
+      assert.equal(reopened.getCachedDesignSpec?.("restart"), undefined);
+      assert.equal(reopened.getAutoPlacedRefs?.("restart"), undefined);
+      const weaker = await executor.execute({ id: "p5-restart-lower", name: "eda_route_design",
+        rawArguments: JSON.stringify({ projectDir: "restart", clearanceMil: 6 }) });
+      assert.match(weaker.output, /低于预检规格/);
+      await saveDesignSnapshot(workDir, loaded, { ...planned,
+        intent: [{ kind: "led_current_limit", description: "无 LED", refs: ["R1", "R2"] }] });
+      const intent = await executor.execute({ id: "p5-restart-intent", name: "eda_route_design",
+        rawArguments: JSON.stringify({ projectDir: "restart" }) });
+      assert.match(intent.output, /I003/);
+      assert.equal((await reopened.queryGeometry("restart")).pcbs[0]?.tracks.length, 0);
+      const pcbFile = join(workDir, "reopened", (await reopened.queryGeometry("reopened")).pcbs[0]!.relPath);
+      const changed = (await readFile(pcbFile, "utf8")).replaceAll('"SIG"', '"SPLIT"');
+      await writeFile(pcbFile, changed);
+      const rejected = await executor.execute({
+        id: "p5-reopened-route", name: "eda_route_design",
+        rawArguments: JSON.stringify({ projectDir: "reopened", trackRules: [
+          { name: "signal", nets: ["SPLIT"], minMil: 6, defaultMil: 10 }
+        ] })
+      });
+      assert.match(rejected.output, /N002/);
+      assert.equal(await readFile(pcbFile, "utf8"), changed);
+
       // 截图工具应产出真实 PNG 文件、透传 image ToolArtifact 并派发 eda:render:captured
       const shotRes = await executor.execute({
         id: "p5-shot",
@@ -364,6 +406,20 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
       assert.match(reportRes.output, /本次请求的原生产物齐全/);
       assert.match(reportRes.output, /投产状态.*阻塞/);
       assert.match(reportRes.output, /客户端 DFM/);
+
+      const manufacture = runtime.getService(EdaManufactureServiceKey);
+      const previousDrc = manufacture.runClientPcbDrc!;
+      try {
+        manufacture.runClientPcbDrc = async () => ({
+          ok: true, status: "unavailable", errorCount: 0, warningCount: 0, violations: []
+        });
+        const report = await runtime.getService(EdaWorkflowServiceKey).generateDeliveryReport("demo", { runClientChecks: true });
+        assert.ok(report.pendingChecks?.some(item => item.includes("客户端 PCB DRC 未取得有效结果")));
+        assert.ok(!report.verifiedInClient.some(item => item.includes("客户端 PCB DRC")));
+        assert.equal(report.ok, false);
+      } finally {
+        manufacture.runClientPcbDrc = previousDrc;
+      }
 
       await writeFile(join(workDir, "mfg-out", "gerber.zip"), "changed after export");
       const staleReport = await executor.execute({
