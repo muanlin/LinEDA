@@ -88,6 +88,13 @@ function normalizePathForCompare(p: string): string {
   return process.platform === "win32" ? norm.toLowerCase() : norm;
 }
 
+const TRANSIENT_RENDER_CRASH_RE =
+  /session render died|session render is gone|render-process-gone|command-space-missing|GPU process launch failed|Network service crashed|renderer.*crashed/i;
+
+function isTransientRenderCrash(message: string | undefined): boolean {
+  return Boolean(message && TRANSIENT_RENDER_CRASH_RE.test(message));
+}
+
 function parseRemoteSessions(raw: unknown): readonly JlcCliRemoteSession[] {
   const list = Array.isArray(raw)
     ? raw
@@ -115,12 +122,14 @@ function parseRemoteSessions(raw: unknown): readonly JlcCliRemoteSession[] {
           : undefined;
     const title = typeof item["title"] === "string" ? item["title"] : undefined;
     const headless = typeof item["headless"] === "boolean" ? item["headless"] : undefined;
+    const status = typeof item["status"] === "string" ? item["status"] : undefined;
     out.push({
       sessionId: sid.trim(),
       origin,
       ...(projectPath ? { projectPath } : {}),
       ...(title ? { title } : {}),
-      ...(headless !== undefined ? { headless } : {})
+      ...(headless !== undefined ? { headless } : {}),
+      ...(status ? { status } : {})
     });
   }
   return out;
@@ -432,24 +441,38 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
       const useVisible = openOpts?.visible === true && projectDir !== undefined && projectDir.trim() !== "";
       const opening = (async () => {
         const { bin } = await ensureReadyCli();
-        const args: string[] = useVisible ? ["open"] : ["open", "--headless", "true"];
         let resolvedProjectDir: string | undefined;
         if (projectDir !== undefined && projectDir.trim() !== "") {
           resolvedProjectDir = await resolveEprj3FilePath(options.workspaceRoot, projectDir);
           assertNotOfflineDraft(dirname(resolvedProjectDir));
-          args.push("--path", resolvedProjectDir);
         }
-        const out = await execCli(bin, args, { timeoutMs: 60_000 });
-        const env = parseCliJsonEnvelope(out.stdout);
-        if (!env || !env.ok || !isRecord(env.value) || typeof env.value["sessionId"] !== "string") {
-          throw new Error(
-            `${useVisible ? "打开可见构建观战窗口" : "打开无头会话"}失败: ${env?.error?.message ?? out.errorMessage ?? out.stderr ?? "缺少 sessionId"}`
-          );
+        const tryOpen = async (visible: boolean): Promise<{ ok: true; sessionId: string; headless: boolean } | { ok: false; errMsg: string }> => {
+          const args: string[] = visible ? ["open"] : ["open", "--headless", "true"];
+          if (resolvedProjectDir) args.push("--path", resolvedProjectDir);
+          const out = await execCli(bin, args, { timeoutMs: 60_000 });
+          const env = parseCliJsonEnvelope(out.stdout);
+          if (env && env.ok && isRecord(env.value) && typeof env.value["sessionId"] === "string") {
+            return { ok: true, sessionId: env.value["sessionId"], headless: !visible };
+          }
+          return { ok: false, errMsg: env?.error?.message ?? out.errorMessage ?? out.stderr ?? "缺少 sessionId" };
+        };
+
+        let opened = await tryOpen(useVisible);
+        if (!opened.ok && isTransientRenderCrash(opened.errMsg)) {
+          await service.cleanupOrphanHeadlessSessions?.().catch(() => 0);
+          await sleep(1_000);
+          opened = await tryOpen(useVisible);
+          if (!opened.ok && useVisible && isTransientRenderCrash(opened.errMsg)) {
+            opened = await tryOpen(false);
+          }
+        }
+        if (!opened.ok) {
+          throw new Error(`${useVisible ? "打开可见构建观战窗口" : "打开无头会话"}失败: ${opened.errMsg}`);
         }
         const info: JlcCliSessionInfo = {
-          sessionId: env.value["sessionId"],
+          sessionId: opened.sessionId,
           ...(resolvedProjectDir ? { projectDir: resolvedProjectDir } : {}),
-          headless: !useVisible,
+          headless: opened.headless,
           openedAt: Date.now()
         };
         activeSessions.set(info.sessionId, info);
@@ -474,10 +497,11 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
       const targetFileNorm = normalizePathForCompare(eprj3Abs);
       const targetDirNorm = normalizePathForCompare(dirname(eprj3Abs));
 
-      // 优先查找用户桌面已打开的同名可见工程窗口并直接附着（不重复弹窗、不销毁用户窗口）
+      // 优先查找用户桌面已打开且存活的同名可见工程窗口并直接附着（不重复弹窗、不销毁用户窗口，跳过已崩溃死会话）
       const remoteSessions = await service.listRemoteSessions();
       const matched = remoteSessions.find((s) => {
         if (s.headless === true || !s.projectPath) return false;
+        if (s.status !== undefined && s.status.toLowerCase() !== "alive") return false;
         const pNorm = normalizePathForCompare(s.projectPath);
         return pNorm === targetFileNorm || pNorm === targetDirNorm;
       });
@@ -497,16 +521,31 @@ export function createJlcCliService(options: JlcCliServiceOptions): JlcCliServic
         return info;
       }
 
-      // 若桌面尚未打开该工程，则以可见窗口打开（不传 --headless），并标记为 attachedVisible 供实时观战
-      const out = await execCli(bin, ["open", "--path", eprj3Abs], { timeoutMs: 60_000 });
-      const env = parseCliJsonEnvelope(out.stdout);
-      if (!env || !env.ok || !isRecord(env.value) || typeof env.value["sessionId"] !== "string") {
-        throw new Error(
-          `打开可见观战窗口失败: ${env?.error?.message ?? out.errorMessage ?? out.stderr ?? "缺少 sessionId"}`
-        );
+      // 若桌面尚未打开该工程，则以可见窗口打开（不传 --headless），并标记为 attachedVisible 供实时观战；
+      // 若桌面渲染进程瞬时崩溃/OOM（command-space-missing / GPU process launch failed），清理孤儿会话重试一次，仍失败则平滑降级为无头会话避免中断整板任务。
+      const tryVisibleOpen = async (): Promise<{ ok: true; sessionId: string } | { ok: false; errMsg: string }> => {
+        const out = await execCli(bin, ["open", "--path", eprj3Abs], { timeoutMs: 60_000 });
+        const env = parseCliJsonEnvelope(out.stdout);
+        if (env && env.ok && isRecord(env.value) && typeof env.value["sessionId"] === "string") {
+          return { ok: true, sessionId: env.value["sessionId"] };
+        }
+        return { ok: false, errMsg: env?.error?.message ?? out.errorMessage ?? out.stderr ?? "缺少 sessionId" };
+      };
+
+      let visibleRes = await tryVisibleOpen();
+      if (!visibleRes.ok && isTransientRenderCrash(visibleRes.errMsg)) {
+        await service.cleanupOrphanHeadlessSessions?.().catch(() => 0);
+        await sleep(1_200);
+        visibleRes = await tryVisibleOpen();
+        if (!visibleRes.ok && isTransientRenderCrash(visibleRes.errMsg)) {
+          return service.openHeadlessSession(projectDir);
+        }
+      }
+      if (!visibleRes.ok) {
+        throw new Error(`打开可见观战窗口失败: ${visibleRes.errMsg}`);
       }
       const info: JlcCliSessionInfo = {
-        sessionId: env.value["sessionId"],
+        sessionId: visibleRes.sessionId,
         projectDir: eprj3Abs,
         headless: false,
         attachedVisible: true,

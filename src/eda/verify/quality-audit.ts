@@ -12,6 +12,8 @@ import type {
   Eprj3PcbTrackGeometry
 } from "../contracts/eda.ts";
 import { roundCoord } from "../eprj3/units.ts";
+import { isGroundNet } from "../shared/net-semantics.ts";
+import { quantizedPointKey as pointKey, trackSegmentLength as trackLength } from "../shared/pcb-geometry.ts";
 
 export interface NetRoutingAudit {
   readonly net: string;
@@ -61,12 +63,6 @@ export interface EdaQualityAuditReport {
   readonly topTargets: readonly QualityAuditTarget[];
 }
 
-const GROUND_NET_RE = /^(?:A|D|P|E)?GND$|^VSS$|(^|_)GND(_|$)/i;
-
-function isGroundNet(net: string): boolean {
-  return GROUND_NET_RE.test(net.trim());
-}
-
 /** 计算一组二维焊盘点的曼哈顿最小生成树（MST）总长作为走线长度理论下界。 */
 function manhattanMstLength(points: readonly { readonly x: number; readonly y: number }[]): number {
   const n = points.length;
@@ -96,14 +92,6 @@ function manhattanMstLength(points: readonly { readonly x: number; readonly y: n
     }
   }
   return total;
-}
-
-function trackLength(t: Eprj3PcbTrackGeometry): number {
-  return Math.hypot(t.end.x - t.start.x, t.end.y - t.start.y);
-}
-
-function pointKey(x: number, y: number): string {
-  return `${Math.round(x * 10)},${Math.round(y * 10)}`;
 }
 
 function analyzePcbNets(pcb: Eprj3PcbGeometry): readonly NetRoutingAudit[] {

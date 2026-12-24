@@ -235,6 +235,57 @@ test("布局首轮给出封装方向，预检失败保留试布诊断，返工�
   assert.equal(f.calls.filter(c => c.name === "eda_project_build").length, 1);
 });
 
+test("布局可以修订板框，尺寸跨完整布局与增量返工保留，不改电路定稿", async () => {
+  const board = { ...design.design.board, cornerRadiusMm: 2, originXMil: -20 };
+  const f = fixture([{ ...design, design: { ...design.design, board } }, review, layout,
+    { patch: { board: { widthMm: 58, heightMm: 38 } }, decisions: ["调整板框"] },
+    { patch: { pcb: { place: [] }, board: { heightMm: 42 } }, decisions: ["增加高度"] },
+    { ...layout, pcb: { ...layout.pcb, autoPlace: { ...layout.pcb.autoPlace, compactBoard: true } } }, review]);
+  const execute = f.executor.execute.bind(f.executor);
+  let plans = 0;
+  f.executor.execute = async (call, signal) => {
+    const receipt = await execute(call, signal);
+    if (call.name !== "eda_design_plan" || ++plans === 1 || plans === 5) return receipt;
+    return { ...receipt, output: JSON.stringify({ ok: false, errors: [{ code: "PRE018", message: "调整 " + plans }] }) };
+  };
+  const saved = new Map<string, unknown>();
+  const result = await runDesignRoles({ brief: "尺寸可调", model: f.model, executor: f.executor, registry: { list: () => tools },
+    signal: new AbortController().signal, save: async (name, data) => { saved.set(name, structuredClone(data)); } });
+  assert.equal(result.ok, true);
+  const inputs = f.calls.filter(c => c.name === "eda_design_plan").map(c => JSON.parse(c.rawArguments).design);
+  const final = { ...board, widthMm: 58, heightMm: 42 };
+  assert.deepEqual(inputs.map(d => d.board), [board, board, { ...final, heightMm: 38 }, final, board]);
+  assert.equal(inputs.at(-1).pcb.autoPlace.compactBoard, true);
+  assert.deepEqual((saved.get("design-final.json") as typeof design).design.board, board);
+  assert.deepEqual((saved.get("layout-final.json") as { board: unknown }).board, board);
+  assert.match(f.requests[5]!.messages.at(-1)!.content, /"currentBoard":\{"widthMm":58,"heightMm":42/);
+  assert.match(f.requests[6]!.messages.at(-1)!.content, /"currentBoard":\{"widthMm":50,"heightMm":35/);
+});
+
+test("布局板框仅允许修改正数宽高，越权字段不得进入预检", async () => {
+  for (const changes of [{ board: { layers: 4 } }, { board: { widthMm: -3 } }, { nets: {} }, { board: { originXMil: 1 } }]) {
+    const f = fixture([design, review, { ...layout, ...changes }, { ...layout, board: { widthMm: 56 } }, review]);
+    assert.equal((await f.run()).ok, true);
+    const plans = f.calls.filter(c => c.name === "eda_design_plan");
+    assert.equal(plans.length, 2);
+    assert.deepEqual(JSON.parse(plans[1]!.rawArguments).design.board, { ...design.design.board, widthMm: 56 });
+  }
+});
+
+test("局部返工后审核读取当前同网填充与客户端复核结果，不把未填充层算作已铺铜", async () => {
+  const f = fixture([design, review, layout, { approved: false, issues: ["调整丝印"] },
+    { operations: [{ op: "move_silkscreen" }] }, review], {
+    eda_verify_all: { ok: true, findings: [{ severity: "warning", code: "D011", objects: ["GND"] }] }
+  });
+  const result = await runDesignRoles({ brief: "检查回读", model: f.model, executor: f.executor, registry: { list: () => tools },
+    signal: new AbortController().signal, readBoard: async () => ({ pours: [
+      { netName: "GND", layerId: 1, filled: true }, { netName: "GND", layerId: 2, filled: false }] }) });
+  assert.equal(result.ok, true);
+  const prompt = f.requests.at(-1)!.messages.at(-1)!.content;
+  assert.match(prompt, /"clientChecks":\{"ratlines":0,"drcErrors":0,"filledPours":\[\{"net":"GND","layerId":1\}\]\}/);
+  assert.match(prompt, /"code":"D011"/);
+});
+
 test("事务保存后仍复核约束，不能凭零飞线与零 DRC 越过线宽失败", async () => {
   const f = fixture([design, review, layout, { approved: false, issues: ["调整丝印"] },
     { operations: [{ op: "move_silkscreen" }] }, { blocked: "规则未满足" }]);

@@ -15,6 +15,28 @@ export function fitRoleContext(request: ModelRequest, model: ModelProvider) {
   const messages = [...request.messages];
   let size = estimate(request.tools ?? []) + messages.reduce((sum, m) => sum + estimate(m), 0);
   let compacted = false;
+  // 同一角色反复进行事务预检时，只保留最后一次完整实板回读，保留历史操作和诊断。
+  if (size >= trigger) {
+    let haveBoard = false;
+    for (let i = messages.length - 1; i >= 0 && size >= trigger; i--) {
+      const m = messages[i]!;
+      if (m.role !== "user") continue;
+      const start = m.content.lastIndexOf("\n{") + 1;
+      let task: unknown;
+      try { task = JSON.parse(m.content.slice(start)); } catch { continue; }
+      if (!task || typeof task !== "object") continue;
+      const previous = "previous" in task ? task.previous : undefined;
+      const key = previous && typeof previous === "object" && "board" in previous ? previous : undefined;
+      if (!key?.board && !("latestBoard" in task && task.latestBoard)) continue;
+      if (!haveBoard) { haveBoard = true; continue; }
+      if (key) delete (key as { board?: unknown }).board;
+      if ("latestBoard" in task) delete (task as { latestBoard?: unknown }).latestBoard;
+      const short = { ...m, content: m.content.slice(0, start) + JSON.stringify(task) };
+      size -= estimate(m) - estimate(short);
+      messages[i] = short;
+      compacted = true;
+    }
+  }
   // 决策补交、格式错误及局部事务都不能取代完整方案。
   const lastReply = size < trigger ? -1 : messages.findLastIndex(m => {
     if (m.role !== "assistant" || m.toolCalls?.length) return false;

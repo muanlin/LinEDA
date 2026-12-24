@@ -18,7 +18,9 @@
  * - `PRE023`：按原理图引脚与声明网表预检显式设计意图
  */
 
-import { boardCornerRadiusMil, boardEdgeGap } from "../shared/pcb-geometry.ts";
+import { boardCornerRadiusMil, boardEdgeGap, layersInteract } from "../shared/pcb-geometry.ts";
+import { isGroundNet } from "../shared/net-semantics.ts";
+import { UnionFind } from "../shared/union-find.ts";
 import type {
   ConnectivityIssue,
   DesignPinSpec,
@@ -37,9 +39,11 @@ import {
   symbolPinToSheet
 } from "../eprj3/units.ts";
 import { resolveFootprintPads, resolveSymbolPins } from "./presets.ts";
-import { computeLocalFootprintBox, connectorMouth, connectorMouthCorridor, reversedMouth, isConnectorComponent } from "./auto-place.ts";
-import { connectorProfile, edgeNormal, edgeSpacing, localHeading } from "./edge-access.ts";
+import { computeLocalFootprintBox, connectorMouth, connectorMouthCorridor, reversedMouth, isConnectorComponent, recommendCompactBoardSizeMm } from "./auto-place.ts";
+import { edgeDirectionConflict, edgeNormal, edgeSpacing, localHeading } from "./edge-access.ts";
 import { checkDesignPolarity } from "./polarity-gate.ts";
+import { checkDesignPartIdentity } from "./part-identity-gate.ts";
+import { screenDesignElectrical } from "./electrical-screen.ts";
 import { checkDeclaredIntent } from "../verify/intent-netlist.ts";
 import { checkDesignBatteryCharging, TP4056X_DATASHEET } from "./battery-charging.ts";
 import { getLastAutoWireUnresolvedPins } from "./auto-wire.ts";
@@ -73,33 +77,6 @@ function isPointOnOrthogonalSegment(
   }
   const cross = Math.abs((px - x1) * dy - (py - y1) * dx) / len;
   return cross <= SNAP_EPSILON;
-}
-
-class UnionFind {
-  private readonly parent = new Map<string, string>();
-
-  find(x: string): string {
-    let cur = this.parent.get(x);
-    if (cur === undefined) {
-      this.parent.set(x, x);
-      return x;
-    }
-    while (cur !== this.parent.get(cur)) {
-      const next = this.parent.get(cur);
-      if (!next) break;
-      cur = next;
-    }
-    this.parent.set(x, cur);
-    return cur;
-  }
-
-  union(a: string, b: string): void {
-    const ra = this.find(a);
-    const rb = this.find(b);
-    if (ra !== rb) {
-      this.parent.set(ra, rb);
-    }
-  }
 }
 
 interface ResolvedPinEntry {
@@ -177,17 +154,9 @@ export function checkEdgeAccess(spec: DesignSpec, beforePlacement = false): Conn
           (place ? `当前值换算到板上为 (${roundCoord(mouth.x, 1)}, ${roundCoord(mouth.y, 1)})，` : "") + "请检查是否误填板坐标");
       }
     }
-    const profile = part && connectorProfile(part);
-    if (profile) {
-      const dir = profile.outwardAngle;
-      const rad = dir * Math.PI / 180;
-      const projection = access.mouthXMil * Math.cos(rad) + access.mouthYMil * Math.sin(rad);
-      if (Math.cos(angle - rad) < 0.999999 || projection <= profile.minProjection + 1e-6) {
-        const rotation = normalizeAngleDeg(expectedHeading - localHeading(dir, layerId === 2));
-        failures.push(`${part?.lcsc ?? access.ref} 焊脚排和固定脚与插口声明矛盾。按机械图核对口面及 outwardAngle ${dir}°，${access.edge} 边器件 angle ${rotation}°。未指定固定位置时省略该位号的 place 由宿主求解`);
-      }
-    }
-    if (automatic && part) {
+    const conflict = part && edgeDirectionConflict(part, access, layerId === 2);
+    if (conflict) failures.push(conflict);
+    if (automatic && part && !conflict) {
       const pads = resolveFootprintPads(part.footprint, part.customPads);
       const body = computeLocalFootprintBox(part, pads, turn, 1, false);
       const copper = computeLocalFootprintBox({ ...part, footprintBBox: undefined }, pads, turn, 1, false);
@@ -511,7 +480,7 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
         const ends = pinsByRef.get(part);
         const other = ends?.length === 2 && ends.some((p) => p.number === number)
           ? ends.find((p) => p.number !== number) : undefined;
-        return other && /^GND$/i.test(netByRefPin.get(`${part}.${other.number}`) ?? "");
+        return other && isGroundNet(netByRefPin.get(`${part}.${other.number}`) ?? "");
       })) continue;
       errors.push({ code: "PRE021", severity: "error", ref, net, fieldPath: "nets",
         message: `${ref} 的 ${pin.name} 与 ${threshold.name} 共用 '${net}'，外接阻容仅通地，未找到充电路径`,
@@ -705,7 +674,7 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
     for (let j = i + 1; j < allPcbPadBoxes.length && padClearanceWarnCount < 20; j += 1) {
       const b = allPcbPadBoxes[j]!;
       if (a.ref === b.ref) continue;
-      if (a.layerId !== 11 && b.layerId !== 11 && a.layerId !== b.layerId) continue;
+      if (!layersInteract(a.layerId, b.layerId)) continue;
       if (a.net && b.net && a.net === b.net) continue;
       const gapX = Math.max(0, Math.max(a.minX - b.maxX, b.minX - a.maxX));
       const gapY = Math.max(0, Math.max(a.minY - b.maxY, b.minY - a.maxY));
@@ -813,12 +782,16 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
   if (requirePinDeclarations && spec.pcb) {
     const missing = spec.components.filter((c) => !Object.keys(resolvedPadsRecord[c.ref] ?? {}).length);
     const unplaced = missing.filter((c) => !spec.pcb?.place.some((p) => p.ref === c.ref));
-    if (unplaced.length && spec.pcb.autoPlace) errors.push({
-      code: "PRE018", severity: "error", fieldPath: "pcb.place",
-      message: `自动布局未找到完整落点（板框 ${spec.board.widthMm} × ${spec.board.heightMm} mm，${unplaced.length}/${spec.components.length} 个器件未放置）。未放置器件没有板上焊盘坐标。`,
-      fixHint: "核对锁定器件位置、板边和间距。若尺寸可调，在任务上限内用 patch.board 调整 widthMm/heightMm，同步更新远端接口的 pcb.place（完整数组）。autoPlace 已启用，无需重复开启或重新查库。"
-    });
-    else if (missing.length) errors.push({
+    if (unplaced.length && spec.pcb.autoPlace) {
+      const size = recommendCompactBoardSizeMm(spec);
+      const suggestion = size.widthMm * size.heightMm > spec.board.widthMm * spec.board.heightMm
+        ? `若尺寸可调，可在需求上限内用 patch.board 调整 widthMm/heightMm，按封装占地估算参考 ${size.widthMm} × ${size.heightMm} mm。同步检查远端板边锁定位置。` : "";
+      errors.push({
+        code: "PRE018", severity: "error", fieldPath: "pcb.place",
+        message: `自动布局未找到完整落点（板框 ${spec.board.widthMm} × ${spec.board.heightMm} mm，${unplaced.length}/${spec.components.length} 个器件未放置）。未放置器件没有板上焊盘坐标。`,
+        fixHint: "核对锁定器件位置、板边和间距。" + suggestion + "autoPlace 已启用，无需重复开启或重新查库。"
+      });
+    } else if (missing.length) errors.push({
       code: "PRE018", severity: "error", fieldPath: "pcb.place",
       message: `PCB 未解析到以下器件的焊盘：${missing.map((c) => c.ref).join("、")}`,
       fixHint: "核对封装和板框空间，补齐放置表或启用 pcb.autoPlace，再预检。"
@@ -827,6 +800,9 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
   const placements = new Map(spec.pcb?.place.map((item) => [item.ref, item]));
   const proximity = typeof spec.pcb?.autoPlace === "object" ? spec.pcb.autoPlace.proximity ?? [] : [];
   for (const constraint of proximity) {
+    // 未放置由 PRE018 报告。已有落点但引脚缺失时仍须单独诊断。
+    if (requirePinDeclarations && spec.pcb?.autoPlace &&
+        (!placements.has(constraint.ref) || !placements.has(constraint.nearRef))) continue;
     const a = constraint.pin ? resolvedPadsRecord[constraint.ref]?.[constraint.pin] : placements.get(constraint.ref);
     const b = constraint.nearPin ? resolvedPadsRecord[constraint.nearRef]?.[constraint.nearPin] : placements.get(constraint.nearRef);
     const distance = a && b ? Math.hypot(a.xMil - b.xMil, a.yMil - b.yMil) : undefined;
@@ -860,7 +836,7 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
         fixHint: "以机械图标注 pcb.edgeAccess 的插口面中心、板边和本地出线方向，并锁定器件落点" });
     }
   }
-  errors.push(...checkEdgeAccess(spec));
+  errors.push(...checkEdgeAccess(spec, errors.some(issue => issue.code === "PRE018")));
 
   // 3. 构建每页的几何连接图（Union-Find）并检查 PRE001 / PRE005
   const uf = new UnionFind();
@@ -1185,6 +1161,18 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
     else warnings.push(issue);
   }
 
+  // 7. PRE024: 官方库物料身份、停产生命周期、阻容标称值与耐压交叉核验
+  for (const issue of checkDesignPartIdentity(spec)) {
+    if (issue.severity === "error") errors.push(issue);
+    else warnings.push(issue);
+  }
+
+  // 8. PRE025: 声明式工况电气定量筛查（通用 LDO 压差/功耗、USB D± 极性、分厂充电器表与 PMOS 电源路径反接）
+  for (const issue of screenDesignElectrical(spec).issues) {
+    if (issue.severity === "error") errors.push(issue);
+    else warnings.push(issue);
+  }
+
   // 正式预检及客户端构建均在冻结前核对。离线草稿仍可构造反例用于校验。
   if (requirePinDeclarations && spec.intent?.length) {
     const parts = new Map([...pinsByRef].map(([ref, pins]) => [ref, { pins }]));
@@ -1200,6 +1188,7 @@ export function runPrewriteConnectivityGate(spec: DesignSpec, requirePinDeclarat
   return {
     ok: errors.length === 0,
     projectName: spec.projectName,
+    board: spec.board,
     ...(charging.estimate ? { chargingEstimate: charging.estimate } : {}),
     errors,
     warnings,

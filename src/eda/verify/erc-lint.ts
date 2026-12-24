@@ -20,6 +20,9 @@
  *   - `L008`：元件可见显示名（Name）过长或残留系统库原始物料长描述
  *   - `L009`：常规元件越出 A4 图框范围或侵入右下角标题栏禁区
  *   - `L010`：功率电感竖直摆放或电源-地去耦电容水平摆放（易引发绕线大环）
+ *   - `L011`：原理图导线存在四路十字交点（易与无点交叉混淆，应错开为两个 T 型三路节点）
+ *   - `L012`：电源/地网络误用普通可见导线标签而非原生 Power/Ground 符号
+ *   - `L013`：同功能组内非电源信号被拆分为多段分立导线（建议优先实体直连）
  */
 
 import type {
@@ -36,6 +39,9 @@ import {
   resolveComponentSymbolUuid,
   type LoadedEprj3Project
 } from "../eprj3/project-loader.ts";
+import { collectSemanticPowerNets, isGroundNet, isPowerNetName } from "../shared/net-semantics.ts";
+import { UnionFind } from "../shared/union-find.ts";
+import { pointOnSegment2D } from "../shared/guards.ts";
 import { estimateLabelBox } from "../shared/sch-labels.ts";
 import { roundCoord } from "../eprj3/units.ts";
 
@@ -55,37 +61,11 @@ const SYMBOL_GRAPHIC_TYPES = new Set([
 
 const SCH_SNAP_EPS = 0.5;
 
-const GROUND_NET_RE = /^(a|p|d)?gnd(\d*|_.*)?$|^vss(\d*|_.*)?$/i;
-const POWER_NET_RE = /^(vcc|vdd|vbus|vin|vout|vbat|\+?3v3|\+?5v|\+?12v|\+?24v|\+?1v8|\+?2v5)$/i;
-
 export interface ExtractedSchNetlist {
   /** netName -> 已连接的 'REF.PIN' 集合 */
   readonly nets: ReadonlyMap<string, ReadonlySet<string>>;
   /** 'REF.PIN' -> 所属网络名 */
   readonly pinToNet: ReadonlyMap<string, string>;
-}
-
-class UnionFind {
-  private readonly parent = new Map<string, string>();
-
-  find(x: string): string {
-    const p = this.parent.get(x);
-    if (p === undefined || p === x) {
-      this.parent.set(x, x);
-      return x;
-    }
-    const r = this.find(p);
-    this.parent.set(x, r);
-    return r;
-  }
-
-  union(a: string, b: string): void {
-    const ra = this.find(a);
-    const rb = this.find(b);
-    if (ra !== rb) {
-      this.parent.set(ra, rb);
-    }
-  }
 }
 
 function ptKey(sheetRel: string, x: number, y: number): string {
@@ -100,21 +80,7 @@ function isPointOnSegment(
   x2: number,
   y2: number
 ): boolean {
-  if (
-    px < Math.min(x1, x2) - SCH_SNAP_EPS ||
-    px > Math.max(x1, x2) + SCH_SNAP_EPS ||
-    py < Math.min(y1, y2) - SCH_SNAP_EPS ||
-    py > Math.max(y1, y2) + SCH_SNAP_EPS
-  ) {
-    return false;
-  }
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  const len = Math.hypot(dx, dy);
-  if (len < 1e-6) {
-    return Math.hypot(px - x1, py - y1) <= SCH_SNAP_EPS;
-  }
-  return Math.abs((px - x1) * dy - (py - y1) * dx) / len <= SCH_SNAP_EPS;
+  return pointOnSegment2D(px, py, x1, y1, x2, y2, SCH_SNAP_EPS);
 }
 
 /**
@@ -132,6 +98,19 @@ export function runErcAndLint(
 } {
   const ercFindings: EdaVerifyFinding[] = [];
   const lintFindings: EdaVerifyFinding[] = [];
+  const semanticPowerNets = spec ? collectSemanticPowerNets(spec) : new Set<string>();
+  const declaredPinToNet = new Map<string, string>();
+  if (spec) {
+    for (const [netName, members] of Object.entries(spec.nets)) {
+      for (const m of members) declaredPinToNet.set(m, netName);
+    }
+  }
+  const groupIdxByRef = new Map<string, number>();
+  for (let gi = 0; gi < (spec?.sch.autoPlaceGroups?.length ?? 0); gi += 1) {
+    for (const ref of spec!.sch.autoPlaceGroups![gi]!) {
+      groupIdxByRef.set(ref, gi);
+    }
+  }
 
   const ncPinsByRef = new Map<string, Set<string>>();
   for (const c of spec?.components ?? []) {
@@ -225,7 +204,7 @@ export function runErcAndLint(
 
       if (flag.kind === "power") {
         const rot = ((flag.rotation % 360) + 360) % 360;
-        if (GROUND_NET_RE.test(net) && rot === 180) {
+        if (isGroundNet(net) && rot === 180) {
           lintFindings.push({
             gate: "lint",
             code: "L004",
@@ -235,7 +214,7 @@ export function runErcAndLint(
             objects: [net, flag.recordId],
             fixHint: "常规原理图规范要求 GND 符号朝下（rotation=0°），请纠正朝向"
           });
-        } else if (POWER_NET_RE.test(net) && rot === 180) {
+        } else if (isPowerNetName(net) && rot === 180) {
           lintFindings.push({
             gate: "lint",
             code: "L004",
@@ -388,6 +367,97 @@ export function runErcAndLint(
             location: { file: sheet.relPath, x: ex, y: ey, unit: "sheet_10mil" },
             objects: [seg.wireId, ...(seg.netName ? [seg.netName] : [])],
             fixHint: `请将导线端点 (${ex}, ${ey}) 吸附到真实引脚、节点或电源/端口坐标上`
+          });
+        }
+      }
+    }
+
+    // L011: 四路十字导线交点检测（仅在存在端点汇入且同几何连通分量向四个正交方向延伸时告警，不误报无点交叉）
+    const checkedFourWay = new Set<string>();
+    for (const seg of flatSegs) {
+      for (const [ex, ey] of [
+        [seg.x1, seg.y1],
+        [seg.x2, seg.y2]
+      ] as const) {
+        const ek = ptKey(sheet.relPath, ex, ey);
+        if (checkedFourWay.has(ek)) continue;
+        checkedFourWay.add(ek);
+        const targetRoot = uf.find(ek);
+        let hasPosX = false;
+        let hasNegX = false;
+        let hasPosY = false;
+        let hasNegY = false;
+        let sampleNet: string | undefined = seg.netName;
+        for (const other of flatSegs) {
+          if (uf.find(ptKey(sheet.relPath, other.x1, other.y1)) !== targetRoot) continue;
+          if (!isPointOnSegment(ex, ey, other.x1, other.y1, other.x2, other.y2)) continue;
+          if (!sampleNet && other.netName) sampleNet = other.netName;
+          for (const [ox, oy] of [
+            [other.x1, other.y1],
+            [other.x2, other.y2]
+          ] as const) {
+            const dx = ox - ex;
+            const dy = oy - ey;
+            if (Math.abs(dy) <= SCH_SNAP_EPS && Math.abs(dx) > SCH_SNAP_EPS) {
+              if (dx > 0) hasPosX = true;
+              else hasNegX = true;
+            } else if (Math.abs(dx) <= SCH_SNAP_EPS && Math.abs(dy) > SCH_SNAP_EPS) {
+              if (dy > 0) hasPosY = true;
+              else hasNegY = true;
+            }
+          }
+        }
+        if (hasPosX && hasNegX && hasPosY && hasNegY) {
+          lintFindings.push({
+            gate: "lint",
+            code: "L011",
+            severity: "warning",
+            message: `原理图 '${sheet.relPath}' 在 (${ex}, ${ey}) 存在四路十字导线交点${sampleNet ? `（网络 '${sampleNet}'）` : ""}`,
+            location: { file: sheet.relPath, x: ex, y: ey, unit: "sheet_10mil" },
+            objects: [sampleNet ?? seg.wireId],
+            fixHint: "请将四路十字交点错开为两个 T 型三路节点，避免与无点交叉混淆"
+          });
+        }
+      }
+    }
+
+    // L013: 同功能组内非电源信号网络碎片化提醒（同一功能组同页中连到多个引脚却拆成 >=2 段分立导线）
+    if (groupIdxByRef.size > 0) {
+      const groupNetRoots = new Map<string, { readonly groupIdx: number; readonly netName: string; readonly roots: Set<string>; readonly refs: Set<string> }>();
+      for (const pi of sheetPins) {
+        if (!pi.connected) continue;
+        const gIdx = groupIdxByRef.get(pi.comp.designator);
+        if (gIdx === undefined) continue;
+        const geoRoot = uf.find(pi.nodeKey);
+        const explicitLabels = rootNetLabels.get(geoRoot);
+        const netName =
+          declaredPinToNet.get(pi.refPin) ??
+          pi.pin.netName?.trim() ??
+          (explicitLabels ? [...explicitLabels][0] : undefined);
+        if (!netName || /^\$\d+N\d+$/i.test(netName)) continue;
+        if (isGroundNet(netName) || isPowerNetName(netName) || semanticPowerNets.has(netName)) continue;
+        const bucketKey = `${gIdx}::${netName}`;
+        const entry = groupNetRoots.get(bucketKey) ?? {
+          groupIdx: gIdx,
+          netName,
+          roots: new Set<string>(),
+          refs: new Set<string>()
+        };
+        entry.roots.add(geoRoot);
+        entry.refs.add(pi.refPin);
+        groupNetRoots.set(bucketKey, entry);
+      }
+      for (const entry of groupNetRoots.values()) {
+        if (entry.roots.size >= 2) {
+          const title = spec?.sch.groupTitles?.[entry.groupIdx] ?? `分组#${entry.groupIdx + 1}`;
+          lintFindings.push({
+            gate: "lint",
+            code: "L013",
+            severity: "warning",
+            message: `原理图 '${sheet.relPath}' 功能组 '${title}' 内信号 '${entry.netName}' 被拆分为 ${entry.roots.size} 段分立导线（${[...entry.refs].sort().join(", ")}）`,
+            location: { file: sheet.relPath },
+            objects: [entry.netName, ...[...entry.refs].sort()],
+            fixHint: "同框局部信号建议优先使用实体导线直连，减少碎片化网络标签"
           });
         }
       }
@@ -622,6 +692,16 @@ export function runErcAndLint(
             objects: [val, rec.id],
             fixHint: "带旗标/端口的导线不应重复开启可见 NET 标签，请隐藏导线标签或省略导线 net 属性"
           });
+        } else if (isGroundNet(val) || isPowerNetName(val) || semanticPowerNets.has(val)) {
+          lintFindings.push({
+            gate: "lint",
+            code: "L012",
+            severity: "warning",
+            message: `原理图 '${sheet.relPath}' 电源/地网络 '${val}' 使用了普通可见导线标签，缺少原生 Power/Ground 符号`,
+            location: { file: sheet.relPath, x: ax, y: ay, unit: "sheet_10mil" },
+            objects: [val, rec.id],
+            fixHint: "请为电源轨放置原生向上 Power 符号、为地轨放置原生向下 Ground 符号，并隐藏导线网名文本"
+          });
         }
         const align = typeof netAttr.body["align"] === "string" ? netAttr.body["align"] : "CENTER_MIDDLE";
         const rot = typeof netAttr.body["rotation"] === "number" ? netAttr.body["rotation"] : 0;
@@ -845,8 +925,8 @@ export function runErcAndLint(
 
   for (const [root, pinList] of compPins.entries()) {
     const labels = [...(compLabels.get(root) ?? [])];
-    const hasGround = labels.some((l) => GROUND_NET_RE.test(l));
-    const hasPower = labels.some((l) => POWER_NET_RE.test(l));
+    const hasGround = labels.some((l) => isGroundNet(l));
+    const hasPower = labels.some((l) => isPowerNetName(l));
 
     if (hasGround && hasPower) {
       const samplePin = pinList[0];
@@ -925,8 +1005,8 @@ export function runErcAndLint(
         });
       } else if (/^C(?:\d|[A-Z_]*\d|BOOT|IN|OUT|FF|COMP|DEC)/i.test(comp.designator) && isHorizontal && n0 && n1) {
         const isPowerToGnd =
-          (POWER_NET_RE.test(n0) && GROUND_NET_RE.test(n1)) ||
-          (POWER_NET_RE.test(n1) && GROUND_NET_RE.test(n0));
+          (isPowerNetName(n0) && isGroundNet(n1)) ||
+          (isPowerNetName(n1) && isGroundNet(n0));
         if (isPowerToGnd) {
           lintFindings.push({
             gate: "lint",

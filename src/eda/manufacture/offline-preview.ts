@@ -5,73 +5,13 @@
  * 确定性渲染高对比度 PNG 预览图，供多模态视觉自检与人工审阅使用（明确标注为离线几何预览）。
  */
 
-import { deflateSync } from "node:zlib";
 import type {
   Eprj3PcbGeometry,
   Eprj3SheetGeometry
 } from "../contracts/eda.ts";
+import { encodeRgbPng } from "./png-check.ts";
 
 type Rgb = readonly [number, number, number];
-
-// 标准 IEEE 802.3 CRC32 查表（PNG chunk 必需）
-const CRC_TABLE: Uint32Array = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n += 1) {
-    let c = n;
-    for (let k = 0; k < 8; k += 1) {
-      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    table[n] = c >>> 0;
-  }
-  return table;
-})();
-
-function crc32(buf: Uint8Array): number {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i += 1) {
-    c = CRC_TABLE[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
-  }
-  return (c ^ 0xffffffff) >>> 0;
-}
-
-function makePngChunk(type: string, data: Uint8Array): Buffer {
-  const lenBuf = Buffer.alloc(4);
-  lenBuf.writeUInt32BE(data.length, 0);
-  const typeBuf = Buffer.from(type, "ascii");
-  const crcInput = Buffer.concat([typeBuf, data]);
-  const crcBuf = Buffer.alloc(4);
-  crcBuf.writeUInt32BE(crc32(crcInput), 0);
-  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
-}
-
-function encodeRgbPng(width: number, height: number, rgb: Uint8Array): Buffer {
-  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 2; // truecolor RGB
-  ihdr[10] = 0;
-  ihdr[11] = 0;
-  ihdr[12] = 0;
-
-  const stride = width * 3;
-  const raw = Buffer.alloc(height * (stride + 1));
-  for (let y = 0; y < height; y += 1) {
-    const rowOut = y * (stride + 1);
-    raw[rowOut] = 0; // filter None
-    const rowIn = y * stride;
-    raw.set(rgb.subarray(rowIn, rowIn + stride), rowOut + 1);
-  }
-  const compressed = deflateSync(raw, { level: 6 });
-
-  return Buffer.concat([
-    signature,
-    makePngChunk("IHDR", ihdr),
-    makePngChunk("IDAT", compressed),
-    makePngChunk("IEND", Buffer.alloc(0))
-  ]);
-}
 
 // 紧凑 3×5 大写/数字点阵字体，用于位号与网络名标注
 const FONT_3X5: Readonly<Record<string, readonly number[]>> = {

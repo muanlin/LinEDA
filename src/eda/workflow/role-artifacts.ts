@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readFile, readdir, realpath } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, readdir, realpath, rename } from "node:fs/promises";
 import { join } from "node:path";
 import { resolveSafeExistingPath, resolveSafeWritePath } from "lincode/workspace";
 import { validateDesignSpec } from "../design/spec-validator.ts";
@@ -19,7 +19,7 @@ export interface RoleArtifacts {
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const FILE = /^(?:requirements|design-final|usage|layout-final|(?:timeline|draft|checkpoint|decision|schematic-reviewer|layout-reviewer|layout-intent|layout-before-sync|layout-result)-[1-9]\d*)\.json$/;
+const FILE = /^(?:requirements|design-final|usage|layout-final|acceptance|(?:timeline|draft|checkpoint|decision|schematic-reviewer|layout-reviewer|layout-intent|layout-before-sync|layout-result)-[1-9]\d*)\.json$/;
 
 /** 绑定本次审核的需求和定稿，避免修改电路后误用上一版审核。 */
 export function schematicDigest(brief: string, design: unknown, decisions: unknown): string {
@@ -59,6 +59,76 @@ async function rejectLinks(root: string, parts: readonly string[]): Promise<void
       throw error;
     }
   }
+}
+
+export async function saveAcceptance(root: string, runId: string, data: unknown) {
+  if (!UUID.test(runId)) throw new Error("非法运行编号");
+  const parts = [".lineda", "role-design", runId, "acceptance.json"];
+  await rejectLinks(root, parts);
+  const path = await resolveSafeWritePath(root, join(...parts));
+  const temp = path + "." + randomUUID();
+  const file = await open(temp, "wx");
+  try { await file.writeFile(JSON.stringify(data, null, 2) + "\n", "utf8"); } finally { await file.close(); }
+  await rename(temp, path);
+}
+
+export interface CompletedLayoutSnapshot {
+  readonly projectDir: string;
+  readonly board: Data;
+  readonly boardTrials: Data[];
+  readonly pcb: Data;
+  readonly decisions: string[];
+}
+
+export async function readCompletedLayout(root: string, runId: string): Promise<CompletedLayoutSnapshot | undefined> {
+  if (!UUID.test(runId)) return undefined;
+  const realRoot = await realpath(root);
+  const parts = [".lineda", "role-design", runId, "layout-final.json"];
+  try {
+    await rejectLinks(realRoot, parts);
+    const path = await resolveSafeExistingPath(realRoot, join(...parts));
+    const raw: unknown = JSON.parse(await readFile(path, "utf8"));
+    if (!record(raw) || typeof raw.projectDir !== "string" || !raw.projectDir.trim() ||
+        !record(raw.board) || !record(raw.pcb) ||
+        !Array.isArray(raw.decisions) || !raw.decisions.every(d => typeof d === "string")) {
+      return undefined;
+    }
+    const boardTrials = Array.isArray(raw.boardTrials) ? raw.boardTrials.filter(record) : [];
+    return {
+      projectDir: raw.projectDir,
+      board: raw.board,
+      boardTrials,
+      pcb: raw.pcb,
+      decisions: raw.decisions
+    };
+  } catch (err) {
+    if (err instanceof Error && "code" in err && err.code === "ENOENT") return undefined;
+    throw err;
+  }
+}
+
+export async function readAcceptances(root: string) {
+  const base = [".lineda", "role-design"];
+  await rejectLinks(root, base);
+  const records: Data[] = [];
+  let ids: string[];
+  try { ids = await readdir(join(root, ...base)); }
+  catch (err) {
+    if (err instanceof Error && "code" in err && err.code === "ENOENT") return records;
+    throw err;
+  }
+  for (const id of ids.filter(name => UUID.test(name))) {
+    const parts = [...base, id, "acceptance.json"];
+    try {
+      await rejectLinks(root, parts);
+      const state: unknown = JSON.parse(await readFile(join(root, ...parts), "utf8"));
+      if (!record(state) || state.runId !== id) throw new Error("无效验收记录 " + id);
+      records.push(state);
+    } catch (err) {
+      if (!(err instanceof Error && "code" in err && err.code === "ENOENT")) throw err;
+    }
+  }
+  return records.sort((a, b) => Number(a.updated) - Number(b.updated));
 }
 
 /** 每次创建独立交接目录；续跑只读取指定运行的已审核电路定稿。 */
@@ -103,7 +173,7 @@ export async function createRoleArtifacts(root: string, resumeId?: string, draft
     for (const name of files.filter((file) => /^schematic-reviewer-[1-9]\d*\.json$/.test(file))) {
       const review = await readArtifact(resumeId, name);
       if (!record(review)) throw new Error("角色审核证据无效");
-      exactKeys(review, ["approved", "issues", "digest"]);
+      exactKeys(review, ["approved", "issues", "digest", "closed"]);
       if (review.approved === true && Array.isArray(review.issues) && review.issues.length === 0) {
         if (review.digest !== schematicDigest(requirements.brief, final.design, final.decisions)) {
           throw new Error("电路定稿或需求已改变，必须重新审核");
@@ -130,6 +200,7 @@ export async function createRoleArtifacts(root: string, resumeId?: string, draft
   await mkdir(runPath);
   const save = async (name: string, data: unknown): Promise<void> => {
     if (name !== name.trim() || !FILE.test(name)) throw new Error("非法角色交接文件名");
+    if (name === "acceptance.json") return saveAcceptance(realRoot, id, data);
     const json = JSON.stringify(data, null, 2);
     if (json === undefined) throw new Error("角色交接必须为 JSON 数据");
     const parts = [...base, id, name];

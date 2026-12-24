@@ -106,8 +106,17 @@ export function prepareRouteTracks(
   };
   const existingByNet = Map.groupBy(existing, (t) => t.net);
   const snappedByNet = Map.groupBy(snapped, (t) => t.net);
+  const seenByNet = new Map<string, RoutedTrackSegment[]>();
   for (const t of snapped) {
-    // 优先吸附到已落盘走线，保证增量补线与磁盘端点 0.00 mil 精确重合
+    // Pass 1：优先吸附到已落盘走线，再对同批内已处理的同向近共线段（如 0.01 mil 焊盘微偏）单向对齐，消除 T 接微裂隙且不振荡
+    snapAgainst(t, existingByNet.get(t.net) ?? [], true);
+    const seen = seenByNet.get(t.net) ?? [];
+    snapAgainst(t, seen, true);
+    seen.push(t);
+    seenByNet.set(t.net, seen);
+  }
+  for (const t of snapped) {
+    // Pass 2：让先于平行对齐处理的正交/斜线段端点同步吸附到统一后的基准坐标
     snapAgainst(t, existingByNet.get(t.net) ?? [], true);
     snapAgainst(t, snappedByNet.get(t.net) ?? [], false);
   }
@@ -188,6 +197,58 @@ export function prepareRouteTracks(
     }
     return pieces;
   });
+  // 清除倒角斜线外侧残留的 90° 闭合三角环（度为 2、非焊盘/非过孔的直角顶点，且同层同网已有直接斜边连接其两邻点），
+  // 防止嘉立创EDA客户端在 save() 自动去环时误删相邻主干走线。
+  const redundantCorners = new Set<RoutedTrackSegment>();
+  const ptKey = (x: number, y: number) => `${round2(x)},${round2(y)}`;
+  for (const [net, netSplit] of Map.groupBy(split, (t) => t.net)) {
+    const netExisting = existingByNet.get(net) ?? [];
+    const netPads = padsByNet.get(net) ?? [];
+    const netVias = holes.get(net) ?? [];
+    for (const [layerId, layerSplit] of Map.groupBy(netSplit, (t) => t.layerId)) {
+      const layerExisting = netExisting.filter((t) => t.layerId === layerId);
+      const vertexMap = new Map<string, { x: number; y: number; segs: Array<{ seg: RoutedTrackSegment | null; ox: number; oy: number }> }>();
+      const addEnd = (x: number, y: number, ox: number, oy: number, seg: RoutedTrackSegment | null) => {
+        const k = ptKey(x, y);
+        const entry = vertexMap.get(k) ?? { x: round2(x), y: round2(y), segs: [] };
+        entry.segs.push({ seg, ox, oy });
+        vertexMap.set(k, entry);
+      };
+      for (const s of layerSplit) {
+        addEnd(s.startX, s.startY, s.endX, s.endY, s);
+        addEnd(s.endX, s.endY, s.startX, s.startY, s);
+      }
+      for (const s of layerExisting) {
+        addEnd(s.startX, s.startY, s.endX, s.endY, null);
+        addEnd(s.endX, s.endY, s.startX, s.startY, null);
+      }
+      const allLayerSegs = [
+        ...layerSplit.map((s) => ({ sx: s.startX, sy: s.startY, ex: s.endX, ey: s.endY, w: s.widthMil })),
+        ...layerExisting.map((s) => ({ sx: s.startX, sy: s.startY, ex: s.endX, ey: s.endY, w: Infinity }))
+      ];
+      for (const { x, y, segs } of vertexMap.values()) {
+        if (segs.length !== 2) continue;
+        const [a, b] = segs as [typeof segs[number], typeof segs[number]];
+        if (!a.seg || !b.seg || redundantCorners.has(a.seg) || redundantCorners.has(b.seg)) continue;
+        const ax = a.ox - x, ay = a.oy - y, bx = b.ox - x, by = b.oy - y;
+        if (Math.abs(ax * ay) > 1e-4 || Math.abs(bx * by) > 1e-4 || Math.abs(ax * bx + ay * by) > 1e-4) continue;
+        const pinned = netVias.some((v) => Math.hypot(v.xMil - x, v.yMil - y) <= 0.5) ||
+          netPads.some((p) => layersInteract(p.layerId, layerId) && Math.hypot(p.pcbAt.x - x, p.pcbAt.y - y) <= 0.5);
+        if (pinned) continue;
+        const minW = Math.min(a.seg.widthMil, b.seg.widthMil);
+        const hasHypotenuse = allLayerSegs.some((s) => s.w + 0.01 >= minW && (
+          (Math.hypot(s.sx - a.ox, s.sy - a.oy) <= INTERSECT_EPS_MIL && Math.hypot(s.ex - b.ox, s.ey - b.oy) <= INTERSECT_EPS_MIL) ||
+          (Math.hypot(s.sx - b.ox, s.sy - b.oy) <= INTERSECT_EPS_MIL && Math.hypot(s.ex - a.ox, s.ey - a.oy) <= INTERSECT_EPS_MIL)
+        ));
+        if (hasHypotenuse) {
+          redundantCorners.add(a.seg);
+          redundantCorners.add(b.seg);
+        }
+      }
+    }
+  }
+  const cleanSplit = redundantCorners.size ? split.filter((t) => !redundantCorners.has(t)) : split;
+
   // 从左下向右上扫描。在分叉点先接不同方向的支路，再续同向延伸线，避免客户端先拼回贯穿线。
   const ends = new Set<string>();
   const dirOf = (t: Omit<RouteSegment, "widthMil">): number => {
@@ -198,13 +259,13 @@ export function prepareRouteTracks(
   };
   const key = (t: Omit<RouteSegment, "widthMil">, x: number, y: number) =>
     JSON.stringify([t.net, t.layerId, round2(x), round2(y), dirOf(t)]);
-  for (const s of split) ends.add(key(s, Math.max(s.startX, s.endX), Math.max(s.startY, s.endY)));
+  for (const s of cleanSplit) ends.add(key(s, Math.max(s.startX, s.endX), Math.max(s.startY, s.endY)));
   for (const s of existing) {
     ends.add(key(s, s.startX, s.startY));
     ends.add(key(s, s.endX, s.endY));
   }
   // 客户端会吞掉网格落点至焊盘中心的微短线。仅去掉完全位于同层同网焊盘中心的冗余段。
-  return split.filter((t) => {
+  return cleanSplit.filter((t) => {
     if (Math.hypot(t.endX - t.startX, t.endY - t.startY) > 0.5) return true;
     return !padsByNet.get(t.net)?.some((pad) => {
       if (!layersInteract(pad.layerId, t.layerId) || pad.holeDiameter) return false;

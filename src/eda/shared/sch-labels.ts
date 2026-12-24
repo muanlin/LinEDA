@@ -125,19 +125,38 @@ export function groupLabelObstacles(group: DesignSchGroupBoxSpec): BoundingBox2D
   ];
 }
 
-/** 仅翻转显示方向，网络名和导线端点保持不变。 */
+/** 翻转显示对齐方向避让元件本体与相邻标签，支持 LEFT/RIGHT/CENTER 对齐且优先零碰撞、次选最小碰撞数。 */
 export function chooseNetLabelAlign(
   x: number, y: number, value: string, align: string, obstacles: readonly BoundingBox2D[]
 ): string {
-  const [side, vertical] = align.split("_");
-  if ((side !== "LEFT" && side !== "RIGHT") || (vertical !== "TOP" && vertical !== "BOTTOM")) return align;
-  const opposite = side === "LEFT" ? "RIGHT" : "LEFT";
-  const flip = vertical === "TOP" ? "BOTTOM" : "TOP";
-  for (const option of [align, `${side}_${flip}`, `${opposite}_${vertical}`, `${opposite}_${flip}`]) {
+  const upper = align.toUpperCase();
+  const [side, vertical] = upper.split("_");
+  const candidates: string[] = [upper];
+  if ((side === "LEFT" || side === "RIGHT") && (vertical === "TOP" || vertical === "BOTTOM")) {
+    const opposite = side === "LEFT" ? "RIGHT" : "LEFT";
+    const flip = vertical === "TOP" ? "BOTTOM" : "TOP";
+    candidates.push(`${side}_${flip}`, `${opposite}_${vertical}`, `${opposite}_${flip}`, `CENTER_${vertical}`, `CENTER_${flip}`);
+  } else if (side === "CENTER") {
+    candidates.push("CENTER_BOTTOM", "CENTER_TOP", "LEFT_BOTTOM", "RIGHT_BOTTOM", "LEFT_TOP", "RIGHT_TOP");
+  } else {
+    return align;
+  }
+  const unique = [...new Set(candidates)];
+  let bestAlign = align;
+  let bestHits = Number.POSITIVE_INFINITY;
+  for (const option of unique) {
     const box = estimateLabelBox(x, y, value, option);
-    if (!obstacles.some((o) => box.minX < o.maxX && o.minX < box.maxX && box.minY < o.maxY && o.minY < box.maxY)) {
-      return option;
+    let hits = 0;
+    for (const o of obstacles) {
+      if (box.minX < o.maxX && o.minX < box.maxX && box.minY < o.maxY && o.minY < box.maxY) {
+        hits += 1;
+      }
+    }
+    if (hits === 0) return option;
+    if (hits < bestHits) {
+      bestHits = hits;
+      bestAlign = option;
     }
   }
-  return align;
+  return bestAlign;
 }

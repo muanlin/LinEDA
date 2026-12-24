@@ -168,3 +168,15 @@ export function segmentToSlotDist(
   if (!circle) return routeSegmentToAabbDist(x1, y1, x2, y2, bbox);
   return Math.max(0, pointToSegmentDist(circle.center.x, circle.center.y, x1, y1, x2, y2) - circle.radiusMil);
 }
+
+/** 计算走线线段欧几里得长度（mil）。 */
+export function trackSegmentLength(
+  t: { readonly start: { readonly x: number; readonly y: number }; readonly end: { readonly x: number; readonly y: number } }
+): number {
+  return Math.hypot(t.end.x - t.start.x, t.end.y - t.start.y);
+}
+
+/** 0.1 mil 精度坐标量化键，用于共线/节点索引对齐。 */
+export function quantizedPointKey(x: number, y: number, scale = 10): string {
+  return `${Math.round(x * scale)},${Math.round(y * scale)}`;
+}

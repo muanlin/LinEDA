@@ -19,7 +19,7 @@ import type { Eprj3PcbGeometry } from "../../src/eda/contracts/eda.ts";
 import { asPcbMil, pcbPoint } from "../../src/eda/eprj3/units.ts";
 import { planDesignSpec } from "../../src/eda/design/project-builder.ts";
 import { validateDesignSpec } from "../../src/eda/design/spec-validator.ts";
-import { autoWireSchematic, getLastAutoWireUnresolvedPins } from "../../src/eda/design/auto-wire.ts";
+import { autoPlaceSchematic, autoWireSchematic, getLastAutoWireUnresolvedPins } from "../../src/eda/design/auto-wire.ts";
 
 function makeHeaderSpec(overrides?: {
   readonly componentNcPins?: readonly string[];
@@ -726,5 +726,107 @@ describe("autoWire 密集连接器引脚列不产生异网短路", () => {
           `CC2 与 VBUS 旗标过近: ${JSON.stringify([a, b])}`);
       }
     }
+  });
+
+  it("拨动开关符号引脚落在自身 symbolBBox 内时仍可正常出线并无 PRE003/PRE007（复现 MSK12C02/SS-12F15）", () => {
+    // 1) MSK12C02-HB (C5149817)：引脚 y=20, rotation=90，但 symbolBBox.maxY=28.5 包住引脚
+    const mskSpec = validateDesignSpec({
+      projectName: "switch_msk12c02_test",
+      board: { widthMm: 40, heightMm: 30, layers: 2 },
+      components: [
+        {
+          ref: "S1",
+          value: "MSK12C02-HB",
+          symbol: "HX MSK12C02-HB",
+          footprint: "SW-SMD_MSK12C02-HB",
+          ncPins: ["3"],
+          symbolBBox: { minX: -31.5, minY: -0.5, maxX: 10.5, maxY: 28.5 },
+          customPins: [
+            { number: "4", name: "4", x: 30, y: -20, rotation: 0, length: 20 },
+            { number: "3", name: "3", x: 0, y: 20, rotation: 90, length: 20 },
+            { number: "2", name: "2", x: -10, y: 20, rotation: 90, length: 20 },
+            { number: "1", name: "1", x: -30, y: 20, rotation: 90, length: 20 }
+          ]
+        },
+        { ref: "R1", value: "10k", symbol: "RES", footprint: "R0603" },
+        { ref: "R2", value: "10k", symbol: "RES", footprint: "R0603" }
+      ],
+      nets: {
+        VDD: ["S1.1", "R1.1"],
+        VLOAD_RAW: ["S1.2", "R2.1"],
+        GND: ["S1.4", "R1.2", "R2.2"]
+      },
+      sch: {
+        autoWire: true,
+        autoPlaceGroups: [["S1", "R1", "R2"]],
+        place: [],
+        wires: []
+      }
+    });
+    const wiredMsk = autoWireSchematic(autoPlaceSchematic(mskSpec));
+    assert.deepEqual([...getLastAutoWireUnresolvedPins()], []);
+    const mskReport = runPrewriteConnectivityGate(wiredMsk);
+    assert.equal(mskReport.errors.filter((e) => e.code === "PRE003" || e.code === "PRE007").length, 0,
+      `MSK12C02 不应触发 PRE003/PRE007: ${JSON.stringify(mskReport.errors)}`);
+
+    // 2) SS-12F15-G070 (C2876018)：三脚全在底侧 y=-30, rotation=270，symbolBBox.minY=-30.5 包住引脚
+    const ssSpec = validateDesignSpec({
+      projectName: "switch_ss12f15_test",
+      board: { widthMm: 40, heightMm: 30, layers: 2 },
+      components: [
+        {
+          ref: "S1",
+          value: "SS-12F15-G070",
+          symbol: "SS-12F15-G070",
+          footprint: "SW-TH_SS-12F15-GXXX",
+          ncPins: ["3"],
+          symbolBBox: { minX: -30, minY: -30.5, maxX: 30, maxY: 15 },
+          customPins: [
+            { number: "1", name: "1", x: -20, y: -30, rotation: 270, length: 20 },
+            { number: "2", name: "2", x: 0, y: -30, rotation: 270, length: 20 },
+            { number: "3", name: "3", x: 20, y: -30, rotation: 270, length: 20 }
+          ]
+        },
+        { ref: "R1", value: "10k", symbol: "RES", footprint: "R0603" },
+        { ref: "R2", value: "10k", symbol: "RES", footprint: "R0603" }
+      ],
+      nets: {
+        VDD: ["S1.1", "R1.1"],
+        VLOAD_RAW: ["S1.2", "R2.1"],
+        GND: ["R1.2", "R2.2"]
+      },
+      sch: {
+        autoWire: true,
+        autoPlaceGroups: [["S1", "R1", "R2"]],
+        place: [],
+        wires: []
+      }
+    });
+    const wiredSs = autoWireSchematic(autoPlaceSchematic(ssSpec));
+    assert.deepEqual([...getLastAutoWireUnresolvedPins()], []);
+    const ssReport = runPrewriteConnectivityGate(wiredSs);
+    assert.equal(ssReport.errors.filter((e) => e.code === "PRE003" || e.code === "PRE007").length, 0,
+      `SS-12F15 不应触发 PRE003/PRE007: ${JSON.stringify(ssReport.errors)}`);
+  });
+
+  it("edgeAccess 缺少多个数值字段时一次性报齐并提示非侧插开关改用 pcb.place", () => {
+    assert.throws(
+      () => validateDesignSpec({
+        projectName: "edge_access_batch_err",
+        board: { widthMm: 50, heightMm: 30, layers: 2 },
+        components: [{ ref: "S1", value: "KCD1", symbol: "RES", footprint: "R0603" }],
+        nets: {},
+        sch: { autoWire: true, place: [], wires: [] },
+        pcb: {
+          edgeAccess: [{ ref: "S1", edge: "bottom" } as never]
+        }
+      }),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        return msg.includes("maxInsetMil") && msg.includes("mouthXMil") &&
+          msg.includes("mouthYMil") && msg.includes("outwardAngle") &&
+          msg.includes("pcb.place");
+      }
+    );
   });
 });

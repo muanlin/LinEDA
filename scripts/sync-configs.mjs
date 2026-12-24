@@ -14,7 +14,7 @@ const readOnlyTools = [
   "eda_lib_search", "eda_lib_resolve", "eda_lib_pins", "eda_lib_footprint", "eda_lib_cbb",
   "eda_verify_all", "eda_verify_erc", "eda_verify_netlist", "eda_verify_drc", "eda_quality_audit",
   "eda_client_netlist", "eda_client_drc", "eda_pcb_ratlines", "eda_render_screenshot",
-  "eda_delivery_report", "eda_design_rules", "eda_circuit_blocks", "eda_research", "web_search", "web_fetch",
+  "eda_delivery_report", "eda_retrospect", "eda_design_rules", "eda_circuit_blocks", "eda_circuit_calc", "eda_research", "web_search", "web_fetch",
   "eda_workflow_stage", "eda_skill_guide", "eda_skill_check"
 ];
 const buildTools = [
@@ -64,8 +64,9 @@ const loop = (maxSteps, maxToolCalls, budgetRunwaySteps, workspaceRules) => plug
   maxSteps,
   initialTools: [
     "update_plan", "question", "read_file", "eda_workflow_stage", "eda_design_rules", "eda_circuit_blocks",
-    "eda_decision_log", "eda_research", "eda_lib_search", "eda_lib_resolve", "eda_design_plan",
-    "eda_design_workflow", "eda_project_build", "eda_project_inspect", "eda_route_design", "eda_verify_all"
+    "eda_circuit_calc", "eda_decision_log", "eda_research", "eda_lib_search", "eda_lib_resolve", "eda_lib_footprint",
+    "eda_design_plan", "eda_design_workflow", "eda_project_build", "eda_project_inspect", "eda_route_design",
+    "eda_pcb_ratlines", "eda_verify_all", "eda_client_drc", "eda_delivery_report"
   ],
   discoveryTool: "eda_tool_search",
   ...(budgetRunwaySteps === undefined ? {} : { budgetRunwaySteps }),

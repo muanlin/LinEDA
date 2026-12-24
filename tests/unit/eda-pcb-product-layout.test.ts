@@ -40,6 +40,35 @@ test("无料号侧插封装依据触点排与固定脚方向，支持偏心原�
   }
 });
 
+test("卧式接口的数字固定脚须同时满足 NC、面积和跨距，放宽内缩不能掩盖方向错误", () => {
+  const mounts = [-90, 90].map((x, i) => ({ number: String(i + 8), x, y: -70, width: 40, height: 50 }));
+  const port = { ref: "X7", value: "卧式排线座", symbol: "PORT", footprint: "SOCKET", ncPins: ["8", "9"],
+    customPads: [...pads, ...mounts] };
+  assert.equal(connectorProfile(port)?.outwardAngle, 270);
+  assert.equal(connectorProfile({ ...port, value: "直立插座" }), undefined);
+  assert.equal(connectorProfile({ ...port, ncPins: [] }), undefined);
+  assert.equal(connectorProfile({ ...port, customPads: [...pads, ...mounts.map(p => ({ ...p, width: 8 }))] }), undefined);
+  assert.equal(connectorProfile({ ...port, customPads: [...pads, ...mounts.map(p => ({ ...p, x: p.x / 4 }))] }), undefined);
+  const rotated = port.customPads.map(p => ({ ...p, x: -p.y, y: p.x, width: p.height, height: p.width }));
+  assert.equal(connectorProfile({ ...port, customPads: rotated })?.outwardAngle, 0);
+  const access = { ref: "X7", edge: "bottom" as const, mouthXMil: 0, mouthYMil: -95, outwardAngle: 0, maxInsetMil: 200 };
+  const target = { ref: "X7", xMil: 500, yMil: 130, angle: 270, locked: true };
+  const spec: DesignSpec = { projectName: "Socket", board: { widthMm: 30, heightMm: 24 }, components: [port],
+    sch: { place: [], wires: [] }, nets: {}, pcb: { edgeAccess: [access], place: [target], autoPlace: true } };
+  assert.match(checkEdgeAccess(spec)[0]!.message, /outwardAngle 270°.*angle 0°/);
+  const bad = checkEdgeAccess({ ...spec, pcb: { edgeAccess: [{ ...access, maxInsetMil: 8 }], place: [], autoPlace: true } }, true);
+  assert.equal(bad.length, 1);
+  assert.doesNotMatch(bad[0]!.message, /最小内缩/);
+  assert.deepEqual(checkEdgeAccess({ ...spec, pcb: { edgeAccess: [{ ...access, outwardAngle: 270, maxInsetMil: 20 }],
+    place: [{ ...target, angle: 0, yMil: 111 }] } }), []);
+  const actual = { designator: "X7", recordId: "x", value: "", footprintName: port.footprint, footprintUuid: "",
+    layerId: 1, isBottomLayer: false, locked: false, origin: pcbPoint(500, 130), angle: 270, pads: [],
+    bbox: { minX: 400, minY: 20, maxX: 600, maxY: 240 } };
+  const mismatch = changedEdgePlacements({ pcbName: "PCB", relPath: "", components: [actual], warnings: [],
+    hasBottomLayerComponents: false, tracks: [], vias: [] }, spec);
+  assert.match(mismatch[0]!.message, /outwardAngle 270°/);
+});
+
 test("任意封装只给局部口面和板边，宿主求解四边落点，双端信号电路完成试布", () => {
   for (const edge of ["left", "top", "right", "bottom"] as const) {
     const access = { ref: "X7", edge, mouthXMil: 88, mouthYMil: 10, outwardAngle: 0, maxInsetMil: 3 };

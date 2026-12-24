@@ -312,6 +312,10 @@ interface DeliveryAuthoritativeCounts {
   readonly tracks: number;
   readonly vias: number;
   readonly boardSizeMm?: string | undefined;
+  /** 按原理图页归类的实测元件清单（防最终总结页码/耐压/功能张冠李戴） */
+  readonly sheetComponents?: readonly { readonly sheet: string; readonly items: readonly string[] }[] | undefined;
+  /** 实测逐网络引脚连接清单（防最终总结把源极电阻写成栅极下拉等连接幻觉） */
+  readonly netConnections?: readonly { readonly net: string; readonly pins: readonly string[] }[] | undefined;
 }
 
 function renderDeliveryMarkdown(
@@ -362,6 +366,20 @@ function renderDeliveryMarkdown(
     }
   }
 
+  if (counts?.sheetComponents?.length || counts?.netConnections?.length) {
+    lines.push("", "## 6. 权威实测网表与分页速查（最终总结须严格以此为准）");
+    if (counts.sheetComponents?.length) {
+      for (const sc of counts.sheetComponents) {
+        lines.push(`- **${sc.sheet}**：${sc.items.join("、")}`);
+      }
+    }
+    if (counts.netConnections?.length) {
+      for (const nc of counts.netConnections) {
+        lines.push(`- \`${nc.net}\`：${nc.pins.join(", ")}`);
+      }
+    }
+  }
+
   return `${lines.join("\n")}\n`;
 }
 
@@ -405,6 +423,7 @@ export function createEdaWorkflowService(deps: {
       let screenshots: readonly EdaScreenshotItem[] | undefined;
       const wantScreenshots = options?.includeScreenshots === true || Boolean(options?.screenshotOutDir);
       let screenshotsConfirmed = !wantScreenshots;
+      const missingScreenshots: string[] = [];
 
       const manufacture = deps.manufacture;
       const runClientDrc = async (label: string, run?: () => Promise<EdaClientDrcResult>) => {
@@ -424,56 +443,89 @@ export function createEdaWorkflowService(deps: {
         }
       };
 
-      if (options?.runClientChecks) {
-        try {
-          const lines = await manufacture?.queryClientRatlines?.(projectDir, { limit: 20 });
-          if (lines?.ok && (!lines.hasMore || lines.total > 0)) {
-            ratlinesRemaining = lines.total;
-            if (lines.total === 0) verifiedInClient.push("客户端 PCB 飞线为 0");
-            else pendingChecks.push(`客户端仍有 ${lines.total} 条飞线：${lines.unroutedNets.join(", ")}`);
-          } else pendingChecks.push("客户端飞线状态未知");
-        } catch (error) {
-          pendingChecks.push(`客户端飞线未确认：${error instanceof Error ? error.message : String(error)}`);
-        }
-        clientSchDrc = await runClientDrc("客户端原理图 DRC", manufacture ? () => manufacture.runClientSchDrc(projectDir) : undefined);
-        const checkPcbDrc = manufacture?.runClientPcbDrc?.bind(manufacture);
-        clientPcbDrc = await runClientDrc("客户端 PCB DRC", checkPcbDrc ? () => checkPcbDrc(projectDir) : undefined);
-      } else pendingChecks.push("本次未执行客户端飞线、原理图及 PCB DRC");
-      pendingChecks.push("客户端 DFM 默认未执行，投产前另行复核可制造性。");
-      pendingChecks.push("人工确认实物插拔与丝印、装配工艺及功能测试；充电设计另需电芯、恒压、终止与温升实测");
-
-      if (wantScreenshots && manufacture) {
-        try {
-          const cap = await manufacture.captureScreenshots(projectDir, { outDir: options?.screenshotOutDir, doc: "both" });
-          screenshots = cap.images;
-          const native = cap.images.filter((image) => image.source === "client");
-          if (native.length > 0) verifiedInClient.push(`客户端画布已导出 ${native.length} 张 PNG（供后续审图）`);
-          screenshotsConfirmed = cap.ok;
-          for (const [kind, expected] of [["sch", summary.sheets.length], ["pcb", summary.pcbs.length]] as const) {
-            const count = native.filter((image) => image.kind === kind).length;
-            if (count < expected) {
-              screenshotsConfirmed = false;
-              pendingChecks.push(`${kind === "sch" ? "原理图" : "PCB"} 客户端截图仅有 ${count}/${expected} 张，需复核画布`);
-            }
+      const runClientSection = async () => {
+        if (options?.runClientChecks) {
+          try {
+            const lines = await manufacture?.queryClientRatlines?.(projectDir, { limit: 20 });
+            if (lines?.ok && (!lines.hasMore || lines.total > 0)) {
+              ratlinesRemaining = lines.total;
+              if (lines.total === 0) verifiedInClient.push("客户端 PCB 飞线为 0");
+              else pendingChecks.push(`客户端仍有 ${lines.total} 条飞线：${lines.unroutedNets.join(", ")}`);
+            } else pendingChecks.push("客户端飞线状态未知");
+          } catch (error) {
+            pendingChecks.push(`客户端飞线未确认：${error instanceof Error ? error.message : String(error)}`);
           }
-        } catch (err: unknown) {
-          pendingChecks.push(`客户端截图不可用（${err instanceof Error ? err.message : String(err)}）`);
+          clientSchDrc = await runClientDrc("客户端原理图 DRC", manufacture ? () => manufacture.runClientSchDrc(projectDir) : undefined);
+          const checkPcbDrc = manufacture?.runClientPcbDrc?.bind(manufacture);
+          clientPcbDrc = await runClientDrc("客户端 PCB DRC", checkPcbDrc ? () => checkPcbDrc(projectDir) : undefined);
+        } else pendingChecks.push("本次未执行客户端飞线、原理图及 PCB DRC");
+        pendingChecks.push("客户端 DFM 默认未执行，投产前另行复核可制造性。");
+        pendingChecks.push("人工确认实物插拔与丝印、装配工艺及功能测试；充电设计另需电芯、恒压、终止与温升实测");
+
+        if (wantScreenshots && manufacture) {
+          try {
+            const cap = await manufacture.captureScreenshots(projectDir, { outDir: options?.screenshotOutDir, doc: "both" });
+            screenshots = cap.images;
+            const native = cap.images.filter((image) => image.source === "client");
+            if (native.length > 0) verifiedInClient.push(`客户端画布已导出 ${native.length} 张 PNG（供后续审图）`);
+            screenshotsConfirmed = cap.ok && native.length === cap.images.length;
+            for (const [kind, expected] of [["sch", summary.sheets.length], ["pcb", summary.pcbs.length]] as const) {
+              const count = new Set(native.filter(image => image.kind === kind).map(image => image.filePath)).size;
+              if (count < expected) {
+                screenshotsConfirmed = false;
+                missingScreenshots.push(`${kind === "sch" ? "原理图" : "PCB"} 客户端截图仅有 ${count}/${expected} 张，需复核画布`);
+              }
+            }
+          } catch (err: unknown) {
+            pendingChecks.push(`客户端截图不可用（${err instanceof Error ? err.message : String(err)}）`);
+          }
+        } else if (wantScreenshots) {
+          pendingChecks.push("客户端截图服务未启用");
         }
-      } else if (wantScreenshots) {
-        pendingChecks.push("客户端截图服务未启用");
+      };
+
+      if (manufacture?.withReadOnlySessionScope && (options?.runClientChecks || wantScreenshots)) {
+        await manufacture.withReadOnlySessionScope(projectDir, runClientSection);
+      } else {
+        await runClientSection();
       }
+      pendingChecks.push(...missingScreenshots);
 
       const lastManufacturingExport = await manufacture?.getLastManufacturingExport?.(projectDir);
+      const coreArtifactSet = new Set(["gerber", "bom", "cpl"]);
       const requiredArtifacts = options?.requireManufacturingArtifacts ? ["gerber", "bom", "cpl"] : [];
       const missingManufacturing = requiredArtifacts.filter((kind) => !lastManufacturingExport?.nativeArtifacts?.[kind]);
       if (missingManufacturing.length) {
         pendingChecks.push(`当前工程版本缺少已校验的原生制造产物：${missingManufacturing.join(", ")}`);
       }
-      const ok = offlineVerify.ok && screenshotsConfirmed && lastManufacturingExport?.ok !== false &&
-        missingManufacturing.length === 0 &&
-        (!options?.runClientChecks || (ratlinesRemaining === 0 && clientDrcPassed(clientSchDrc) && clientDrcPassed(clientPcbDrc)));
+      const missingReportedArtifacts = lastManufacturingExport?.missingArtifacts ?? [];
+      const missingCoreReported = missingReportedArtifacts.filter((kind) => coreArtifactSet.has(kind));
+      const missingOptionalReported = missingReportedArtifacts.filter((kind) => !coreArtifactSet.has(kind));
+      if (missingOptionalReported.length) {
+        pendingChecks.push(
+          `可选导出产物未生成：${missingOptionalReported.join(", ")}（不影响 Gerber/BOM/CPL 核心制板包，可按需在嘉立创EDA客户端手动导出）`
+        );
+      }
+      for (const w of lastManufacturingExport?.warnings ?? []) {
+        if (w.startsWith("BOM 库存")) pendingChecks.push(w);
+      }
+      const blockers: string[] = [];
+      if (!offlineVerify.ok) blockers.push("离线校验未通过");
+      if (options?.requireManufacturingArtifacts && offlineVerify.pendingLocally?.length) blockers.push(...offlineVerify.pendingLocally);
+      if (!screenshotsConfirmed) blockers.push(...(missingScreenshots.length ? missingScreenshots : ["客户端画布截图不完整"]));
+      const coreExportIncomplete =
+        missingManufacturing.length > 0 ||
+        missingCoreReported.length > 0 ||
+        (lastManufacturingExport?.ok === false && missingOptionalReported.length === 0);
+      if (coreExportIncomplete) blockers.push("当前版本制造产物不完整");
+      if (options?.runClientChecks) {
+        if (ratlinesRemaining !== 0) blockers.push("客户端未确认零飞线");
+        if (!clientDrcPassed(clientSchDrc)) blockers.push("原理图客户端 DRC 未通过");
+        if (!clientDrcPassed(clientPcbDrc)) blockers.push("PCB 客户端 DRC 未通过");
+      }
+      const ok = !blockers.length;
       const baseReport: Omit<EdaDeliveryReport, "markdown"> = {
-        ok,
+        ok, blockers,
         releaseStatus: ok ? "review-pending" : "blocked",
         projectName: summary.projectName,
         projectDir: summary.projectDir,
@@ -497,16 +549,31 @@ export function createEdaWorkflowService(deps: {
         const geom = await deps.eprj3.queryGeometry(projectDir);
         const pcb = geom.pcbs[0];
         if (pcb) {
-          const netSet = new Set<string>();
+          const netMembers = new Map<string, string[]>();
           let connectedPins = 0;
           for (const comp of pcb.components) {
             for (const pad of comp.pads) {
-              if (pad.netName && pad.netName.trim() !== "") {
-                netSet.add(pad.netName.trim());
+              const net = pad.netName?.trim();
+              if (net) {
+                const list = netMembers.get(net) ?? [];
+                list.push(`${comp.designator}.${pad.number}`);
+                netMembers.set(net, list);
                 connectedPins += 1;
               }
             }
           }
+          const sheetComponents = geom.sheets.map((sh) => ({
+            sheet: sh.sheetName,
+            items: sh.components
+              .filter((c) => c.kind === "component")
+              .map((c) => `${c.designator}(${c.value})`)
+          })).filter((sc) => sc.items.length > 0);
+          const netConnections = [...netMembers.entries()]
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([net, pins]) => ({
+              net,
+              pins: [...new Set(pins)].sort((a, b) => a.localeCompare(b))
+            }));
           let boardSizeMm: string | undefined;
           const ob = pcb.outline;
           if (ob && ob.widthMil > 0 && ob.heightMil > 0) {
@@ -516,11 +583,13 @@ export function createEdaWorkflowService(deps: {
           }
           authoritativeCounts = {
             components: pcb.components.length,
-            nets: netSet.size,
+            nets: netMembers.size,
             connectedPins,
             tracks: pcb.tracks.length,
             vias: pcb.vias.length,
-            boardSizeMm
+            boardSizeMm,
+            ...(sheetComponents.length > 0 ? { sheetComponents } : {}),
+            ...(netConnections.length > 0 ? { netConnections } : {})
           };
         }
       } catch {

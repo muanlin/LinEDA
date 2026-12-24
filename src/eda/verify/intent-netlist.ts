@@ -32,22 +32,27 @@ import { collectSemanticPowerNets, isGroundNet, isPowerNetName } from "../shared
 import { roundCoord } from "../eprj3/units.ts";
 import type { ExtractedSchNetlist } from "./erc-lint.ts";
 
-const GND_RE = /^(a|p|d)?gnd(\d*|_.*)?$|^vss(\d*|_.*)?$/i;
-const PWR_RE = /^(vcc|vdd|vbus|vin|vout|vbat|\+?3v3|\+?5v|\+?12v|\+?24v|\+?1v8)$/i;
 const SW_PIN_RE = /^(sw|lx|ph|switch)(\d*)$/i;
 const BOOT_PIN_RE = /^(boot|bst|btst)(\d*)$/i;
 const RT_PIN_RE = /^(rt|rt\/clk|freq|fset|osc)$/i;
-const isCapacitor = (ref: string, symbol = "") => /^(?:C|CAP|CAPACITOR)$/i.test(symbol) ||
+const isCapacitor = (ref: string, symbol = "", footprint = "") => /^(?:C|CAP|CAPACITOR)$/i.test(symbol) ||
+  /^C(?:0201|0402|0603|0805|1206|1210)\b|^CAP[-_]/i.test(footprint) ||
   /^C(?:\d|[A-Z_]*\d|BOOT|IN|OUT|FF|COMP|DEC)/i.test(ref);
-const isResistor = (ref: string, symbol = "") => /^(?:R|RES|RESISTOR)$/i.test(symbol) ||
-  /^R(?:\d|[A-Z_]*\d|FB|EN|RT|PU|PD|LED)/i.test(ref);
+const isResistor = (ref: string, symbol = "", footprint = "") => /^(?:R|RES|RESISTOR)$/i.test(symbol) ||
+  /^R(?:0201|0402|0603|0805|1206|1210|2010|2512)\b|^RES[-_]/i.test(footprint) ||
+  /^R(?:\d|[A-Z_]*\d|FB|EN|RT|PU|PD|LED|CHG|STD|PROG|CC|LIM|SENSE|SHUNT|GATE|DRV)/i.test(ref);
 
 function parseLeadingEngineeringValue(raw: string): number | undefined {
   const direct = parseEngineeringValue(raw);
   if (direct !== undefined) return direct;
-  const tokenMatch = /(\d+(?:\.\d+)?[pnuµmrkMG]?(?:Ω|ohm|ohms|f|h)?|\d+[pnuµmrkMG]\d+)/i.exec(raw);
-  if (!tokenMatch) return undefined;
-  return parseEngineeringValue(tokenMatch[1]!);
+  // 优先匹配带工程量级/单位后缀的标称值，避免 "0603 10kΩ" 误捕获封装码 0603
+  const qualified = /(?:^|[\s/,_-])(\d+(?:\.\d+)?(?:[pnuµμmkMG](?:Ω|ohm|ohms|f|h)?|(?:Ω|ohm|ohms|f|h))|\d+[pnuµμrkMG]\d+)(?=$|[\s/,_-]|%)/i.exec(raw);
+  if (qualified?.[1]) {
+    const val = parseEngineeringValue(qualified[1]);
+    if (val !== undefined) return val;
+  }
+  const firstToken = raw.trim().split(/[\s/,]+/)[0];
+  return firstToken ? parseEngineeringValue(firstToken) : undefined;
 }
 
 export function runNetlistAudit(
@@ -256,7 +261,7 @@ export function runDesignIntentGate(
   // I003 自动兜底：按真实符号引脚名识别阳极(A/+)与阴极(K/-)（兼容嘉立创官方 LED 常见 1=K, 2=A 以及预设 1=A, 2=K）
   const semanticPowerNets = spec ? collectSemanticPowerNets(spec) : undefined;
   const isPowerNet = (net: string): boolean =>
-    Boolean(semanticPowerNets?.has(net.trim())) || isPowerNetName(net) || PWR_RE.test(net);
+    Boolean(semanticPowerNets?.has(net.trim())) || isPowerNetName(net);
   const flaggedLedRefs = new Set<string>();
   for (const [ref, info] of schCompMap.entries()) {
     const specComp = specCompMap.get(ref);
@@ -312,8 +317,8 @@ export function runDesignIntentGate(
   }
 
   // I006–I009 自动兜底：检测所有带 SW/BOOT/RT 引脚的 DC-DC/Buck 开关电源 IC 拓扑暗知识
-  const isCapRef = (ref: string) => isCapacitor(ref, specCompMap.get(ref)?.symbol);
-  const isResRef = (ref: string) => isResistor(ref, specCompMap.get(ref)?.symbol);
+  const isCapRef = (ref: string) => isCapacitor(ref, specCompMap.get(ref)?.symbol, specCompMap.get(ref)?.footprint);
+  const isResRef = (ref: string) => isResistor(ref, specCompMap.get(ref)?.symbol, specCompMap.get(ref)?.footprint);
   const isCatchDiodeRef = (ref: string): boolean => {
     const sc = specCompMap.get(ref);
     const info = schCompMap.get(ref);
@@ -387,7 +392,7 @@ export function runDesignIntentGate(
       for (const capRef of swCapRefs) {
         const [n1, n2] = getTwoPinNets(capRef);
         const otherNet = n1 === swNet ? n2 : n2 === swNet ? n1 : undefined;
-        if (otherNet && GND_RE.test(otherNet)) {
+        if (otherNet && isGroundNet(otherNet)) {
           const capValRaw = getCompValue(capRef);
           const capFarads = parseLeadingEngineeringValue(capValRaw);
           // 10 nF 以上对地电容绝不是 RC 吸收网络，而是误接的去耦/滤波电容
@@ -433,10 +438,10 @@ export function runDesignIntentGate(
         if (!kPin || !aPin) continue;
         const kNet = schNetlist.pinToNet.get(`${diodeRef}.${kPin.number}`);
         const aNet = schNetlist.pinToNet.get(`${diodeRef}.${aPin.number}`);
-        if (kNet === swNet && aNet && GND_RE.test(aNet)) {
+        if (kNet === swNet && aNet && isGroundNet(aNet)) {
           hasValidCatchDiode = true;
         }
-        if (aNet === swNet && kNet && GND_RE.test(kNet)) {
+        if (aNet === swNet && kNet && isGroundNet(kNet)) {
           findings.push({
             gate: "intent",
             code: "I009",
@@ -472,7 +477,7 @@ export function runDesignIntentGate(
       for (const resRef of rtResRefs) {
         const [n1, n2] = getTwoPinNets(resRef);
         const otherNet = n1 === rtNet ? n2 : n2 === rtNet ? n1 : undefined;
-        if (!otherNet || !GND_RE.test(otherNet)) {
+        if (!otherNet || !isGroundNet(otherNet)) {
           findings.push({
             gate: "intent",
             code: "I008",
@@ -505,8 +510,8 @@ export function checkDeclaredIntent(
   const findings: EdaVerifyFinding[] = [];
   const specCompMap = new Map(spec.components.map(c => [c.ref, c]));
   const getCompValue = (ref: string) => specCompMap.get(ref)?.value ?? schCompMap.get(ref)?.value ?? "";
-  const isCapRef = (ref: string) => isCapacitor(ref, specCompMap.get(ref)?.symbol);
-  const isResRef = (ref: string) => isResistor(ref, specCompMap.get(ref)?.symbol);
+  const isCapRef = (ref: string) => isCapacitor(ref, specCompMap.get(ref)?.symbol, specCompMap.get(ref)?.footprint);
+  const isResRef = (ref: string) => isResistor(ref, specCompMap.get(ref)?.symbol, specCompMap.get(ref)?.footprint);
   const power = collectSemanticPowerNets(spec);
   const members = new Map<string, number>();
   for (const net of pinToNet.values()) members.set(net, (members.get(net) ?? 0) + 1);
@@ -568,8 +573,8 @@ export function checkDeclaredIntent(
           }
           const [n1, n2] = getTwoPinNets(resRef);
           const connectsCcAndGnd =
-            (n1 === ccNet && n2 !== undefined && GND_RE.test(n2)) ||
-            (n2 === ccNet && n1 !== undefined && GND_RE.test(n1));
+            (n1 === ccNet && n2 !== undefined && isGroundNet(n2)) ||
+            (n2 === ccNet && n1 !== undefined && isGroundNet(n1));
           if (!connectsCcAndGnd) {
             findings.push({
               gate: "intent",
@@ -748,13 +753,15 @@ export function checkDeclaredIntent(
         });
         const resRefs = rule.refs.filter((ref) => isResRef(ref) && !ledRefs.includes(ref));
         if (!ledRefs.length || !resRefs.length) {
+          const missing = !ledRefs.length && !resRefs.length ? "LED 与限流电阻"
+            : !ledRefs.length ? "LED" : "限流电阻";
           findings.push({
             gate: "intent",
             code: "I003",
             severity: "error",
-            message: "LED 限流意图缺少有效的 LED、限流电阻或引用器件",
+            message: `LED 限流意图缺少有效的${missing}（refs=[${rule.refs.join(", ")}]）`,
             objects: [...rule.refs],
-            fixHint: "请核对意图中的 LED 和电阻位号"
+            fixHint: "每条 led_current_limit 规则的 refs 应包含 [LED位号, 直接串联限流电阻位号]，且器件需在 components 中声明对应 LED/电阻封装或位号"
           });
           break;
         }
@@ -764,7 +771,7 @@ export function checkDeclaredIntent(
           // 独立串联节点只能连接这两个端点，电阻并联、浮空或多路共用均不能通过。
           if (!ln[0] || !ln[1] || !rn[0] || !rn[1] || new Set([...ln, ...rn]).size !== 3) return false;
           return ln.some(net => net !== undefined && members.get(net) === 2 &&
-            !isGroundNet(net) && !power.has(net) && !PWR_RE.test(net) && rn.includes(net));
+            !isGroundNet(net) && !power.has(net) && !isPowerNetName(net) && rn.includes(net));
         };
         const used = new Set<string>();
         for (const led of ledRefs) {

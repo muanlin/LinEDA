@@ -9,6 +9,7 @@
 
 import { readFile } from "node:fs/promises";
 import { basename, isAbsolute, relative, resolve } from "node:path";
+import { projectQuery } from "../shared/role-query.ts";
 import {
   definePlugin,
   defineRichTool,
@@ -256,6 +257,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
       const disposers = [
         tools.register({
           name: "eda_client_netlist",
+          metadata: projectQuery,
           description: "通过嘉立创EDA专业版无头会话导出客户端原生原理图网表（只读）。",
           parameters: {
             type: "object",
@@ -273,6 +275,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
 
         tools.register({
           name: "eda_client_drc",
+          metadata: projectQuery,
           description:
             "只读检查原理图或 PCB 的客户端 DRC。nativeDistance、nativeClearance 是客户端原始值，禁止直接标为 mm 或 mil；用真实焊盘几何和规则核对。",
           parameters: {
@@ -451,6 +454,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
 
         tools.register({
           name: "eda_pcb_ratlines",
+          metadata: projectQuery,
           description:
             "通过官方 PCB_Document.getRatlines 与 PCB_Net.getNetLength 查询客户端实时剩余未连飞线及关键网络走线长度（只读）。返回的 connections 标明每条飞线两端是哪个焊盘/过孔及所在层，指定 net 和 planRepair=true 才尝试按现有铜线寻路，operations 是待复核的单网候选。",
           parameters: {
@@ -863,6 +867,14 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
                 description: "破坏性操作：清空全部旧走线和过孔后整板重布（默认 false）。仅当用户明确要求整板重布并确认可丢弃现有铜线时才设 true；失败后不得以此重试"
               },
               verifyOnly: { type: "boolean", description: "只回读当前会话中待核对的布线批次，不执行布线或再次保存" },
+              acknowledgePartial: {
+                type: "boolean",
+                description: "仅配合 verifyOnly=true 使用：当客户端已明确确认保存且磁盘可读时，由主模型确认接受部分落盘状态并解除 pending 锁，以便后续直接用 eda_pcb_transaction 局部补线与铺铜"
+              },
+              forceClearPending: {
+                type: "boolean",
+                description: "仅配合 verifyOnly=true 使用：当客户端异常断连导致未确认保存且用户已在客户端人工复核当前状态时，强制清理遗留 pending 锁（不重发整板布线）"
+              },
               resumePending: {
                 type: "boolean",
                 description: "仅在上次结果明确允许、客户端确认保存且磁盘已部分落盘时增量重算一次。不能与 verifyOnly、clearExisting 或 save=false 同用"
@@ -890,6 +902,8 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               save,
               signal,
               verifyOnly: args["verifyOnly"] === true,
+              acknowledgePartial: args["acknowledgePartial"] === true,
+              forceClearPending: args["forceClearPending"] === true,
               resumePending: args["resumePending"] === true,
               ...(strategy ? { strategy } : {}),
               ...(typeof args["clearExisting"] === "boolean" ? { clearExisting: args["clearExisting"] } : {}),
@@ -911,6 +925,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
         tools.register(
           defineRichTool({
             name: "eda_render_screenshot",
+            metadata: projectQuery,
             description:
               "导出原理图、PCB 画布、2D 仿真板图或 3D 多视角渲染高清 PNG 截图（支持局部区域 region 放大特写），并返回多模态图像产物供视觉自检（只读）。",
             parameters: {
@@ -1002,11 +1017,17 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
                 alt: `${img.kind.toUpperCase()} screenshot of ${projectDir}`,
                 detail: "high" as const
               })));
+              const offline = res.images.filter(img => img.source !== "client").map(img => img.title);
+              const native = res.ok && !offline.length && res.images.length > 0;
               return {
-                output: JSON.stringify({
-                  ...res,
+                ...edaToolOutput(withEdaOutcome({
+                  ...res, native, offline,
                   hint: "PNG 已作为图像附件返回，文件位置见 images。具备视觉能力时审查所请求的图面，发现缺陷修复后再截图。若模型无法查看图像，请将文件路径交给用户人工复核，继续以网表、飞线和 DRC 检查电气结果。工程未变化时不要反复截图或用几何查询猜测画面。eda-shot-* 仅为附件标识，不能用 read_tool_output 或 read_file 读取。"
-                }),
+                }, {
+                  status: native ? "succeeded" : "partial",
+                  summary: native ? "已取得客户端画布" : "客户端截图未齐，离线预览不能替代原生截图",
+                  nextStep: native ? "逐页复核截图。" : "核对 images 中的来源及失败原因，补齐客户端截图后重新验收。"
+                })),
                 artifacts,
                 contentParts
               };
@@ -1017,7 +1038,7 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
         tools.register(defineRichTool({
           name: "eda_export_mfg",
           description:
-            "导出嘉立创原生制造与图纸交付包（离线审核 BOM CSV + 客户端原生 Gerber / BOM / 坐标文件 CPL，及可选原理图 PDF/SVG、PCB 矢量 PDF、3D STEP 模型与交互式 iBOM，需 Build 模式与人工审批）。",
+            "导出嘉立创原生制造与图纸交付包（离线审核 BOM CSV + 客户端原生 Gerber / BOM / 坐标文件 CPL，及可选原理图 PDF/SVG、PCB 矢量 PDF、3D STEP 与交互式 iBOM，需 Build 模式与人工审批）。常规投产交付默认只导出 gerber/bom/cpl（约 5 秒）；除非用户明确要求，不要启用 includePcbPdf（客户端矢量 PDF 渲染易超时）或 includeIbom（约 65 MB 离线 WASM 网页）。",
           parameters: {
             type: "object",
             properties: {
@@ -1026,11 +1047,11 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
               includeGerber: { type: "boolean", description: "导出原生制板 Gerber 压缩包（默认 true）" },
               includeBom: { type: "boolean", description: "导出原生 BOM + 离线审核 BOM（默认 true）" },
               includeCpl: { type: "boolean", description: "导出原生 SMT 坐标文件 CPL（默认 true）" },
-              includeSchPdf: { type: "boolean", description: "导出原生原理图 PDF 文档（默认 false）" },
+              includeSchPdf: { type: "boolean", description: "导出原生原理图 PDF 文档（默认 false，仅用户明确要求时开启）" },
               includeSchSvg: { type: "boolean", description: "导出原生原理图矢量 SVG（默认 false）" },
-              includePcbPdf: { type: "boolean", description: "导出原生 PCB 矢量/装配图 PDF（默认 false）" },
+              includePcbPdf: { type: "boolean", description: "导出原生 PCB 矢量/装配图 PDF（默认 false；部分客户端版本易 180s 超时且非制板必需，非用户明确要求勿开）" },
               includeStep3d: { type: "boolean", description: "导出原生 PCB 3D STEP 模型文件（默认 false）" },
-              includeIbom: { type: "boolean", description: "导出原生交互式 BOM (iBOM)（默认 false）" },
+              includeIbom: { type: "boolean", description: "导出原生交互式 BOM (iBOM)（默认 false；单文件约 65 MB，非用户明确要求勿开）" },
               includeDsn: { type: "boolean", description: "导出 Specctra DSN 自动布线交换文件（默认 false）" },
               includeOdb: { type: "boolean", description: "导出 ODB++ 制造数据包（默认 false）" },
               includeIpcD356A: { type: "boolean", description: "导出 IPC-D-356A 电气测试网表文件（默认 false）" }
@@ -1056,10 +1077,21 @@ export function createEdaManufacturePlugin(): PluginDefinition<EdaManufacturePlu
             for (const f of res.exportedFiles) {
               recordArtifactChange(f, "create", "制造/图纸导出");
             }
+            const coreKinds = new Set(["gerber", "bom", "cpl"]);
+            const missingCore = (res.missingArtifacts ?? []).filter((k) => coreKinds.has(k));
+            const onlyOptionalMissing = !res.ok && missingCore.length === 0 && (res.missingArtifacts?.length ?? 0) > 0;
             return edaToolOutput(withEdaOutcome({ ...res }, {
               status: res.ok ? "succeeded" : "partial",
-              summary: res.ok ? "制造文件已导出。" : res.warnings.join("；") || "制造产物未全部确认。",
-              nextStep: res.ok ? "核对交付报告中的制造文件。" : "检查 missingArtifacts 和 warnings，勿宣称已完成交付。"
+              summary: res.ok
+                ? "制造文件已导出。"
+                : onlyOptionalMissing
+                  ? `核心制板产物已就绪，仅可选文档未生成（${(res.missingArtifacts ?? []).join(", ")}）。`
+                  : res.warnings.join("；") || "制造产物未全部确认。",
+              nextStep: res.ok
+                ? "核对交付报告中的制造文件。"
+                : onlyOptionalMissing
+                  ? "核心 Gerber/BOM/CPL 已齐全且缓存保留，无需重复重试超时可选文档；直接调用 eda_delivery_report 生成交付报告并披露缺失的可选文档。"
+                  : "检查 missingArtifacts 和 warnings，勿宣称已完成交付。"
             }));
           }
         })),

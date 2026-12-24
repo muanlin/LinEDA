@@ -336,7 +336,9 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
         name: "eda_render_screenshot",
         rawArguments: JSON.stringify({ projectDir: "demo", outDir: "shots", doc: "both" })
       });
-      assert.equal(shotRes.ok, true);
+      assert.equal(shotRes.ok, false);
+      assert.equal(shotRes.outcome?.status, "unknown");
+      assert.match(shotRes.output, /"source":"offline"/);
       assert.equal(shotRes.artifacts?.length, 2);
       assert.equal(shotRes.artifacts?.[0]?.kind, "image");
       assert.equal(shotRes.contentParts?.length, 2);
@@ -352,7 +354,7 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
         name: "eda_render_screenshot",
         rawArguments: JSON.stringify({ projectDir: "demo" })
       });
-      assert.equal(archivedShot.ok, true, archivedShot.output);
+      assert.equal(archivedShot.outcome?.status, "unknown");
       const outputDir = join(workDir, "output", "demo");
       const paths = archivedShot.artifacts?.map(({ path }) => path) ?? [];
       assert.equal(paths.length, 2);
@@ -399,7 +401,9 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
         name: "eda_delivery_report",
         rawArguments: JSON.stringify({ projectDir: "demo", runClientChecks: true, requireManufacturingArtifacts: true })
       });
-      assert.equal(reportRes.ok, true);
+      assert.equal(reportRes.ok, false);
+      assert.equal(reportRes.outcome?.status, "unknown");
+      assert.match(reportRes.output, /"releaseStatus":"blocked"/);
       assert.match(reportRes.output, /本地离线引擎已证明/);
       assert.match(reportRes.output, /嘉立创EDA客户端已复核/);
       assert.match(reportRes.output, /必须交由嘉立创EDA客户端与人工复核/);
@@ -408,6 +412,21 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
       assert.match(reportRes.output, /客户端 DFM/);
 
       const manufacture = runtime.getService(EdaManufactureServiceKey);
+      const capture = manufacture.captureScreenshots;
+      try {
+        manufacture.captureScreenshots = async () => ({
+          ok: true, outDir: workDir, images: [
+            { kind: "sch", source: "offline", title: "P1", filePath: "preview.png", anchorSummary: "" },
+            { kind: "pcb", source: "client", title: "PCB1", filePath: "board.png", anchorSummary: "" }
+          ]
+        });
+        const result = await executor.execute({ id: "missing-native", name: "eda_delivery_report",
+          rawArguments: JSON.stringify({ projectDir: "demo", includeScreenshots: true }) });
+        const header = JSON.parse(result.output.split("\n")[0]!);
+        assert.equal(header.releaseStatus, "blocked");
+        assert.match(header.blockers.join(" "), /原理图 客户端截图仅有 0\//);
+        assert.equal(header.outcome.status, "partial");
+      } finally { manufacture.captureScreenshots = capture; }
       const previousDrc = manufacture.runClientPcbDrc!;
       try {
         manufacture.runClientPcbDrc = async () => ({
@@ -444,7 +463,8 @@ test("Phase 5: 制造交付、多模态截图产物、防震荡收敛与三角�
         name: "eda_delivery_report",
         rawArguments: JSON.stringify({ projectDir: "demo", saveReport: true, requireManufacturingArtifacts: true })
       });
-      assert.equal(archivedReport.ok, true, archivedReport.output);
+      assert.equal(archivedReport.outcome?.status, "unknown", archivedReport.output);
+      assert.match(archivedReport.output, /离线校验未通过/);
       const reportPath = join(outputDir, "reports", "delivery.md");
       assert.ok(archivedReport.output.includes(join("output", "demo", "reports", "delivery.md")));
       assert.match(await readFile(reportPath, "utf8"), /本次请求的原生产物齐全/);

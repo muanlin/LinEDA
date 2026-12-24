@@ -9,6 +9,8 @@ import type {
   BoundingBox2D,
   DesignBoardSpec,
   DesignComponentSpec,
+  DesignElectricalLdoSpec,
+  DesignElectricalSpec,
   DesignIntentRule,
   DesignPadSpec,
   DesignPcbAutoPlaceOptions,
@@ -142,6 +144,7 @@ function parseCustomPads(raw: unknown, ctx: string): readonly DesignPadSpec[] | 
     const sub = `${ctx}.customPads[${idx}]`;
     if (!isRecord(item)) throw new Error(`${sub} 必须是对象`);
     const layerId = optNumber(item, "layerId", sub);
+    const padAngleDeg = optNumber(item, "padAngleDeg", sub);
     const holeDiameter = optNumber(item, "holeDiameter", sub);
     const shapeRaw = optString(item, "shape", sub);
     if (
@@ -159,6 +162,7 @@ function parseCustomPads(raw: unknown, ctx: string): readonly DesignPadSpec[] | 
       y: reqNumber(item, "y", sub),
       width: reqNumber(item, "width", sub),
       height: reqNumber(item, "height", sub),
+      ...(padAngleDeg !== undefined && padAngleDeg !== 0 ? { padAngleDeg } : {}),
       ...(layerId !== undefined ? { layerId } : {}),
       ...(holeDiameter !== undefined ? { holeDiameter } : {}),
       ...(shapeRaw !== undefined ? { shape: shapeRaw } : {})
@@ -304,6 +308,15 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
     seenRefs.add(ref);
     const lcsc = optString(item, "lcsc", ctx);
     const device = optString(item, "device", ctx);
+    const libraryValue = optString(item, "libraryValue", ctx);
+    const voltageRating = optString(item, "voltageRating", ctx);
+    const lifecycleRaw = optString(item, "lifecycle", ctx);
+    const lifecycle =
+      lifecycleRaw === "flagged" || lifecycleRaw === "unreported" || lifecycleRaw === "unknown"
+        ? lifecycleRaw
+        : undefined;
+    const stockRaw = optNumber(item, "stock", ctx);
+    const stock = stockRaw !== undefined && stockRaw >= 0 ? stockRaw : undefined;
     let ncPins: readonly string[] | undefined;
     if (item["ncPins"] !== undefined) {
       if (!Array.isArray(item["ncPins"])) throw new Error(`${ctx}.ncPins 必须是字符串数组`);
@@ -337,6 +350,10 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
       footprint: reqString(item, "footprint", ctx),
       ...(lcsc !== undefined ? { lcsc } : {}),
       ...(device !== undefined ? { device } : {}),
+      ...(libraryValue !== undefined ? { libraryValue } : {}),
+      ...(voltageRating !== undefined ? { voltageRating } : {}),
+      ...(lifecycle !== undefined ? { lifecycle } : {}),
+      ...(stock !== undefined ? { stock } : {}),
       ...(ncPins !== undefined ? { ncPins } : {}),
       ...(customPins !== undefined ? { customPins } : {}),
       ...(customPads !== undefined ? { customPads } : {}),
@@ -557,12 +574,28 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
         if (edge !== "left" && edge !== "right" && edge !== "top" && edge !== "bottom") {
           throw new Error(`${ctx} 的 edge 必须是 left、right、top 或 bottom`);
         }
-        const maxInsetMil = reqNumber(entry, "maxInsetMil", ctx);
+        const missingFields: string[] = [];
+        const checkFinite = (key: "maxInsetMil" | "mouthXMil" | "mouthYMil" | "outwardAngle"): number => {
+          const val = entry[key];
+          if (typeof val !== "number" || !Number.isFinite(val)) {
+            missingFields.push(key);
+            return Number.NaN;
+          }
+          return val;
+        };
+        const maxInsetMil = checkFinite("maxInsetMil");
+        const mouthXMil = checkFinite("mouthXMil");
+        const mouthYMil = checkFinite("mouthYMil");
+        const outwardAngle = checkFinite("outwardAngle");
+        if (missingFields.length) {
+          throw new Error(
+            `${ctx}（${ref}）缺少或无效数值字段：${missingFields.join("、")}。edgeAccess 仅用于带物理插口面的侧插板边连接器，且必须同时提供有限数字 mouthXMil、mouthYMil、outwardAngle、maxInsetMil；普通开关或无侧插口器件请勿列入 edgeAccess，改用 pcb.place 锁定坐标`
+          );
+        }
         if (maxInsetMil < 0 || !components.some((part) => part.ref === ref)) {
           throw new Error(`${ctx} 需要有效位号及非负 maxInsetMil`);
         }
-        return { ref, edge, maxInsetMil, mouthXMil: reqNumber(entry, "mouthXMil", ctx),
-          mouthYMil: reqNumber(entry, "mouthYMil", ctx), outwardAngle: reqNumber(entry, "outwardAngle", ctx) };
+        return { ref, edge, maxInsetMil, mouthXMil, mouthYMil, outwardAngle };
       });
     }
     let autoPlace: boolean | DesignPcbAutoPlaceOptions | undefined;
@@ -753,6 +786,124 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
     }
     batteryCharging = { chargerRef, cellMaxChargeVoltage, cellMaxChargeCurrentMa, usbInputLimitMa };
   }
+
+  let electrical: DesignElectricalSpec | undefined;
+  const rawElectrical = raw["electrical"];
+  if (rawElectrical !== undefined) {
+    const ctx = "design.electrical";
+    if (!isRecord(rawElectrical)) throw new Error(`${ctx} 必须是对象`);
+    const optBool = (obj: Record<string, unknown>, key: string, subCtx: string): boolean | undefined => {
+      const v = obj[key];
+      if (v === undefined) return undefined;
+      if (typeof v !== "boolean") throw new Error(`${subCtx}.${key} 必须是布尔值`);
+      return v;
+    };
+    const optPosNum = (
+      obj: Record<string, unknown>,
+      key: string,
+      subCtx: string,
+      allowZero = false
+    ): number | undefined => {
+      const v = optNumber(obj, key, subCtx);
+      if (v === undefined) return undefined;
+      if (allowZero ? v < 0 : v <= 0) {
+        throw new Error(`${subCtx}.${key} 必须是${allowZero ? "非负" : "正"}有限数值`);
+      }
+      return v;
+    };
+
+    let usb: DesignElectricalSpec["usb"];
+    if (rawElectrical["usb"] !== undefined) {
+      const uCtx = `${ctx}.usb`;
+      if (!isRecord(rawElectrical["usb"])) throw new Error(`${uCtx} 必须是对象`);
+      const u = rawElectrical["usb"];
+      const noChargeOnPC = optBool(u, "noChargeOnPC", uCtx);
+      const reversible = optBool(u, "reversible", uCtx);
+      const voltageV = optPosNum(u, "voltageV", uCtx);
+      const pcLimitMa = optPosNum(u, "pcLimitMa", uCtx);
+      const chargerLimitMa = optPosNum(u, "chargerLimitMa", uCtx);
+      const systemMa = optPosNum(u, "systemMa", uCtx, true);
+      const vbusNet = optString(u, "vbusNet", uCtx);
+      usb = {
+        ...(noChargeOnPC !== undefined ? { noChargeOnPC } : {}),
+        ...(reversible !== undefined ? { reversible } : {}),
+        ...(voltageV !== undefined ? { voltageV } : {}),
+        ...(pcLimitMa !== undefined ? { pcLimitMa } : {}),
+        ...(chargerLimitMa !== undefined ? { chargerLimitMa } : {}),
+        ...(systemMa !== undefined ? { systemMa } : {}),
+        ...(vbusNet !== undefined ? { vbusNet } : {})
+      };
+    }
+
+    let battery: DesignElectricalSpec["battery"];
+    if (rawElectrical["battery"] !== undefined) {
+      const bCtx = `${ctx}.battery`;
+      if (!isRecord(rawElectrical["battery"])) throw new Error(`${bCtx} 必须是对象`);
+      const b = rawElectrical["battery"];
+      const chargeMa = optPosNum(b, "chargeMa", bCtx);
+      const chargeV = optPosNum(b, "chargeV", bCtx);
+      const minV = optPosNum(b, "minV", bCtx);
+      const ccMinV = optPosNum(b, "ccMinV", bCtx);
+      const maxChargeMa = optPosNum(b, "maxChargeMa", bCtx);
+      const requireTemp = optBool(b, "requireTemp", bCtx);
+      if (minV !== undefined && ccMinV !== undefined && minV > ccMinV) {
+        throw new Error(`${bCtx}.minV 不能大于 ccMinV`);
+      }
+      battery = {
+        ...(chargeMa !== undefined ? { chargeMa } : {}),
+        ...(chargeV !== undefined ? { chargeV } : {}),
+        ...(minV !== undefined ? { minV } : {}),
+        ...(ccMinV !== undefined ? { ccMinV } : {}),
+        ...(maxChargeMa !== undefined ? { maxChargeMa } : {}),
+        ...(requireTemp !== undefined ? { requireTemp } : {})
+      };
+    }
+
+    let ldos: readonly DesignElectricalLdoSpec[] | undefined;
+    if (rawElectrical["ldos"] !== undefined) {
+      if (!Array.isArray(rawElectrical["ldos"])) throw new Error(`${ctx}.ldos 必须是数组`);
+      const seenRefs = new Set<string>();
+      ldos = rawElectrical["ldos"].map((item, idx) => {
+        const lCtx = `${ctx}.ldos[${idx}]`;
+        if (!isRecord(item)) throw new Error(`${lCtx} 必须是对象`);
+        const ref = reqString(item, "ref", lCtx);
+        if (seenRefs.has(ref)) throw new Error(`${lCtx}.ref 重复声明：${ref}`);
+        seenRefs.add(ref);
+        const vinPin = reqString(item, "vinPin", lCtx);
+        const voutPin = reqString(item, "voutPin", lCtx);
+        if (vinPin === voutPin) throw new Error(`${lCtx} 的 vinPin 与 voutPin 不能相同`);
+        const vinMinV = reqNumber(item, "vinMinV", lCtx);
+        const vinMaxV = reqNumber(item, "vinMaxV", lCtx);
+        const voutV = reqNumber(item, "voutV", lCtx);
+        const ratedMa = reqNumber(item, "ratedMa", lCtx);
+        const dropoutV = reqNumber(item, "dropoutV", lCtx);
+        const peakMa = reqNumber(item, "peakMa", lCtx);
+        const limitW = reqNumber(item, "limitW", lCtx);
+        if (vinMinV <= 0 || vinMaxV < vinMinV || voutV <= 0 || ratedMa <= 0 || dropoutV < 0 || peakMa <= 0 || limitW <= 0) {
+          throw new Error(`${lCtx} 电压、电流、压差与功耗限值范围无效`);
+        }
+        return {
+          ref,
+          source: reqString(item, "source", lCtx),
+          vinPin,
+          voutPin,
+          vinMinV,
+          vinMaxV,
+          voutV,
+          ratedMa,
+          dropoutV,
+          peakMa,
+          limitW
+        };
+      });
+    }
+
+    electrical = {
+      ...(usb !== undefined ? { usb } : {}),
+      ...(battery !== undefined ? { battery } : {}),
+      ...(ldos !== undefined ? { ldos } : {})
+    };
+  }
   return {
     projectName,
     ...(schematicTitle !== undefined ? { schematicTitle } : {}),
@@ -763,6 +914,7 @@ export function validateDesignSpec(raw: unknown): DesignSpec {
     nets,
     ...(evidence !== undefined ? { evidence } : {}),
     ...(batteryCharging ? { batteryCharging } : {}),
+    ...(electrical !== undefined ? { electrical } : {}),
     sch: {
       place: schPlace,
       wires: schWires,

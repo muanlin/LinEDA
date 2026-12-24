@@ -42,7 +42,12 @@ import { asPcbMil, pcbPoint, sheetPoint } from "../../src/eda/eprj3/units.ts";
 import { runLocalDrcGate } from "../../src/eda/verify/local-drc.ts";
 import { runErcAndLint } from "../../src/eda/verify/erc-lint.ts";
 import { runFormatGate } from "../../src/eda/verify/format-gate.ts";
-import { createEdaManufactureService } from "../../src/eda/manufacture/service.ts";
+import { auditExportedBomStock, createEdaManufactureService } from "../../src/eda/manufacture/service.ts";
+import { createEdaVerifyService } from "../../src/eda/verify/service.ts";
+import { createEdaWorkflowService } from "../../src/eda/workflow/orchestrator.ts";
+import { formatDesignRules } from "../../src/eda/workflow/design-rules.ts";
+import { runDesignRoles } from "../../src/eda/workflow/role-design.ts";
+import type { ModelProvider, ModelRequest, ToolDefinition, ToolExecutor } from "lincode/sdk";
 import { createEprj3EngineService } from "../../src/eda/eprj3/service.ts";
 import { applyEprj3Patch } from "../../src/eda/eprj3/patcher.ts";
 import { autoWireSchematic } from "../../src/eda/design/auto-wire.ts";
@@ -57,12 +62,15 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
       "4-Switch Sync Buck-Boost 3.0-12V to 5.0V_2A (TPS63070)"
     );
     assert.equal(sanitizeProjectSegment("///", "Fallback"), "Fallback");
+    assert.equal(sanitizeProjectSegment("灯".repeat(63) + "🔋充电", "PCB1"), "灯".repeat(63));
+    assert.equal(sanitizeProjectSegment("灯".repeat(61) + "._ /说明", "PCB1"), "灯".repeat(61));
 
     const dir = await mkdtemp(join(tmpdir(), "lineda-p1-skel-"));
     try {
       const spec: DesignSpec = {
         projectName: "SanitizeTest",
         schematicTitle: "Buck-Boost 5.0V/2A",
+        pcbTitle: "USB-C 充电区 / 电池座+反接保护 ".repeat(10),
         board: { widthMm: 40, heightMm: 30, layers: 2 },
         components: [
           { ref: "R1", value: "10k", symbol: "RES", footprint: "R0603", lcsc: "C25804" }
@@ -87,6 +95,13 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
         overwrite: true
       });
       assert.equal(skel.schematicTitle, "Buck-Boost 5.0V_2A");
+      assert.ok(skel.pcbTitle.length <= 64);
+      assert.doesNotMatch(skel.pcbTitle, /[/\\]|[._\s]$/);
+      assert.ok(await readFile(join(skel.projectDir, "pcb", skel.pcbTitle + ".epcb2"), "utf8"));
+      await assert.rejects(buildClientSkeletonProject(dir, { ...spec, sheets: ["P1", "p1"] },
+        { projectDir: "duplicate" }), /图页名称重复/);
+      await assert.rejects(buildClientSkeletonProject(dir, { ...spec, sheets: ["长".repeat(65)] },
+        { projectDir: "long" }), /图页名/);
 
       const p1Path = join(skel.projectDir, "sch", "Buck-Boost 5.0V_2A", "P1.esch2");
       const p1Raw = await readFile(p1Path, "utf-8");
@@ -1237,7 +1252,7 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
       await buildEprj3Project(dir, spec, { projectDir: "NativeExpTest", overwrite: true });
 
       let capturedCode = "";
-      let capturedArgs: Record<string, unknown> | undefined;
+      const capturedBatches: Array<Record<string, unknown> | undefined> = [];
       const mockCli: JlcCliService = {
         doctor: async () => ({
           ok: true,
@@ -1251,20 +1266,19 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
         attachOrOpenVisibleSession: async () => ({ sessionId: "v1", headless: false, openedAt: Date.now() }),
         invokeSession: async (_sid, code, opts) => {
           capturedCode = code;
-          capturedArgs = opts?.args;
+          capturedBatches.push(opts?.args);
+          const a = opts?.args ?? {};
+          const items = [
+            ...(a["includeGerber"] ? [{ key: "gerber", filename: "gerber.zip", base64: Buffer.from("PK\x03\x04g").toString("base64") }] : []),
+            ...(a["includePcbPdf"] ? [{ key: "pcbPdf", filename: "pcb_layout.pdf", base64: Buffer.from("%PDF-1.4 pcb").toString("base64") }] : []),
+            ...(a["includeStep3d"] ? [{ key: "step3d", filename: "board_3d.step", base64: Buffer.from("ISO-10303-21;").toString("base64") }] : []),
+            ...(a["includeIbom"] ? [{ key: "ibom", filename: "ibom.html", base64: Buffer.from("<html>ibom</html>").toString("base64") }] : []),
+            ...(a["includeSchPdf"] ? [{ key: "schPdf", filename: "schematic.pdf", base64: Buffer.from("%PDF-1.4 sch").toString("base64") }] : []),
+            ...(a["includeSchSvg"] ? [{ key: "schSvg", filename: "schematic_svg.svg", base64: Buffer.from("<svg/>").toString("base64") }] : [])
+          ];
           return {
             ok: true,
-            value: {
-              items: [
-                { key: "gerber", filename: "gerber.zip", base64: Buffer.from("PK\x03\x04g").toString("base64") },
-                { key: "pcbPdf", filename: "pcb_layout.pdf", base64: Buffer.from("%PDF-1.4 pcb").toString("base64") },
-                { key: "step3d", filename: "board_3d.step", base64: Buffer.from("ISO-10303-21;").toString("base64") },
-                { key: "ibom", filename: "ibom.html", base64: Buffer.from("<html>ibom</html>").toString("base64") },
-                { key: "schPdf", filename: "schematic.pdf", base64: Buffer.from("%PDF-1.4 sch").toString("base64") },
-                { key: "schSvg", filename: "schematic_svg.svg", base64: Buffer.from("<svg/>").toString("base64") }
-              ],
-              errors: []
-            }
+            value: { items, errors: [] }
           };
         },
         closeSession: async () => {},
@@ -1298,9 +1312,10 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
       assert.ok(capturedCode.includes("getInteractiveBomFile"));
       assert.ok(capturedCode.includes("getExportDocumentFile"));
       assert.ok(capturedCode.includes("getSvgFile"));
-      assert.equal(capturedArgs?.["includePcbPdf"], true);
-      assert.equal(capturedArgs?.["includeStep3d"], true);
-      assert.equal(capturedArgs?.["includeSchPdf"], true);
+      assert.ok(capturedBatches.some((b) => b?.["includePcbPdf"] === true));
+      assert.ok(capturedBatches.some((b) => b?.["includeStep3d"] === true));
+      assert.ok(capturedBatches.some((b) => b?.["includeSchPdf"] === true));
+      assert.ok(capturedBatches.length >= 4, "核心制板包与 PDF/3D 应分批导出，避免重型渲染超时拖垮核心文件");
       for (const f of ["gerber.zip", "pcb_layout.pdf", "board_3d.step", "ibom.html", "schematic.pdf", "schematic_svg.svg"]) {
         assert.equal(existsSync(join(dir, "all-out", f)), true, `期望落盘文件 ${f}`);
       }
@@ -1595,5 +1610,324 @@ describe("Phase 1 & Phase 2 实机问题加固测试", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("16. exportManufacturingPackage 同指纹增量合并缓存、可选 pcbPdf 失败不阻塞交付，并自动审计 BOM 零库存/无库存预警", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lineda-mfg-merge-"));
+    try {
+      const spec: DesignSpec = {
+        projectName: "MfgMergeTest",
+        board: { widthMm: 30, heightMm: 20, layers: 2 },
+        components: [{ ref: "R1", value: "10k", symbol: "RES", footprint: "R0603" }],
+        nets: { VCC: ["R1.1"], GND: ["R1.2"] },
+        sch: {
+          autoWire: false,
+          place: [{ ref: "R1", x: 300, y: 300, rotation: 0 }],
+          wires: [
+            { net: "VCC", points: [[260, 300], [280, 300]] },
+            { net: "GND", points: [[320, 300], [340, 300]] }
+          ],
+          flags: [
+            { kind: "power", net: "VCC", x: 260, y: 300 },
+            { kind: "ground", net: "GND", x: 340, y: 300 }
+          ]
+        },
+        pcb: { place: [{ ref: "R1", xMil: 500, yMil: 400 }] }
+      };
+      const built = await buildEprj3Project(dir, spec, { projectDir: "MfgMergeTest", overwrite: true });
+      assert.equal(built.ok, true);
+
+      const bomTsv = [
+        "No.\tQuantity\tComment\tDesignator\tFootprint\tValue\tSupplier Part\tLCSC Stock\tAdd into BOM",
+        "1\t1\t10uF\tC1\tC0805\t10uF\tC15850\t71470\tyes",
+        "2\t1\t10nF\tC7\tC0603\t10nF\tC57112\t0\tyes",
+        "3\t2\tTLC555QDRG4\tU2,U3\tSOIC-8\t\tC7707\t\tyes",
+        "4\t1\tDNP\tR99\tR0603\t0R\tC00000\t0\tno"
+      ].join("\n");
+      const bomAudit = auditExportedBomStock(bomTsv);
+      assert.equal(bomAudit.length, 2);
+      assert.match(bomAudit[0] ?? "", /C7 \(10nF, C57112\)/);
+      assert.doesNotMatch(bomAudit[0] ?? "", /R99/);
+      assert.match(bomAudit[1] ?? "", /U2,U3 \(TLC555QDRG4, C7707\)/);
+
+      const bomUtf16 = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(bomTsv, "utf16le")]);
+      const mockCli: JlcCliService = {
+        doctor: async () => ({
+          ok: true,
+          connected: true,
+          cliPath: "mock",
+          minRequiredVersion: "4.1.94",
+          versionSatisfied: true,
+          message: "ok"
+        }),
+        openHeadlessSession: async () => ({ sessionId: "s-merge", headless: true, openedAt: Date.now() }),
+        attachOrOpenVisibleSession: async () => ({ sessionId: "v-merge", headless: false, openedAt: Date.now() }),
+        invokeSession: async (_sid, _script, opts) => {
+          const a = (opts?.args ?? {}) as Record<string, unknown>;
+          if (a["includePcbPdf"]) {
+            return { ok: false, error: { code: "TIMEOUT", message: "invoke timed out after 180000ms" } };
+          }
+          const items: Array<{ key: string; filename: string; base64: string }> = [];
+          if (a["includeGerber"]) items.push({ key: "gerber", filename: "gerber.zip", base64: Buffer.from("PK-gerber").toString("base64") });
+          if (a["includeBom"]) items.push({ key: "bom", filename: "bom.csv", base64: bomUtf16.toString("base64") });
+          if (a["includeCpl"]) items.push({ key: "cpl", filename: "cpl.csv", base64: Buffer.from("Designator,X,Y\nR1,10,10").toString("base64") });
+          return { ok: true, value: { items, errors: [] } };
+        },
+        closeSession: async () => {},
+        withHeadlessSession: async (_d, fn) => fn({ sessionId: "s-merge", headless: true, openedAt: Date.now() }),
+        listActiveSessions: () => [],
+        listRemoteSessions: async () => [],
+        isLiveWatchEnabled: () => false,
+        setLiveWatch: () => {},
+        closeAllSessions: async () => 0,
+        openVisiblePreview: async () => ({ ok: true, message: "ok" }),
+        queryApiDoc: async (c) => ({ ok: true, className: c, content: "" })
+      };
+
+      const eprj3 = createEprj3EngineService(dir);
+      const verify = createEdaVerifyService(dir);
+      const mfg = createEdaManufactureService(dir, mockCli, eprj3);
+      const wf = createEdaWorkflowService({ eprj3, verify, manufacture: mfg });
+
+      // 第 1 次导出核心制板包（成功）
+      const expCore = await mfg.exportManufacturingPackage("MfgMergeTest", {
+        includeGerber: true,
+        includeBom: true,
+        includeCpl: true
+      });
+      assert.equal(expCore.ok, true);
+      assert.ok(expCore.warnings.some((w) => w.includes("C7 (10nF, C57112)")), "导出 BOM 时应自动产出 0 库存预警");
+
+      // 第 2 次单独补导可选 pcbPdf（模拟 180s 超时）
+      const expPdf = await mfg.exportManufacturingPackage("MfgMergeTest", {
+        includeGerber: false,
+        includeBom: false,
+        includeCpl: false,
+        includePcbPdf: true
+      });
+      assert.equal(expPdf.ok, false);
+      assert.deepEqual(expPdf.missingArtifacts, ["pcbPdf"]);
+
+      // 缓存应保留第 1 次已验证的 gerber/bom/cpl
+      const cached = await mfg.getLastManufacturingExport?.("MfgMergeTest");
+      assert.ok(cached?.nativeArtifacts?.["gerber"]);
+      assert.ok(cached?.nativeArtifacts?.["bom"]);
+      assert.ok(cached?.nativeArtifacts?.["cpl"]);
+
+      // 交付报告不应被可选 pcbPdf 缺失阻塞，且应把可选缺项和 BOM 库存预警写入待复核项
+      const report = await wf.generateDeliveryReport("MfgMergeTest", {
+        designSpec: spec,
+        runClientChecks: false,
+        requireManufacturingArtifacts: true
+      });
+      assert.ok(!(report.blockers ?? []).includes("当前版本制造产物不完整"), `可选 pcbPdf 不应阻塞交付: ${JSON.stringify(report.blockers)}`);
+      assert.ok(report.pendingChecks?.some((p) => p.includes("pcbPdf")), "缺失的可选 pcbPdf 应记入 pendingChecks");
+      assert.ok(report.pendingChecks?.some((p) => p.includes("BOM 库存预警")), "BOM 0 库存预警应透传到交付报告");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("17. MSOP-8-EP (65×65 mil) 自动配置 2×2 散热过孔阵列，紧邻侧脚受限时兜底中心单孔", () => {
+    const mkBoard = (epSize: number, sidePinX: number): Eprj3PcbGeometry => ({
+      pcbName: "EpArrayBoard",
+      relPath: "pcb/PCB1.epcb2",
+      outline: {
+        recordId: "o1",
+        widthMil: asPcbMil(1200),
+        heightMil: asPcbMil(900),
+        bbox: { minX: 0, maxX: 1200, minY: 0, maxY: 900 },
+        polygon: []
+      },
+      components: [
+        {
+          recordId: "u1",
+          designator: "U1",
+          value: "TP4056",
+          footprintName: "MSOP-8-EP",
+          footprintUuid: "fp_u1",
+          origin: pcbPoint(500, 450),
+          angle: 0,
+          layerId: 1,
+          isBottomLayer: false,
+          locked: false,
+          bbox: { minX: 430, maxX: 570, minY: 380, maxY: 520 },
+          pads: [
+            { padId: "ep", number: "EP", netName: "GND", layerId: 1, local: pcbPoint(0, 0), pcbAt: pcbPoint(500, 450), width: asPcbMil(epSize), height: asPcbMil(epSize) },
+            { padId: "p1", number: "1", netName: "VBUS", layerId: 1, local: pcbPoint(-sidePinX, -30), pcbAt: pcbPoint(500 - sidePinX, 420), width: asPcbMil(20), height: asPcbMil(14) },
+            { padId: "p2", number: "2", netName: "PROG", layerId: 1, local: pcbPoint(-sidePinX, -10), pcbAt: pcbPoint(500 - sidePinX, 440), width: asPcbMil(20), height: asPcbMil(14) },
+            { padId: "p3", number: "3", netName: "BAT", layerId: 1, local: pcbPoint(sidePinX, -10), pcbAt: pcbPoint(500 + sidePinX, 440), width: asPcbMil(20), height: asPcbMil(14) },
+            { padId: "p4", number: "4", netName: "CE", layerId: 1, local: pcbPoint(sidePinX, 10), pcbAt: pcbPoint(500 + sidePinX, 460), width: asPcbMil(20), height: asPcbMil(14) }
+          ]
+        }
+      ],
+      tracks: [],
+      vias: [],
+      hasBottomLayerComponents: false,
+      warnings: []
+    });
+
+    const msop = autoRoutePcbGeometry(mkBoard(65, 80));
+    assert.equal(msop.thermalViasAdded, 4, "65×65 mil MSOP-8-EP 应自动打 2×2 散热过孔阵列");
+    const tight = autoRoutePcbGeometry(mkBoard(52, 42));
+    assert.equal(tight.thermalViasAdded, 1, "阵列四角受两侧信号引脚净距阻挡时应兜底打 1 颗中心散热过孔");
+  });
+
+  it("18. app_notes 555 呼吸灯参考电路修正为单 CMOS 555 线性呼吸驱动与 100kΩ 下拉", () => {
+    const notes = formatDesignRules("app_notes");
+    assert.match(notes, /R_A=10k、R_B=470k、C=10uF/);
+    assert.match(notes, /66\.7kΩ/);
+    assert.match(notes, /线性呼吸/);
+    assert.match(notes, /100kΩ/);
+    assert.doesNotMatch(notes, /并经 1MΩ 接地/);
+  });
+
+  it("19. 器件库排序压低停产/车规冷门后缀（如 TLC555QDRG4），并为带耐压/精度修饰的无源件自动开启 preferBasic", async () => {
+    const candidates: EdaLibraryDeviceItem[] = [
+      {
+        uuid: "u-qdrg4",
+        libraryUuid: "sys",
+        name: "TLC555QDRG4",
+        manufacturerPart: "TLC555QDRG4",
+        supplierId: "C7707",
+        symbolUuid: "s1",
+        footprintUuid: "f1",
+        footprintName: "SOIC-8",
+        description: "CMOS 555 Timer"
+      },
+      {
+        uuid: "u-nrnd",
+        libraryUuid: "sys",
+        name: "TLC555CDR",
+        manufacturerPart: "TLC555CDR",
+        supplierId: "C99999",
+        symbolUuid: "s2",
+        footprintUuid: "f2",
+        footprintName: "SOIC-8",
+        description: "CMOS 555 Timer (NRND 不推荐新设计)"
+      },
+      {
+        uuid: "u-idr",
+        libraryUuid: "sys",
+        name: "TLC555IDR",
+        manufacturerPart: "TLC555IDR",
+        supplierId: "C7593",
+        symbolUuid: "s3",
+        footprintUuid: "f3",
+        footprintName: "SOIC-8",
+        description: "CMOS 555 Timer"
+      }
+    ];
+    const ranked = rankAndFilterLibraryItems(candidates, { query: "TLC555", limit: 3 });
+    assert.equal(ranked[0]?.name, "TLC555IDR", "通用检索 TLC555 时商用现货后缀 IDR 应排在车规旧后缀 QDRG4 和 NRND 之前");
+    assert.equal(ranked[2]?.uuid, "u-nrnd", "标明 NRND/不推荐新设计的料应排在末尾");
+
+    const explicitQ = rankAndFilterLibraryItems(candidates, { query: "TLC555QDRG4", limit: 3 });
+    assert.equal(explicitQ[0]?.name, "TLC555QDRG4", "显式点名检索 TLC555QDRG4 时仍应精确排首位");
+
+    const capturedPreferBasic: boolean[] = [];
+    const mockCli: JlcCliService = {
+      doctor: async () => ({
+        ok: true, connected: true, cliPath: "mock", minRequiredVersion: "4.1.94", versionSatisfied: true, message: "ok"
+      }),
+      openHeadlessSession: async () => ({ sessionId: "s-lib", headless: true, openedAt: Date.now() }),
+      attachOrOpenVisibleSession: async () => ({ sessionId: "v-lib", headless: false, openedAt: Date.now() }),
+      invokeSession: async (_sid, _script, opts) => {
+        const sq = (opts?.args as { searchQueries?: Array<{ preferBasic?: boolean }> } | undefined)?.searchQueries ?? [];
+        for (const q of sq) capturedPreferBasic.push(q.preferBasic === true);
+        return { ok: true, value: sq.map(() => []) };
+      },
+      closeSession: async () => {},
+      withHeadlessSession: async (_d, fn) => fn({ sessionId: "s-lib", headless: true, openedAt: Date.now() }),
+      listActiveSessions: () => [],
+      listRemoteSessions: async () => [],
+      isLiveWatchEnabled: () => false,
+      setLiveWatch: () => {},
+      closeAllSessions: async () => 0,
+      openVisiblePreview: async () => ({ ok: true, message: "ok" }),
+      queryApiDoc: async (c) => ({ ok: true, className: c, content: "" })
+    };
+    const lib = createEdaLibraryService(mockCli);
+    await lib.searchDevicesBatch?.([
+      { query: "100uF 10V 1206 MLCC" },
+      { query: "47Ω 0603 1%" },
+      { query: "TLC555IDR" }
+    ]);
+    assert.deepEqual(capturedPreferBasic, [true, true, false], "带耐压/精度修饰的贴片阻容应自动启用 preferBasic，IC 默认关闭");
+  });
+
+  it("20. schematic-designer 可直接查阅 app_notes/circuit_blocks，且 layout-designer 收到精确 boardBoundsMil", async () => {
+    const seenToolNames: string[][] = [];
+    const layoutPayloads: string[] = [];
+    const responses = [
+      {
+        design: {
+          projectName: "fast_555",
+          board: { widthMm: 40, heightMm: 30, layers: 2 },
+          components: [],
+          nets: {},
+          sch: { place: [], wires: [], flags: [] }
+        },
+        decisions: ["采用 app_notes 参数"]
+      },
+      { approved: true, issues: [] },
+      {
+        pcb: {
+          place: [],
+          autoPlace: { trackRules: [{ name: "power", nets: ["VCC"], minMil: 10, defaultMil: 12 }] }
+        },
+        decisions: ["使用 autoPlace 自动落位"]
+      },
+      { approved: true, issues: [] }
+    ];
+    const model: ModelProvider = {
+      name: "scripted-opt",
+      contextWindow: 1_000_000,
+      async complete(req: ModelRequest) {
+        seenToolNames.push((req.tools ?? []).map((t) => t.name));
+        const userText = req.messages.filter((m) => m.role === "user").map((m) => String(m.content)).join("\n");
+        if (userText.includes("boardBoundsMil")) layoutPayloads.push(userText);
+        const next = responses.shift();
+        assert.ok(next !== undefined);
+        return { content: JSON.stringify(next), finishReason: "stop" };
+      }
+    };
+    const toolList: ToolDefinition[] = [
+      "eda_lib_search", "eda_lib_resolve", "eda_research", "eda_design_rules", "eda_circuit_blocks",
+      "eda_design_plan", "eda_project_build", "eda_verify_erc", "eda_route_design",
+      "eda_verify_netlist", "eda_pcb_ratlines", "eda_client_drc", "eda_verify_all", "file_write"
+    ].map((name) => ({
+      name,
+      description: name,
+      parameters: { type: "object", properties: {} },
+      async execute() { throw new Error("unexpected direct exec"); }
+    }));
+    const executor: ToolExecutor = {
+      async execute(call) {
+        const resMap: Record<string, unknown> = {
+          eda_design_plan: { ok: true, planId: "p1" },
+          eda_project_build: { ok: true, written: true, projectDir: "output/fast_555" },
+          eda_verify_erc: { ok: true, errorCount: 0 },
+          eda_route_design: { ok: true },
+          eda_verify_netlist: { ok: true },
+          eda_pcb_ratlines: { ok: true, total: 0 },
+          eda_client_drc: { ok: true, errorCount: 0 },
+          eda_verify_all: { ok: true }
+        };
+        return { callId: call.id, toolName: call.name, ok: true, output: JSON.stringify(resMap[call.name] ?? { ok: true }) };
+      }
+    };
+    const res = await runDesignRoles({
+      brief: "40x30mm 555 呼吸灯",
+      model,
+      registry: { list: () => toolList },
+      executor,
+      signal: new AbortController().signal
+    });
+    assert.equal(res.ok, true);
+    assert.ok(seenToolNames[0]?.includes("eda_design_rules"), "schematic-designer 应能直接调用 eda_design_rules");
+    assert.ok(seenToolNames[0]?.includes("eda_circuit_blocks"), "schematic-designer 应能直接调用 eda_circuit_blocks");
+    assert.ok(!seenToolNames[0]?.includes("file_write"), "schematic-designer 仍严禁接触写文件工具");
+    assert.ok(layoutPayloads.some((p) => p.includes("1574.8") && p.includes("1181.1")), "layout-designer 应收到 40×30mm 对应的精确 boardBoundsMil");
   });
 });

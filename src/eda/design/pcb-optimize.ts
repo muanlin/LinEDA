@@ -13,6 +13,7 @@ import type {
   Eprj3PcbViaGeometry
 } from "../contracts/eda.ts";
 import { pcbPoint, roundCoord } from "../eprj3/units.ts";
+import { quantizedPointKey as ptKey, trackSegmentLength as segLen } from "../shared/pcb-geometry.ts";
 import { getPcbCopperPadGroups, runLocalDrcGate } from "../verify/local-drc.ts";
 import { autoRoutePcbGeometry, type AutoRoutePcbOptions } from "./auto-route.ts";
 import { projectCopper, prepareRouteTracks } from "./route-readback.ts";
@@ -32,14 +33,6 @@ export interface PcbOptimizePlan {
   readonly after: PcbOptimizeMetrics;
   readonly operations: readonly EdaPcbTransactionOp[];
   readonly summary: string;
-}
-
-function segLen(t: Pick<Eprj3PcbTrackGeometry, "start" | "end">): number {
-  return Math.hypot(t.end.x - t.start.x, t.end.y - t.start.y);
-}
-
-function ptKey(x: number, y: number): string {
-  return `${Math.round(x * 10)},${Math.round(y * 10)}`;
 }
 
 function countDrcErrors(pcb: Eprj3PcbGeometry, clearanceMil?: number): number {

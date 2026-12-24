@@ -9,6 +9,8 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { projectQuery } from "../shared/role-query.ts";
+import { ClientDocumentSaveError } from "../cli/instantiator.ts";
 import { materializeDesignSpec } from "../design/project-builder.ts";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import {
@@ -31,6 +33,7 @@ import {
 import { createEprj3EngineService } from "../eprj3/service.ts";
 import { padBounds, roundCoord } from "../eprj3/units.ts";
 import { polishSchematicLabelsInPlace } from "../design/sch-polish.ts";
+import { isGroundNet, isPowerNetName } from "../shared/net-semantics.ts";
 import { edaToolOutput, withEdaOutcome } from "../shared/outcome.ts";
 import { trackRepeatedSignature } from "../shared/convergence.ts";
 
@@ -153,18 +156,36 @@ async function hydrateDesignFromLibrary(
       next["device"] = cached.device.name;
       changed = true;
     }
-    const ref = typeof entry["ref"] === "string" ? entry["ref"] : "?";
-    const declaredValue = typeof entry["value"] === "string" ? entry["value"] : undefined;
-    const valueMismatch = checkPassiveValueMismatch(
-      ref,
-      declaredValue,
-      lcsc,
-      cached.device.name,
-      cached.device.description
-    );
-    if (valueMismatch) {
-      footprintNotes.push(valueMismatch);
+    const libVal =
+      cached.device.libraryValue ??
+      (cached.device.description
+        ? /(?:阻值|容值|电感值)[:：]\s*([^;；,，\s]+)/.exec(cached.device.description)?.[1]?.trim()
+        : undefined);
+    if (entry["libraryValue"] === undefined && libVal) {
+      next["libraryValue"] = libVal;
+      changed = true;
     }
+    const libVoltage =
+      cached.device.ratings?.["Voltage Rating"] ??
+      cached.device.ratings?.["Rated Voltage"] ??
+      cached.device.ratings?.["耐压"] ??
+      cached.device.ratings?.["额定电压"] ??
+      (cached.device.description
+        ? /(?:耐压|额定电压|Voltage Rating)[:：]\s*([^;；,，\s]+)/i.exec(cached.device.description)?.[1]?.trim()
+        : undefined);
+    if (entry["voltageRating"] === undefined && libVoltage) {
+      next["voltageRating"] = libVoltage;
+      changed = true;
+    }
+    if (entry["lifecycle"] === undefined && cached.device.lifecycle) {
+      next["lifecycle"] = cached.device.lifecycle;
+      changed = true;
+    }
+    if (entry["stock"] === undefined && typeof cached.device.stock === "number" && cached.device.stock >= 0) {
+      next["stock"] = cached.device.stock;
+      changed = true;
+    }
+    const ref = typeof entry["ref"] === "string" ? entry["ref"] : "?";
     const declaredFp = typeof entry["footprint"] === "string" ? entry["footprint"].trim() : "";
     if (cached.device.footprintName && (!declaredFp || declaredFp !== cached.device.footprintName)) {
       if (declaredFp) {
@@ -191,62 +212,6 @@ async function hydrateDesignFromLibrary(
     },
     footprintNotes
   };
-}
-
-function parseResistanceOhm(raw: string): number | undefined {
-  const s = raw.trim().replace(/Ω|ohm|ohms/gi, "").replace(/\s+/g, "");
-  const m = /^(\d+(?:\.\d+)?)([kKmMrR])?$/.exec(s);
-  if (!m) return undefined;
-  const num = Number(m[1]);
-  if (!Number.isFinite(num)) return undefined;
-  const unit = (m[2] ?? "").toUpperCase();
-  if (unit === "K") return num * 1e3;
-  if (unit === "M") return num * 1e6;
-  return num;
-}
-
-function parseCapacitanceFarad(raw: string): number | undefined {
-  const s = raw.trim().replace(/\s+/g, "");
-  const m = /^(\d+(?:\.\d+)?)([pPnNuUµμmM])?[fF]$/.exec(s);
-  if (!m) return undefined;
-  const num = Number(m[1]);
-  if (!Number.isFinite(num)) return undefined;
-  const unit = m[2] ?? "";
-  if (unit === "p" || unit === "P") return num * 1e-12;
-  if (unit === "n" || unit === "N") return num * 1e-9;
-  if (unit === "u" || unit === "U" || unit === "µ" || unit === "μ") return num * 1e-6;
-  if (unit === "m" || unit === "M") return num * 1e-3;
-  return num;
-}
-
-function checkPassiveValueMismatch(
-  ref: string,
-  declaredValue: string | undefined,
-  lcsc: string | undefined,
-  deviceName: string,
-  description: string | undefined
-): string | undefined {
-  if (!declaredValue || !description) return undefined;
-  if (/^R(?:\d|_)/i.test(ref)) {
-    const libMatch = /阻值[:：]\s*([^;；,，]+)/.exec(description);
-    if (!libMatch?.[1]) return undefined;
-    const declared = parseResistanceOhm(declaredValue);
-    const actual = parseResistanceOhm(libMatch[1]);
-    if (declared === undefined || actual === undefined) return undefined;
-    if (Math.abs(declared - actual) / Math.max(declared, actual, 1e-12) > 0.15) {
-      return `${ref}: 标称值 '${declaredValue}' 与所选料号 ${lcsc ?? deviceName} 库规格（阻值 ${libMatch[1].trim()}）不一致，请更换匹配料号或修正标称值`;
-    }
-  } else if (/^C(?:\d|_)/i.test(ref)) {
-    const libMatch = /容值[:：]\s*([^;；,，]+)/.exec(description);
-    if (!libMatch?.[1]) return undefined;
-    const declared = parseCapacitanceFarad(declaredValue);
-    const actual = parseCapacitanceFarad(libMatch[1]);
-    if (declared === undefined || actual === undefined) return undefined;
-    if (Math.abs(declared - actual) / Math.max(declared, actual, 1e-12) > 0.15) {
-      return `${ref}: 标称值 '${declaredValue}' 与所选料号 ${lcsc ?? deviceName} 库规格（容值 ${libMatch[1].trim()}）不一致，请更换匹配料号或修正标称值`;
-    }
-  }
-  return undefined;
 }
 
 function removeRefsFromDesign(result: Record<string, unknown>, removed: ReadonlySet<string>): void {
@@ -397,12 +362,32 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
         getCli: () => ctx.getOptional(JlcCliServiceKey),
         getLibrary: () => ctx.getOptional(EdaLibraryServiceKey)
       });
+      const MAX_PLAN_CACHE = 16;
+      type DraftSlot = { id: string; design: Record<string, unknown>; noOpCount?: number; lastSummary?: string };
+      type PlanSlot = {
+        readonly id: string;
+        readonly raw: Record<string, unknown>;
+        readonly input: Awaited<ReturnType<typeof hydrateDesignFromLibrary>>;
+      };
+      const drafts = new Map<string, DraftSlot>();
+      const plans = new Map<string, PlanSlot>();
+      const rememberLru = <T>(cache: Map<string, T>, id: string, value: T): void => {
+        cache.delete(id);
+        cache.set(id, value);
+        while (cache.size > MAX_PLAN_CACHE) {
+          const oldest = cache.keys().next().value;
+          if (oldest === undefined) break;
+          cache.delete(oldest);
+        }
+      };
+
       ctx.provide(Eprj3EngineServiceKey, { ...engine,
         plannedSchematic(planId: string) {
-          if (!latestPlan || latestPlan.id !== planId || latestPlan.raw["schematicOnly"] !== true) {
+          const entry = plans.get(planId);
+          if (!entry || entry.raw["schematicOnly"] !== true) {
             throw new Error("原理图预检已失效，请重新预检");
           }
-          return materializeDesignSpec(latestPlan.input.design);
+          return materializeDesignSpec(entry.input.design);
         }
       });
 
@@ -410,7 +395,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
 
       const inspectTool: ToolDefinition = {
         name: "eda_project_inspect",
-        metadata: { readOnly: true },
+        metadata: projectQuery,
         description:
           "只读检查指定 `.eprj3` 工程目录结构，返回原理图页、PCB、器件、导线、走线与过孔摘要。",
         parameters: {
@@ -436,7 +421,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
 
       const geometryTool: ToolDefinition = {
         name: "eda_geometry_query",
-        metadata: { readOnly: true },
+        metadata: projectQuery,
         description:
           "只读提取 `.eprj3` 工程几何信息。默认 detail='summary' 返回紧凑摘要（器件坐标/封装/板框/统计，节省 85%+ Token）；需要逐脚/逐焊盘精确坐标与焊盘宽高（w/h，已按器件旋转换算）时传 detail='pins'（手动 PCB 布线建议加 scope='pcb' 避免被原理图引脚截断），需要走线与过孔 recordId/坐标传 detail='routing'（可配合 net 过滤），全量原始几何传 detail='full'。",
         parameters: {
@@ -571,7 +556,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
       };
 
       const DESIGN_SPEC_SCHEMA_HINT =
-        "结构化 DesignSpec 对象：{ projectName, schematicTitle?, pcbTitle?, sheets?, schematicOnly?（仅用户明确只要原理图时设 true，否则必须提供 pcb 布局）, " +
+        "结构化 DesignSpec 对象：{ projectName, schematicTitle?, pcbTitle?, sheets?（标题和页名用简短文件名，最长 64 字符，设计说明写入决策）, schematicOnly?（仅用户明确只要原理图时设 true，否则必须提供 pcb 布局）, " +
         "board: { widthMm, heightMm, cornerRadiusMm?: 圆角半径（默认2，0直角）, layers?: 2|4 }, " +
         "components: [{ ref, value, symbol, footprint, device?, lcsc, ncPins?: ['6'] }], " +
         "ncPins?: { [ref]: ['6'] }（顶层悬空声明语法糖，自动合并进组件级；两处都必须用引脚编号字符串，不能用引脚名如 'STDBY'）, " +
@@ -595,15 +580,9 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
 
       const planAttempts = new Map<string, string[]>();
 
-      let draft: { id: string; design: Record<string, unknown>; noOpCount?: number; lastSummary?: string } | undefined;
-      let latestPlan: {
-        readonly id: string;
-        readonly raw: Record<string, unknown>;
-        readonly input: Awaited<ReturnType<typeof hydrateDesignFromLibrary>>;
-      } | undefined;
-
       const planTool = defineRichTool({
         name: "eda_design_plan",
+        metadata: { readOnly: true },
         description:
           "只读预检 DesignSpec：注入器件库几何、生成原理图和 PCB 落点并检查连通性、布局与器件距离。PCB 坐标及距离使用 mil。不会写盘。成功时返回 planId，请直接交给 eda_project_build。失败后优先传 draftId 和 patch 局部修正，勿重写无关字段；只有明确需要绝对坐标时才设置 includeGeometry=true。",
         parameters: {
@@ -626,27 +605,34 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
           let raw = args["design"];
           let removedEdges: string[] = [];
           let noOpPatch = false;
+          let activeDraft: DraftSlot | undefined;
           if (args["draftId"] !== undefined || args["patch"] !== undefined) {
             if (raw !== undefined) throw new Error("design 与 draftId + patch 只能选一种");
-            const requestedId = args["draftId"];
-            if ((!draft || draft.id !== requestedId) && latestPlan && latestPlan.id === requestedId) {
-              draft = { id: latestPlan.id, design: structuredClone(latestPlan.raw), noOpCount: 0, lastSummary: "" };
+            const requestedId = typeof args["draftId"] === "string" ? args["draftId"] : "";
+            activeDraft = requestedId ? drafts.get(requestedId) : undefined;
+            if (!activeDraft && requestedId) {
+              const cachedPlan = plans.get(requestedId);
+              if (cachedPlan) {
+                activeDraft = { id: cachedPlan.id, design: structuredClone(cachedPlan.raw), noOpCount: 0, lastSummary: "" };
+                rememberLru(drafts, activeDraft.id, activeDraft);
+              }
             }
-            if (!draft || draft.id !== requestedId) throw new Error("draftId 无效或已过期，请核对最近预检结果");
+            if (!activeDraft) throw new Error("draftId 无效或已过期，请核对最近预检结果");
             if (args["patch"] === undefined) {
-              return { output: JSON.stringify({ draftOnly: true, draftId: draft.id, design: draft.design,
+              return { output: JSON.stringify({ draftOnly: true, draftId: activeDraft.id, design: activeDraft.design,
                 nextStep: "仅读回未通过的草稿。用相同 draftId + patch 修订后预检。" }) };
             }
-            const revised = reviseDesign(draft.design, args["patch"]);
-            noOpPatch = JSON.stringify(revised) === JSON.stringify(draft.design);
+            const revised = reviseDesign(activeDraft.design, args["patch"]);
+            noOpPatch = JSON.stringify(revised) === JSON.stringify(activeDraft.design);
             if (noOpPatch) {
-              const nextNoOp = (draft.noOpCount ?? 0) + 1;
-              draft = { ...draft, noOpCount: nextNoOp };
+              const nextNoOp = (activeDraft.noOpCount ?? 0) + 1;
+              activeDraft = { ...activeDraft, noOpCount: nextNoOp };
               const stop = nextNoOp >= 3;
               if (stop) {
-                draft = { ...draft, noOpCount: 0 };
+                activeDraft = { ...activeDraft, noOpCount: 0 };
               }
-              const projectName = typeof draft.design["projectName"] === "string" ? draft.design["projectName"] : "design";
+              rememberLru(drafts, activeDraft.id, activeDraft);
+              const projectName = typeof activeDraft.design["projectName"] === "string" ? activeDraft.design["projectName"] : "design";
               const msg = `已拒绝无效重复提交（第 ${nextNoOp} 次）：本次 patch 与当前草稿完全一致、产生了 0 改动！请勿原样复读上一次参数。`;
               return edaToolOutput(withEdaOutcome(
                 {
@@ -654,9 +640,9 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
                   rejected: "no-op-patch",
                   noOpPatch: true,
                   projectName,
-                  draftId: draft.id,
+                  draftId: activeDraft.id,
                   error: msg,
-                  ...(draft.lastSummary ? { previousErrorSummary: draft.lastSummary } : {}),
+                  ...(activeDraft.lastSummary ? { previousErrorSummary: activeDraft.lastSummary } : {}),
                   ...(stop ? { convergence: { attempt: nextNoOp, stop: false, reason: "连续 3 次提交无改动的重复 patch" } } : {})
                 },
                 {
@@ -674,19 +660,19 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
               ? pcb["edgeAccess"].flatMap((item: unknown) => isPlainObj(item) && typeof item["ref"] === "string" ? [item["ref"]] : [])
               : [];
             const retained = new Set(edgeRefs(revised["pcb"]));
-            removedEdges = edgeRefs(draft.design["pcb"]).filter((ref) => !retained.has(ref));
+            removedEdges = edgeRefs(activeDraft.design["pcb"]).filter((ref) => !retained.has(ref));
           }
           if (!isPlainObj(raw)) throw new Error("需要 design 或 draftId + patch");
-          latestPlan = undefined;
           let input: Awaited<ReturnType<typeof hydrateDesignFromLibrary>>;
           let checked: ReturnType<typeof engine.planDesign>;
           try {
             input = await hydrateDesignFromLibrary(raw, ctx.getOptional(EdaLibraryServiceKey));
             checked = engine.planDesign(input.design);
           } catch (error) {
-            draft = { id: randomUUID(), design: structuredClone(raw) };
+            const failedDraft: DraftSlot = { id: randomUUID(), design: structuredClone(raw) };
+            rememberLru(drafts, failedDraft.id, failedDraft);
             const message = error instanceof Error ? error.message : String(error);
-            return edaToolOutput(withEdaOutcome({ ok: false, draftId: draft.id, error: message }, {
+            return edaToolOutput(withEdaOutcome({ ok: false, draftId: failedDraft.id, error: message }, {
               status: "failed", summary: message, nextStep: "按错误用 draftId + patch 局部修订。patch.components 按 ref 替换完整器件，分组和落点按完整数组替换，pcb.place 用 xMil/yMil，edgeAccess 须给 maxInsetMil。"
             }));
           }
@@ -699,16 +685,23 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
           }
           const planId = report.ok ? randomUUID() : undefined;
           // 即使预检无 error，也保留草稿句柄（绑定到 planId），确保模型看到 PRE013 等 warning 时可直接用 draftId + patch 原地修正
-          draft = report.ok && planId !== undefined
+          const savedDraft: DraftSlot = report.ok && planId !== undefined
             ? { id: planId, design: structuredClone(raw), noOpCount: 0, lastSummary: "" }
             : { id: randomUUID(), design: structuredClone(raw), noOpCount: 0, lastSummary: errSummary };
-          if (planId !== undefined) latestPlan = { id: planId, input, raw: structuredClone(raw) };
+          if (planId !== undefined) {
+            // 新预检成功时作废旧 planId 与旧草稿，防止误建或回修过期方案；失败的试探性预检不清空有效 planId
+            plans.clear();
+            drafts.clear();
+            rememberLru(plans, planId, { id: planId, input, raw: structuredClone(raw) });
+          }
+          rememberLru(drafts, savedDraft.id, savedDraft);
           const includeGeometry = args["includeGeometry"] === true;
           const payload = includeGeometry
             ? { ...report, ...(footprintNotes.length ? { footprintNotes } : {}) }
             : {
                 ok: report.ok,
                 projectName: report.projectName,
+                board: report.board,
                 chargingEstimate: report.chargingEstimate,
                 errors: report.errors,
                 warnings: report.warnings,
@@ -768,7 +761,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
               const pins = members.filter((m): m is string => typeof m === "string");
               if (
                 Object.keys(existingPowerAndGroundNets).length < 6 &&
-                /^(?:GND|AGND|DGND|PGND|VBUS|VBAT|BAT|VLOAD|VSYS|VCC|VDD|3V3|5V|BAT_SW|VIN)$/i.test(netName)
+                (isGroundNet(netName) || isPowerNetName(netName))
               ) {
                 existingPowerAndGroundNets[netName] = pins;
               }
@@ -816,7 +809,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
               ...(removedEdges.length ? {
                 edgeWarning: `本次数组整体替换已移除 ${removedEdges.join("、")} 的板边约束。若仍需，请恢复完整 edgeAccess 和 place。`
               } : {}),
-              ...(draft && (!report.ok || report.warnings.length > 0) ? { draftId: draft.id } : {}),
+              ...(!report.ok || report.warnings.length > 0 ? { draftId: savedDraft.id } : {}),
               ...(planId !== undefined ? { planId } : {}),
               ...(convergence ? { convergence } : {})
             },
@@ -825,7 +818,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
               summary: report.ok
                 ? (report.warnings.length > 0 ? `离线写入预检通过（含 ${report.warnings.length} 项待核对警告）。` : "离线写入预检通过。")
                 : `预检剩余 ${report.errors.length} 项错误。${firstIssue?.message ?? "请核对错误详情。"}`,
-              nextStep: !report.ok && draft ? "用本次 draftId + patch 局部修订。" + nextStep : nextStep,
+              nextStep: !report.ok ? "用本次 draftId + patch 局部修订。" + nextStep : nextStep,
               ...(convergence ? { code: "repair-required" } : (!report.ok && firstIssue ? { code: firstIssue.code } : {}))
             }
           ));
@@ -952,8 +945,8 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
               "提供最近一次成功预检的 planId，或直接提供 design；不可同时提供。"
             );
           }
-          const cached = planId === undefined ? undefined : latestPlan;
-          if (planId !== undefined && cached?.id !== planId) {
+          const cached = typeof planId === "string" ? plans.get(planId) : undefined;
+          if (planId !== undefined && !cached) {
             return buildFailure(
               "planId 无效或已过期。",
               "重新调用 eda_design_plan 获取最新 planId，然后重试构建。",
@@ -979,9 +972,10 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
           if (isPlainObj(hydrated)) {
             const missing = missingPcbLayout(hydrated);
             if (missing) {
-              draft = { id: randomUUID(), design: structuredClone(isPlainObj(design) ? design : hydrated) };
+              const missingDraft: DraftSlot = { id: randomUUID(), design: structuredClone(isPlainObj(design) ? design : hydrated) };
+              rememberLru(drafts, missingDraft.id, missingDraft);
               return edaToolOutput(withEdaOutcome({
-                ok: false, written: false, draftId: draft.id, plan: { ok: false, errors: [missing], warnings: [] }
+                ok: false, written: false, draftId: missingDraft.id, plan: { ok: false, errors: [missing], warnings: [] }
               }, { status: "failed", summary: missing.message, nextStep: missing.fixHint, code: missing.code }));
             }
           }
@@ -1009,7 +1003,7 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
                 nextStep: stageDir
                   ? `已保留经客户端保存和回读验证的暂存成果。调用 eda_project_retry_publish，stageDir=${stageDir}，asNew=true 另存副本，不要重新构建。`
                   : "根据 error 修正明确指出的输入或恢复嘉立创EDA CLI 后重试；确认原因前不要重复写入。",
-                ...(stageDir ? { code: "publish-pending" } : {})
+                ...(stageDir ? { code: "publish-pending" } : error instanceof ClientDocumentSaveError ? { code: "client-save-failed" } : {})
               }
             ));
           }
@@ -1036,14 +1030,17 @@ export function createEdaEprj3Plugin(): PluginDefinition<EdaEprj3PluginConfig> {
               };
           const original = cached?.raw ?? design;
           const failedPlan = !result.plan.ok && !result.written && isPlainObj(original);
+          let failedDraftId: string | undefined;
           if (failedPlan) {
-            latestPlan = undefined;
-            draft = { id: randomUUID(), design: structuredClone(original) };
+            if (typeof planId === "string") plans.delete(planId);
+            const failedDraft: DraftSlot = { id: randomUUID(), design: structuredClone(original) };
+            rememberLru(drafts, failedDraft.id, failedDraft);
+            failedDraftId = failedDraft.id;
           }
           const payload: Record<string, unknown> = {
             ...result,
             plan: compactPlan,
-            ...(failedPlan && draft ? { draftId: draft.id } : {}),
+            ...(failedDraftId ? { draftId: failedDraftId } : {}),
             ...(result.written && isPlainObj(hydrated) && hydrated["schematicOnly"] !== true && isPlainObj(hydrated["nets"])
               ? { availableNets: Object.keys(hydrated["nets"]), routeHint: "优先直接调用 eda_route_design(projectDir) 一次性完成全板规则驱动 45° 倒角布线，检查返回的 pour、飞线与 DRC，已确认双面铺铜时不重复创建；仅在存在残留未布通网络、EP 散热过孔或 D018 丝印微调时再调用 eda_pcb_transaction。" }
               : {}),

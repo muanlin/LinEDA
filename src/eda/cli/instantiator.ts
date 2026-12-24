@@ -5,7 +5,7 @@
  * - 不再手拼空壳 `SYMBOL` / 无丝印裸焊盘 `FOOTPRINT`，而是交由真实客户端完成官方器件实例化：
  *   - 骨架落盘：写入标准 `.eprj3`、`<sch>.ecfg`/`.evar`、A4 图框与 `port`、以及完整层栈/规则/板框 `.epcb2`；
  *   - Session 1：`sch_SourcePrimitiveComponent.add` 放置官方系统库真符号 -> `addNetFlag` 放置电源/地 -> `sch_SourcePrimitiveWire.add` 连线并保存；
- *   - Session 2：打开全部原理图页等待网表就绪 -> `pcb_Document.importChanges(sch.uuid, true)` 自动生成带完整丝印/位号/3D 模型的真实封装与焊盘网表 -> `pcb_PrimitiveComponent.modify` 精准定位 -> 写入显式走线/散热过孔 -> `updateAttribute` 规范位号/型号文字位置 -> `MARK_NC` 标注无连接引脚 -> 保存并清理空壳记录。
+ *   - Session 2：原理图标准化与 DRC -> 属性与 NC 标注 -> 逐页保存 -> 导入 PCB 并定位封装 -> 写入显式走线/散热过孔 -> 保存、清理空壳并回读。
  */
 
 import { readdir, readFile, writeFile } from "node:fs/promises";
@@ -322,9 +322,68 @@ for (const [pageName, items] of byPage) {
 return out;
 `;
 
-const STANDARDIZE_AND_VERIFY_SCH_SCRIPT = `
+// Source 写入落盘和编辑器画布重建是两条异步链，关窗与读取画布前分别检查回执。
+const PERSIST_HELPER = `
+async function waitForSourcePersist() {
+  if (typeof eda.sch_SourceDocument?.waitForPersistReady !== "function") return;
+  const project = await eda.dmt_Project.getCurrentProjectInfo();
+  if (!project?.uuid) throw new Error("无法确认落盘目标工程 UUID");
+  const result = await eda.sch_SourceDocument.waitForPersistReady({ projectId: project.uuid, timeoutMs: 8000 });
+  if (result?.ok !== true) {
+    throw new Error("落盘未确认：" + (result?.error?.code || "无有效回执") + " " + (result?.error?.message || ""));
+  }
+}
+`;
+
+const DOCUMENT_HELPER = `
 ${READY_HELPER}
-const plan = __CLI__.args.plan || {};
+async function saveDocument(doc, pcb) {
+  const kind = pcb ? "PCB" : "原理图";
+  const api = pcb ? eda.pcb_Document : eda.sch_Document;
+  const editor = eda.dmt_EditorControl;
+  if (typeof eda.dmt_SelectControl?.getCurrentDocumentInfo !== "function") {
+    throw new Error("客户端无法核验活动文档：" + (doc.name || doc.uuid));
+  }
+  const current = () => eda.dmt_SelectControl.getCurrentDocumentInfo();
+  const matches = info => info?.documentType === (pcb ? 3 : 1) && info.uuid === doc.uuid;
+  let active, tabId, reason;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await new Promise(r => setTimeout(r, 350 * attempt));
+    try {
+      tabId = await editor.openDocument(doc.uuid);
+      if (!tabId || (typeof editor.waitForDocumentReady === "function" &&
+          !await editor.waitForDocumentReady(tabId, 8000))) {
+        reason = "文档未就绪";
+        continue;
+      }
+      active = await current();
+      if (!matches(active)) { reason = "目标文档未激活"; continue; }
+      if (!pcb && typeof api.waitForAllDocsConsistent === "function") {
+        const state = await api.waitForAllDocsConsistent({ timeoutMs: 12000 });
+        if (state?.ok !== true) {
+          reason = state?.timeout ? "画布一致性等待超时" : "画布一致性未确认";
+          continue;
+        }
+        active = await current();
+        if (!matches(active)) { reason = "等待期间活动文档变化"; continue; }
+      }
+      const saved = await api.save();
+      active = await current();
+      if (saved === true && matches(active)) return;
+      reason = saved !== true ? "保存返回 " + String(saved) : "保存期间活动文档变化";
+      if (saved !== false) break;
+    } catch (error) {
+      reason = String(error?.message || error);
+      break;
+    }
+  }
+  const context = { target: doc.uuid, tabId, documentType: active?.documentType, uuid: active?.uuid, activeTabId: active?.tabId };
+  throw new Error(kind + " " + reason + "：" + (doc.name || doc.uuid) + " " + JSON.stringify(context));
+}
+`;
+
+const STANDARDIZE_AND_VERIFY_SCH_SCRIPT = `
+${DOCUMENT_HELPER}
 const pages = await pagesOf();
 if (!pages.length) throw new Error("未找到需要保存的原理图页");
 const out = {
@@ -336,14 +395,14 @@ const out = {
   drcWarnings: 0
 };
 for (const p of pages) {
-  const tabId = await eda.dmt_EditorControl.openDocument(p.uuid).catch(() => null);
-  if (tabId && typeof eda.dmt_EditorControl.waitForDocumentReady === "function") {
-    await eda.dmt_EditorControl.waitForDocumentReady(tabId).catch(() => {});
-  }
-  await new Promise((r) => setTimeout(r, 400));
-  // 器件标准化属性核验：拦截缺少有效标准器件绑定（Device/Component）的脏元件（如 $1I2/$1I3 异常）
   try {
-    const comps = await eda.sch_PrimitiveComponent.getAll().catch(() => []);
+    await saveDocument(p, false);
+  } catch (error) {
+    return { saved: false, saveError: String(error?.message || error) };
+  }
+  // 器件标准化属性核验：拦截缺少有效标准器件绑定（Device/Component）的脏元件（如 $1I2/$1I3 异常）
+  {
+    const comps = await eda.sch_PrimitiveComponent.getAll();
     for (const c of comps || []) {
       const cType = c && typeof c.getState_ComponentType === "function" ? String(c.getState_ComponentType() || "") : "";
       if (/netflag|netport|frame|sheet|short/i.test(cType)) continue;
@@ -357,7 +416,7 @@ for (const p of pages) {
         out.unstandardized.push(des);
       }
     }
-  } catch (e) {}
+  }
   if (eda.sch_Document && typeof eda.sch_Document.checkComponentOverlaps === "function") {
     try {
       const ov = await eda.sch_Document.checkComponentOverlaps();
@@ -365,56 +424,36 @@ for (const p of pages) {
     } catch (e) {}
   }
 }
-if (eda.sch_Document && typeof eda.sch_Document.waitForAllDocsConsistent === "function") {
-  await eda.sch_Document.waitForAllDocsConsistent().catch(() => {});
-}
-try {
-  const saveRet = await eda.sch_Document.save();
-  if (saveRet === false) {
-    out.saved = false;
-    out.saveError = "嘉立创EDA客户端原理图保存返回 false（请检查元件器件属性是否异常或未标准化）";
+const drc = await eda.sch_Drc.check(true, false, true);
+if (drc !== true && !Array.isArray(drc)) throw new Error("未取得客户端原理图 DRC 通过回执或明细");
+for (const v of drc === true ? [] : drc) {
+  if (typeof v === "string") { out.drcErrors.push(v); continue; }
+  if (!v || typeof v !== "object") continue;
+  const t = String(v.type || v.severity || "").toLowerCase();
+  if (t === "fatalerror" || t === "error") {
+    const objs = Array.isArray(v.primitives)
+      ? v.primitives.map((x) => (x && (x.designator || x.name)) || "").filter(Boolean).join(",")
+      : "";
+    out.drcErrors.push((v.rule || "SCH_DRC") + (objs ? "(" + objs + ")" : "") + (v.message ? ": " + v.message : ""));
+  } else if (t === "warning" || t === "warn") {
+    out.drcWarnings += 1;
   }
-} catch (e) {
-  out.saved = false;
-  out.saveError = String((e && e.message) || e);
-}
-if (eda.sch_Drc && typeof eda.sch_Drc.check === "function") {
-  try {
-    const drc = await eda.sch_Drc.check(true, false, true);
-    if (Array.isArray(drc)) {
-      for (const v of drc) {
-        if (!v || typeof v !== "object") continue;
-        const t = String(v.type || v.severity || "").toLowerCase();
-        if (t === "fatalerror" || t === "error") {
-          const objs = Array.isArray(v.primitives)
-            ? v.primitives.map((x) => (x && (x.designator || x.name)) || "").filter(Boolean).join(",")
-            : "";
-          out.drcErrors.push((v.rule || "SCH_DRC") + (objs ? "(" + objs + ")" : "") + (v.message ? ": " + v.message : ""));
-        } else if (t === "warning") {
-          out.drcWarnings += 1;
-        }
-      }
-    }
-  } catch (e) {}
 }
 return out;
 `;
 
 const SAVE_CLIENT_DOCUMENTS_SCRIPT = `
-${READY_HELPER}
+${DOCUMENT_HELPER}
+${PERSIST_HELPER}
 const docs = __CLI__.args.pcb ? await pcbsOf() : await pagesOf();
 const kind = __CLI__.args.pcb ? "PCB" : "原理图";
-if (!docs.length) throw new Error("未找到需要保存的 " + kind + " 文档");
-for (const doc of docs) {
-  const tabId = await eda.dmt_EditorControl.openDocument(doc.uuid);
-  if (!tabId) throw new Error("无法打开 " + kind + " 文档 " + (doc.name || doc.uuid));
-  if (typeof eda.dmt_EditorControl.waitForDocumentReady === "function") {
-    await eda.dmt_EditorControl.waitForDocumentReady(tabId);
-  }
-  const documentApi = __CLI__.args.pcb ? eda.pcb_Document : eda.sch_Document;
-  const saved = await documentApi.save();
-  if (saved === false) throw new Error(kind + " 保存返回 false：" + (doc.name || doc.uuid));
+const expected = __CLI__.args.expected;
+if (!docs.length || docs.length !== expected || docs.some(d => !d.uuid) ||
+    new Set(docs.map(d => d.uuid)).size !== expected) {
+  throw new Error(kind + " 文档清单不完整或重复，预期 " + expected + " 份，实际 " + docs.length + " 份");
 }
+for (const doc of docs) await saveDocument(doc, __CLI__.args.pcb);
+await waitForSourcePersist();
 return { documentsSaved: docs.length };
 `;
 
@@ -628,7 +667,6 @@ if (out.missing.length > 0) {
   await pollMissing(10000);
 }
 out.created = (plan.designators || []).length - out.missing.length;
-await eda.pcb_Document.save().catch(() => {});
 return out;
 `;
 
@@ -660,7 +698,6 @@ for (const p of __CLI__.args.moves || []) {
     out.failed.push({ ref: p.designator, error: String((e && e.message) || e) });
   }
 }
-await eda.pcb_Document.save().catch(() => {});
 return out;
 `;
 
@@ -686,7 +723,6 @@ for (const v of __CLI__.args.vias || []) {
     out.errors.push("via(" + v.net + "): " + String((e && e.message) || e));
   }
 }
-await eda.pcb_Document.save().catch(() => {});
 return out;
 `;
 
@@ -698,7 +734,7 @@ const schs = await schsOf();
 const projectId = schs[0].parentProjectUuid;
 const sch = schs.find((x) => x.name === plan.schematicName) || schs[0];
 const out = { updated: 0, failed: [] };
-// 显式切回目标原理图页，确保 sch_Document.save() 持久化而非误存 PCB 页
+// 属性与 NC 全部完成后统一逐页保存。
 const openedPages = new Set();
 for (const a of plan.attrs || []) {
   try {
@@ -743,8 +779,6 @@ for (const a of plan.attrs || []) {
     out.failed.push({ ref: a.designator, key: a.key, error: String((e && e.message) || e) });
   }
 }
-await eda.sch_Document.save().catch(() => {});
-await new Promise((r) => setTimeout(r, 500));
 return out;
 `;
 
@@ -804,8 +838,6 @@ for (const [pageName, items] of byPage) {
     }
   }
 }
-await eda.sch_Document.save().catch(() => {});
-await new Promise((r) => setTimeout(r, 500));
 return out;
 `;
 
@@ -884,6 +916,7 @@ export type ClientInstantiationResult =
   | { readonly ok: true; readonly notes: readonly string[]; readonly skeleton: WrittenSkeletonInfo; readonly loaded: LoadedEprj3Project };
 
 export class ClientInstantiationError extends Error {}
+export class ClientDocumentSaveError extends ClientInstantiationError {}
 
 /** 为 DesignSpec 中所有器件解析官方系统库元信息（命中缓存零耗时，未命中则批量解析） */
 export async function resolveSpecDevicesFromLibrary(
@@ -1026,6 +1059,7 @@ export async function instantiateDesignInClient(params: {
   const devices = resolvedByRef;
   const { loaded, result } = await publishEprj3Build(workspaceRoot, options.projectDir, options.overwrite === true,
     (projectDir) => instantiateInStagedProject(cli, workspaceRoot, spec, projectDir, devices).catch((err: unknown) => {
+      if (err instanceof ClientInstantiationError) throw err;
       throw new ClientInstantiationError(err instanceof Error ? err.message : String(err), { cause: err });
     }), true);
   const notes = [...result.notes];
@@ -1590,6 +1624,8 @@ async function instantiateInStagedProject(
         );
       }
     }
+    const persisted = await cli.invokeSession(session.sessionId, PERSIST_HELPER + "\nawait waitForSourcePersist(); return true;");
+    if (!persisted.ok) throw new ClientDocumentSaveError(`Session 1 原理图落盘失败：${persisted.error?.message ?? "未确认"}`);
   });
 
   // 3.5 Session 1 后置确定性磁盘修饰（Session 2 打开前生效）：
@@ -1704,17 +1740,19 @@ async function instantiateInStagedProject(
           const nameAttr = childAttrs?.get("Name");
           if (nameAttr) {
             const existingVal = typeof nameAttr.body["value"] === "string" ? nameAttr.body["value"].trim() : "";
-            // 客户端有时将物料型号写成实例 Name。恢复库的标称值绑定，不改 Value 和订货属性。
+            // 客户端有时将物料型号写成实例 Name，或库元件自带空的 Name 文本（如 AO3401A_P）。
+            // 若存在可继承的 Value 则恢复绑定；若 Name 为空或过长则写入规划的简洁标称值，避免 L005 告警。
             const inherit = shouldInheritValue(existingVal, getAttrString(attrIndex, compRec.id, "Value"),
               deviceAttributes(compRec, attrIndex, sheet.embeddedDocsByUuid));
-            const needsTrim =
+            const needsFillOrTrim =
+              (existingVal === "" && namePlan.value.trim() !== "") ||
               existingVal.length > 28 || (existingVal.match(/[,，]/g)?.length ?? 0) >= 2;
             pending.push({
               type: "ATTR",
               id: nameAttr.id,
               body: {
                 ...nameAttr.body,
-                ...(inherit ? { value: null } : needsTrim ? { value: namePlan.value } : {}),
+                ...(inherit ? { value: null } : needsFillOrTrim ? { value: namePlan.value } : {}),
                 x: namePlan.x,
                 y: namePlan.y,
                 align: namePlan.align,
@@ -1762,7 +1800,7 @@ async function instantiateInStagedProject(
     notes.push(`警告：Session 1 后置属性修饰异常: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // 4. Session 2：重新加载工程，使客户端网表引擎看见 Session 1 全部器件，执行 importChanges + PCB 定位 + 走线/过孔 + NC 标注
+  // 4. Session 2：重新加载工程，在导入 PCB 前完成原理图属性与 NC 标注并保存。
   const pcbPlan = (spec.pcb?.place ?? []).map((p) => ({
     designator: p.ref,
     x: roundCoord(p.xMil, 2),
@@ -1820,27 +1858,27 @@ async function instantiateInStagedProject(
   await runIsolatedHeadless(cli, skeleton.projectDir, async (session) => {
     // 硬门禁：进入 PCB 同步（importChanges）前，必须先通过原理图器件标准化核验、一致性保存与客户端原理图 DRC
     const stdRes = await cli.invokeSession(session.sessionId, STANDARDIZE_AND_VERIFY_SCH_SCRIPT, {
-      args: { plan: { schematicName: skeleton.schematicTitle } },
-      timeoutMs: 120_000
+      timeoutMs: 120_000 + (skeleton.sheetNames.length - 1) * 65_000
     });
     if (!stdRes.ok) {
       throw new Error(`Session 2 原理图标准化与保存门禁执行失败: ${stdRes.error?.message ?? "unknown"}`);
     }
     const stdVal = isPlainRecord(stdRes.value) ? stdRes.value : {};
-    if (stdVal["saved"] !== true) {
-      throw new Error(
+    if (stdVal["saved"] === false) {
+      throw new ClientDocumentSaveError(
         `原理图客户端保存失败，已阻断进入 PCB 阶段：${String(stdVal["saveError"] ?? "存在异常器件属性")}`
       );
     }
-    const unstandardized = Array.isArray(stdVal["unstandardized"])
-      ? stdVal["unstandardized"].map(String)
-      : [];
+    if (stdVal["saved"] !== true || !Array.isArray(stdVal["unstandardized"]) || !Array.isArray(stdVal["drcErrors"])) {
+      throw new Error("原理图标准化、保存或 DRC 回执不完整，已阻断进入 PCB 阶段");
+    }
+    const unstandardized = stdVal["unstandardized"].map(String);
     if (unstandardized.length > 0) {
       throw new Error(
         `检测到未完成器件标准化的原理图元件 [${unstandardized.join(", ")}]，已阻断进入 PCB 阶段；请核验 LCSC 编号并重新实例化`
       );
     }
-    const schDrcErrors = Array.isArray(stdVal["drcErrors"]) ? stdVal["drcErrors"].map(String) : [];
+    const schDrcErrors = stdVal["drcErrors"].map(String);
     if (schDrcErrors.length > 0) {
       throw new Error(
         `客户端原理图 DRC 存在 ${schDrcErrors.length} 项错误，已阻断进入 PCB 阶段：${schDrcErrors.slice(0, 6).join("; ")}`
@@ -1872,6 +1910,9 @@ async function instantiateInStagedProject(
         if (Array.isArray(aRes.value["failed"])) {
           attrFailedTotal += aRes.value["failed"].length;
         }
+      } else {
+        attrFailedTotal += chunk.length;
+        notes.push(`警告：Session 2 原理图属性更新未确认：${aRes.error?.message ?? "无有效回执"}`);
       }
     }
     if (attrUpdatedTotal > 0 || attrFailedTotal > 0) {
@@ -1892,6 +1933,18 @@ async function instantiateInStagedProject(
       }
     }
 
+    const saveDocuments = async (pcb: boolean) => {
+      const kind = pcb ? "PCB" : "原理图";
+      const expected = pcb ? 1 : skeleton.sheetNames.length;
+      const save = await cli.invokeSession(session.sessionId, SAVE_CLIENT_DOCUMENTS_SCRIPT, {
+        args: { pcb, expected },
+        timeoutMs: 120_000 + (expected - 1) * 65_000
+      });
+      if (!save.ok || !isPlainRecord(save.value) || save.value["documentsSaved"] !== expected) {
+        throw new ClientDocumentSaveError(`${kind} 客户端最终保存失败：${save.error?.message ?? "客户端未确认全部文档保存"}`);
+      }
+    };
+    await saveDocuments(false);
     if (pcbPlan.length > 0) {
       const impRes = await cli.invokeSession(session.sessionId, IMPORT_PCB_SCRIPT, {
         args: {
@@ -1945,17 +1998,7 @@ async function instantiateInStagedProject(
         }
         notes.push(`Session 2 已写入 ${pcbTrackSegs.length} 段显式走线与 ${pcbViaItems.length} 颗过孔`);
       }
-    }
-    for (const pcb of [false, true]) {
-      const kind = pcb ? "PCB" : "原理图";
-      const expected = pcb ? 1 : skeleton.sheetNames.length;
-      const save = await cli.invokeSession(session.sessionId, SAVE_CLIENT_DOCUMENTS_SCRIPT, {
-        args: { pcb },
-        timeoutMs: 120_000
-      });
-      if (!save.ok || !isPlainRecord(save.value) || save.value["documentsSaved"] !== expected) {
-        throw new Error(`${kind} 客户端最终保存失败：${save.error?.message ?? "客户端未确认全部文档保存"}`);
-      }
+      await saveDocuments(true);
     }
   });
 
@@ -1973,6 +2016,22 @@ async function instantiateInStagedProject(
     if (index < 0) throw new Error("未找到 PCB 位号所属文档");
     await writeFile(boardFile.absPath, appendRecordsToDocument(boardFile.logFile, index, labels), "utf-8");
     notes.push(`已排布 ${labels.length} 条顶层丝印，未找到空位的保留原属性`);
+  }
+
+  // save=true 仍可能只更新了内存。按图页核对位号，PCB 按 mil 核对导入后的实际落点。
+  const disk = extractProjectGeometry(labels.length ? await loadEprj3Project(workspaceRoot, skeleton.projectDir) : saved);
+  const missingSymbols = schItems.filter(item => !disk.sheets.some(sheet =>
+    sheet.sheetName === item.pageName && sheet.components.some(c => c.kind === "component" && c.designator === item.designator)));
+  if (disk.sheets.length !== skeleton.sheetNames.length || missingSymbols.length) {
+    throw new ClientDocumentSaveError(`原理图保存后磁盘回读 ${disk.sheets.length}/${skeleton.sheetNames.length} 页，缺页或缺少器件：` +
+      missingSymbols.map(item => item.pageName + "/" + item.designator).join("、"));
+  }
+  const misplaced = pcbPlan.filter(item => !disk.pcbs[0]?.components.some(c =>
+    c.designator === item.designator && c.isBottomLayer === (item.layer === "bottom") &&
+    Math.hypot(c.origin.x - item.x, c.origin.y - item.y) < 0.05));
+  if (disk.pcbs.length !== 1 || misplaced.length) {
+    throw new ClientDocumentSaveError(`PCB 保存后磁盘回读 ${disk.pcbs.length}/1 份，文档数量或封装落点不符：` +
+      misplaced.map(item => item.designator).join("、"));
   }
 
   try {

@@ -9,6 +9,7 @@
  */
 
 import { resolve } from "node:path";
+import { referenceQuery } from "../shared/role-query.ts";
 import {
   definePlugin,
   PLUGIN_API_VERSION,
@@ -141,6 +142,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
       const disposers = [
         tools.register({
           name: "eda_lib_search",
+          metadata: referenceQuery,
           description:
             "在嘉立创EDA官方系统库与立创商城中按型号/关键字或 LCSC 编号（如 C191884）检索真实器件（只读，带缓存与相关性质量排序，默认优先有立创 C 编号与完整封装的器件）。强烈推荐通过 queries 一次性批量检索全套 BOM（最多 16 项），共用单次无头会话。",
           parameters: {
@@ -268,6 +270,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
 
         tools.register({
           name: "eda_lib_resolve",
+          metadata: referenceQuery,
           description:
             "【推荐】一次性拉取单颗或批量（items 最多 16 颗）立创官方器件的符号引脚和封装焊盘几何（只读，带缓存）。默认返回器件摘要和每颗器件的引脚号/名称表（pinMap），minPadBoxGapMil 是不同编号同层贴片焊盘包围盒最小间距，选择布线规则前核对，不是工艺许可。整板 BOM 用 items 一次批量核对即可；只有需要引脚/焊盘坐标时才设置 includeGeometry=true 展开 pins/pads。",
           parameters: {
@@ -412,6 +415,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
 
         tools.register({
           name: "eda_lib_pins",
+          metadata: referenceQuery,
           description:
             "从嘉立创官方系统库拉取指定器件的真实符号引脚表（编号、名称、局部 10mil 坐标、旋转与长度），布局连线前优先调用以杜绝脚位幻觉（只读，带缓存）。",
           parameters: {
@@ -450,6 +454,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
 
         tools.register({
           name: "eda_lib_footprint",
+          metadata: referenceQuery,
           description:
             "从嘉立创官方系统库拉取指定器件的真实封装焊盘几何（编号、mil 坐标、尺寸、钻孔与包围盒），可直接作为 DesignSpec.customPads 使用（只读，带缓存）。",
           parameters: {
@@ -488,6 +493,7 @@ export function createEdaLibraryPlugin(): PluginDefinition<EdaLibraryPluginConfi
 
         tools.register({
           name: "eda_lib_cbb",
+          metadata: referenceQuery,
           description:
             "检索或查询嘉立创官方复用电路模块库（LIB_Cbb：经验证的成熟电源/MCU/接口参考子电路，只读）。",
           parameters: {

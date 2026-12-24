@@ -57,14 +57,35 @@ function injectResolvedGeometry(
       if (!geom) return comp;
       const hasPins = comp.customPins !== undefined && comp.customPins.length > 0;
       const hasPads = comp.customPads !== undefined && comp.customPads.length > 0;
+      const libVal =
+        geom.device.libraryValue ??
+        (geom.device.description
+          ? /(?:阻值|容值|电感值)[:：]\s*([^;；,，\s]+)/.exec(geom.device.description)?.[1]?.trim()
+          : undefined);
+      const voltageRating =
+        geom.device.ratings?.["Voltage Rating"] ??
+        geom.device.ratings?.["Rated Voltage"] ??
+        geom.device.ratings?.["耐压"] ??
+        geom.device.ratings?.["额定电压"] ??
+        (geom.device.description
+          ? /(?:耐压|额定电压|Voltage Rating)[:：]\s*([^;；,，\s]+)/i.exec(geom.device.description)?.[1]?.trim()
+          : undefined);
       return {
         ...comp,
         device: geom.device.name || comp.device,
+        ...(!comp.symbol && geom.device.symbolName ? { symbol: geom.device.symbolName } : {}),
         ...(geom.device.footprintName && comp.footprint !== geom.device.footprintName
           ? { footprint: geom.device.footprintName }
           : {}),
+        ...(!comp.libraryValue && libVal ? { libraryValue: libVal } : {}),
+        ...(!comp.voltageRating && voltageRating ? { voltageRating } : {}),
+        ...(!comp.lifecycle && geom.device.lifecycle ? { lifecycle: geom.device.lifecycle } : {}),
+        ...(comp.stock === undefined && typeof geom.device.stock === "number" && geom.device.stock >= 0
+          ? { stock: geom.device.stock }
+          : {}),
         ...(!hasPins && geom.pins.length > 0 ? { customPins: geom.pins } : {}),
         ...(!hasPads && geom.pads.length > 0 ? { customPads: geom.pads } : {}),
+        ...(!comp.symbolBBox && geom.symbolBBox ? { symbolBBox: geom.symbolBBox } : {}),
         ...(!comp.footprintBBox && geom.footprintBBox ? { footprintBBox: geom.footprintBBox } : {})
       };
     })
@@ -87,6 +108,19 @@ export function createEprj3EngineService(
     },
     getCachedDesignSpec(projectDir: string): DesignSpec | undefined {
       return designSpecCache.get(cacheKeyFor(projectDir));
+    },
+    async readDesignSpecSnapshot(projectDir: string): Promise<DesignSpec | undefined> {
+      const key = cacheKeyFor(projectDir);
+      const cached = designSpecCache.get(key);
+      if (cached) return cached;
+      try {
+        const loaded = await loadEprj3Project(workspaceRoot, projectDir);
+        const snapshot = await readDesignSnapshot(workspaceRoot, loaded);
+        if (snapshot) designSpecCache.set(key, snapshot);
+        return snapshot;
+      } catch {
+        return undefined;
+      }
     },
     async readUnroutedDesign(projectDir) {
       const loaded = await loadEprj3Project(workspaceRoot, projectDir);

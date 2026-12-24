@@ -69,7 +69,8 @@ export function planPcbDesignators(project: LoadedEprj3Project, spec: DesignSpec
         gndPlanePourPlanned: !!plannedGroundNet(board)
       }).vias : [];
   for (const v of [...board.vias, ...planned]) {
-    const r = ("viaDiameter" in v ? v.viaDiameter : v.diameterMil) / 2 + 5;
+    // 过孔外径 + 7 mil 丝印安全边距（高于 D018 判据，防止布线后位号丝印压在过孔上残缺）
+    const r = ("viaDiameter" in v ? v.viaDiameter : v.diameterMil) / 2 + 7;
     const center = "center" in v ? v.center : { x: v.xMil, y: v.yMil };
     const box = {
       minX: center.x - r,
@@ -114,7 +115,7 @@ export function planPcbDesignators(project: LoadedEprj3Project, spec: DesignSpec
         const textLen = Math.ceil(String(body["value"]).length * h * 0.85);
         const w = angle === 0 ? textLen : h;
         const bh = angle === 0 ? h : textLen;
-        for (const offset of [0, -20, 20, -40, 40, -65, 65]) {
+        for (const offset of [0, -20, 20, -40, 40, -65, 65, -85, 85]) {
           const candidates: readonly (readonly [number, number])[] = nearLeft
             ? [
                 [box.maxX + 10, cy - bh / 2 + offset],

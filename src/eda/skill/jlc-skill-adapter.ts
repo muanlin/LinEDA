@@ -77,7 +77,7 @@ export const ALLOWED_JLC_SKILL_SCRIPTS: ReadonlySet<string> = new Set([
   "validate"
 ]);
 
-/** 纯只读脚本白名单（可在 Plan 模式放行） */
+/** 纯只读脚本白名单（可在 Plan 模式放行；report 会写盘且依赖旧版 design.json，改用 eda_delivery_report） */
 const PURE_READONLY_SCRIPTS: ReadonlySet<string> = new Set([
   "drc",
   "erc",
@@ -86,7 +86,6 @@ const PURE_READONLY_SCRIPTS: ReadonlySet<string> = new Set([
   "netcheck",
   "netlist",
   "pins",
-  "report",
   "validate"
 ]);
 
@@ -142,6 +141,11 @@ function normalizeScriptName(raw: string): string {
 }
 
 function assertReadOnlyCall(script: string, args: readonly string[]): void {
+  if (script === "report") {
+    throw new Error(
+      "脚本 'report' 会写入 project-report.md 且依赖旧版 design.json（缺失时会写出全 0 废报告）；请改用 eda_delivery_report 生成权威交付报告与交互式审阅包。"
+    );
+  }
   if (PURE_READONLY_SCRIPTS.has(script)) {
     return;
   }
@@ -448,6 +452,32 @@ export function createEdaJlcSkillService(options: JlcSkillAdapterOptions): EdaJl
       }
 
       const safeArgs = await sanitizeArgsWithPathGuard(rawArgs);
+      if (script === "report") {
+        // 防御旧版 report.js 在缺少 design.json 时静默写出全 0 器件/0×0板框的损坏报告
+        const hasDesignArg = safeArgs.some((a) => a === "--design" || a.startsWith("--design="));
+        if (!hasDesignArg) {
+          let dirVal: string | undefined;
+          for (let i = 0; i < safeArgs.length; i += 1) {
+            const tok = safeArgs[i]!;
+            if (tok.startsWith("--dir=")) { dirVal = tok.slice(6); break; }
+            if (tok === "--dir" && i + 1 < safeArgs.length) { dirVal = safeArgs[i + 1]; break; }
+          }
+          let hasLocalDesignJson = false;
+          if (dirVal) {
+            try {
+              await readFile(join(dirVal, "design.json"), "utf8");
+              hasLocalDesignJson = true;
+            } catch {
+              hasLocalDesignJson = false;
+            }
+          }
+          if (!hasLocalDesignJson) {
+            throw new Error(
+              "脚本 'report' 需要有效的 design.json（--design 或工程目录下存在 design.json），否则会生成全 0 损坏报告；请改用 eda_delivery_report。"
+            );
+          }
+        }
+      }
       const cliPath = await resolveCliPathIfNeeded(script, safeArgs);
       if (cliPath) {
         safeArgs.push("--cli", cliPath);

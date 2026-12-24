@@ -523,20 +523,49 @@ function routeOnGrid(
       );
       if (alreadyHas) continue;
 
-      const ox = pad.width >= 75 ? Math.min(24, pad.width * 0.25) : 0;
-      const oy = pad.height >= 75 ? Math.min(24, pad.height * 0.25) : 0;
-      const candidates: readonly (readonly [number, number])[] =
-        ox > 0 && oy > 0
-          ? [
-              [pad.pcbAt.x - ox, pad.pcbAt.y - oy],
-              [pad.pcbAt.x + ox, pad.pcbAt.y - oy],
-              [pad.pcbAt.x - ox, pad.pcbAt.y + oy],
-              [pad.pcbAt.x + ox, pad.pcbAt.y + oy]
-            ]
-          : [[pad.pcbAt.x, pad.pcbAt.y]];
+      const minPitch = effectiveViaHoleMil + HOLE_CLEARANCE_MIL + 4;
+      const minOffset = Math.ceil(minPitch / 2);
+      const minSpanForTwo = minPitch + effectiveViaDiameterMil;
+      const minSpanForThree = 2 * minPitch + effectiveViaDiameterMil;
+      const axisOffsets = (span: number): readonly number[] => {
+        if (span >= minSpanForThree) {
+          const step = Math.max(minPitch, Math.min(36, span * 0.3));
+          return [-step, 0, step];
+        }
+        if (span >= minSpanForTwo) {
+          const offset = Math.max(minOffset, Math.min(24, span * 0.25));
+          return [-offset, offset];
+        }
+        return [0];
+      };
+      const xOffsets = axisOffsets(pad.width);
+      const yOffsets = axisOffsets(pad.height);
+      const candidates: Array<readonly [number, number]> = [];
+      for (const ox of xOffsets) {
+        for (const oy of yOffsets) {
+          candidates.push([pad.pcbAt.x + ox, pad.pcbAt.y + oy]);
+        }
+      }
+      let addedForPad = 0;
       for (const [vx, vy] of candidates) {
         const rx = roundCoord(vx, 1);
         const ry = roundCoord(vy, 1);
+        if (isViaClear(gndNet, rx, ry, pad)) {
+          newVias.push({
+            net: gndNet,
+            xMil: rx,
+            yMil: ry,
+            holeMil: effectiveViaHoleMil,
+            diameterMil: effectiveViaDiameterMil
+          });
+          thermalViasAdded += 1;
+          addedForPad += 1;
+        }
+      }
+      if (addedForPad === 0 && (xOffsets.length > 1 || yOffsets.length > 1)) {
+        // 阵列候选全被周围紧贴引脚净距挡住时，退回中心单孔兜底，避免 EP 漏打散热过孔
+        const rx = roundCoord(pad.pcbAt.x, 1);
+        const ry = roundCoord(pad.pcbAt.y, 1);
         if (isViaClear(gndNet, rx, ry, pad)) {
           newVias.push({
             net: gndNet,
@@ -1344,37 +1373,13 @@ function routeOnGrid(
         if (a.layerId !== b.layerId || x !== b.startX || y !== b.startY) continue;
         const ax = a.startX - x, ay = a.startY - y, bx = b.endX - x, by = b.endY - y;
         if (ax * ay || bx * by || ax * bx + ay * by !== 0) continue;
-        const maxCut = Math.min(36, Math.floor(Math.min(Math.hypot(ax, ay), Math.hypot(bx, by)) * 0.45));
-        if (maxCut < minCut) continue;
         const layerTracks = sameNetTracks.filter((t) => t.layerId === a.layerId);
         const cornerPinned =
           sameNetVias.some((v) => Math.hypot(v.xMil - x, v.yMil - y) <= 0.5) ||
           layerTracks.some((t) => pointToSegmentDist(x, y, t.startX, t.startY, t.endX, t.endY) <= 0.5);
         if (cornerPinned) continue;
-        const canChamfer = (x1: number, y1: number, x2: number, y2: number): boolean => {
-          if (!isSegmentClear(net, a.layerId, widthMil, x1, y1, x2, y2)) return false;
-          for (const t of layerTracks) {
-            const dist = segmentToSegmentDist(x1, y1, x2, y2, t.startX, t.startY, t.endX, t.endY);
-            if (dist <= 0.5) return false;
-            // 禁止在同一拐角附近生成与既有同网斜线铜宽重叠的平行双倒角（易触发客户端命令组自动去环丢段）
-            const isDiag = t.startX !== t.endX && t.startY !== t.endY;
-            if (isDiag && dist < Math.max(widthMil, t.widthMil)) return false;
-          }
-          for (let k = 0; k < cleanedSegs.length; k += 1) {
-            if (k === i - 1 || k === i) continue;
-            const other = cleanedSegs[k]!;
-            if (other.layerId !== a.layerId) continue;
-            if (segmentToSegmentDist(x1, y1, x2, y2, other.startX, other.startY, other.endX, other.endY) <= 0.5) {
-              return false;
-            }
-          }
-          for (const v of sameNetVias) {
-            if (Math.hypot(v.xMil - x1, v.yMil - y1) <= 0.5 || Math.hypot(v.xMil - x2, v.yMil - y2) <= 0.5) continue;
-            if (pointToSegmentDist(v.xMil, v.yMil, x1, y1, x2, y2) < v.diameterMil / 2) return false;
-          }
-          return true;
-        };
-        // 若同层同网已有 45° 斜线恰好切掉当前拐角 (x, y) 且两端分别落在段 a、b 上，直接复用该斜线避免产生平行双倒角与残余直角环
+        // 若同层同网已有 45° 斜线恰好切掉当前拐角 (x, y) 且两端分别落在段 a、b 上，
+        // 即使短边小于 minCut 也必须直接复用该斜线，避免在既有倒角外侧叠加残余直角闭合三角环（会触发客户端 save() 去环丢段）。
         const ptOnInterior = (px: number, py: number, s: RoutedTrackSegment): boolean => {
           if (Math.hypot(px - s.startX, py - s.startY) <= 0.2 || Math.hypot(px - s.endX, py - s.endY) <= 0.2) {
             return true;
@@ -1398,6 +1403,31 @@ function routeOnGrid(
           }
         }
         if (!chosen) {
+          const maxCut = Math.min(36, Math.floor(Math.min(Math.hypot(ax, ay), Math.hypot(bx, by)) * 0.45));
+          if (maxCut < minCut) continue;
+          const canChamfer = (x1: number, y1: number, x2: number, y2: number): boolean => {
+            if (!isSegmentClear(net, a.layerId, widthMil, x1, y1, x2, y2)) return false;
+            for (const t of layerTracks) {
+              const dist = segmentToSegmentDist(x1, y1, x2, y2, t.startX, t.startY, t.endX, t.endY);
+              if (dist <= 0.5) return false;
+              // 禁止在同一拐角附近生成与既有同网斜线铜宽重叠的平行双倒角（易触发客户端命令组自动去环丢段）
+              const isDiag = t.startX !== t.endX && t.startY !== t.endY;
+              if (isDiag && dist < Math.max(widthMil, t.widthMil)) return false;
+            }
+            for (let k = 0; k < cleanedSegs.length; k += 1) {
+              if (k === i - 1 || k === i) continue;
+              const other = cleanedSegs[k]!;
+              if (other.layerId !== a.layerId) continue;
+              if (segmentToSegmentDist(x1, y1, x2, y2, other.startX, other.startY, other.endX, other.endY) <= 0.5) {
+                return false;
+              }
+            }
+            for (const v of sameNetVias) {
+              if (Math.hypot(v.xMil - x1, v.yMil - y1) <= 0.5 || Math.hypot(v.xMil - x2, v.yMil - y2) <= 0.5) continue;
+              if (pointToSegmentDist(v.xMil, v.yMil, x1, y1, x2, y2) < v.diameterMil / 2) return false;
+            }
+            return true;
+          };
           for (const cut of [...new Set([maxCut, Math.floor(maxCut / 2), minCut])].filter((c) => c >= minCut)) {
             const x1 = roundCoord(x + Math.sign(ax) * cut, 2), y1 = roundCoord(y + Math.sign(ay) * cut, 2);
             const x2 = roundCoord(x + Math.sign(bx) * cut, 2), y2 = roundCoord(y + Math.sign(by) * cut, 2);
@@ -1880,99 +1910,101 @@ function routeOnGrid(
     }
 
     const merged: RoutedTrackSegment[] = [...diagonals.values()];
+    // 同网共线合并保留线宽过渡（如窄间距焊盘 15 mil 颈缩段接 20 mil 主干），不将窄段盲目扩宽导致异网间距违例；
+    // 仅同宽相邻段直接合并；异宽重叠段保留重叠区较宽线宽，非重叠区保留原线宽。
+    const mergeAxisIntervals = (
+      raw: readonly { min: number; max: number; fixed: number; width: number; net: string; layerId: 1 | 2 }[],
+      horizontal: boolean
+    ): void => {
+      const sorted = [...raw].sort((a, b) => a.min - b.min || b.width - a.width);
+      const out: { min: number; max: number; fixed: number; width: number; net: string; layerId: 1 | 2 }[] = [];
+      for (const seg of sorted) {
+        let cur = { ...seg };
+        while (out.length) {
+          const prev = out[out.length - 1]!;
+          if (cur.min > prev.max + 0.15) break;
+          if (cur.width === prev.width) {
+            prev.max = Math.max(prev.max, cur.max);
+            cur = { ...cur, min: prev.max, max: prev.max };
+            break;
+          }
+          if (cur.min >= prev.max - 0.15) {
+            // 异宽端接：精确齐平过渡点，不合并线宽
+            cur.min = prev.max;
+            break;
+          }
+          // 异宽真重叠：宽段覆盖重叠区间，窄段仅保留不重叠部分
+          if (prev.width > cur.width) {
+            if (cur.max <= prev.max + 0.05) {
+              cur = { ...cur, min: prev.max, max: prev.max };
+            } else {
+              cur.min = prev.max;
+            }
+            break;
+          } else {
+            // cur 更宽：截短 prev；若 prev 在 cur.max 之后仍有残段则留待压入
+            const prevTail = prev.max > cur.max + 0.05 ? { ...prev, min: cur.max } : undefined;
+            if (cur.min <= prev.min + 0.05) {
+              out.pop();
+              if (prevTail) {
+                out.push(cur);
+                cur = prevTail;
+                break;
+              }
+              continue;
+            } else {
+              prev.max = cur.min;
+              if (prevTail) {
+                out.push(cur);
+                cur = prevTail;
+              }
+              break;
+            }
+          }
+        }
+        if (cur.max - cur.min > 0.05) out.push(cur);
+      }
+      for (const cur of out) {
+        merged.push(horizontal
+          ? { net: cur.net, layerId: cur.layerId, widthMil: cur.width,
+              startX: roundCoord(cur.min, 2), startY: cur.fixed, endX: roundCoord(cur.max, 2), endY: cur.fixed }
+          : { net: cur.net, layerId: cur.layerId, widthMil: cur.width,
+              startX: cur.fixed, startY: roundCoord(cur.min, 2), endX: cur.fixed, endY: roundCoord(cur.max, 2) });
+      }
+    };
+
     for (const group of hGroups.values()) {
-      const intervals = group
-        .map((s) => ({
-          min: Math.min(s.startX, s.endX),
-          max: Math.max(s.startX, s.endX),
-          y: roundCoord((s.startY + s.endY) / 2, 2),
-          width: s.widthMil,
-          net: s.net,
-          layerId: s.layerId
-        }))
-        .sort((a, b) => a.min - b.min);
-      let cur = intervals[0]!;
-      for (let i = 1; i < intervals.length; i += 1) {
-        const next = intervals[i]!;
-        if (next.min <= cur.max + 0.15) {
-          cur = {
-            ...cur,
-            max: Math.max(cur.max, next.max),
-            width: Math.max(cur.width, next.width)
-          };
-        } else {
-          merged.push({
-            net: cur.net,
-            layerId: cur.layerId,
-            widthMil: cur.width,
-            startX: roundCoord(cur.min, 2),
-            startY: cur.y,
-            endX: roundCoord(cur.max, 2),
-            endY: cur.y
-          });
-          cur = next;
-        }
-      }
-      merged.push({
-        net: cur.net,
-        layerId: cur.layerId,
-        widthMil: cur.width,
-        startX: roundCoord(cur.min, 2),
-        startY: cur.y,
-        endX: roundCoord(cur.max, 2),
-        endY: cur.y
-      });
+      mergeAxisIntervals(group.map((s) => ({
+        min: Math.min(s.startX, s.endX), max: Math.max(s.startX, s.endX),
+        fixed: roundCoord((s.startY + s.endY) / 2, 2), width: s.widthMil, net: s.net, layerId: s.layerId
+      })), true);
     }
-
     for (const group of vGroups.values()) {
-      const intervals = group
-        .map((s) => ({
-          min: Math.min(s.startY, s.endY),
-          max: Math.max(s.startY, s.endY),
-          x: roundCoord((s.startX + s.endX) / 2, 2),
-          width: s.widthMil,
-          net: s.net,
-          layerId: s.layerId
-        }))
-        .sort((a, b) => a.min - b.min);
-      let cur = intervals[0]!;
-      for (let i = 1; i < intervals.length; i += 1) {
-        const next = intervals[i]!;
-        if (next.min <= cur.max + 0.15) {
-          cur = {
-            ...cur,
-            max: Math.max(cur.max, next.max),
-            width: Math.max(cur.width, next.width)
-          };
-        } else {
-          merged.push({
-            net: cur.net,
-            layerId: cur.layerId,
-            widthMil: cur.width,
-            startX: cur.x,
-            startY: roundCoord(cur.min, 2),
-            endX: cur.x,
-            endY: roundCoord(cur.max, 2)
-          });
-          cur = next;
-        }
-      }
-      merged.push({
-        net: cur.net,
-        layerId: cur.layerId,
-        widthMil: cur.width,
-        startX: cur.x,
-        startY: roundCoord(cur.min, 2),
-        endX: cur.x,
-        endY: roundCoord(cur.max, 2)
-      });
+      mergeAxisIntervals(group.map((s) => ({
+        min: Math.min(s.startY, s.endY), max: Math.max(s.startY, s.endY),
+        fixed: roundCoord((s.startX + s.endX) / 2, 2), width: s.widthMil, net: s.net, layerId: s.layerId
+      })), false);
     }
 
-    // 近共线合并会平移中心线或扩宽局部铜线，不能沿用合并前的间距结论。
+    const candidateClear = (list: readonly RoutedTrackSegment[]): boolean => {
+      for (let i = 0; i < list.length; i += 1) {
+        const a = list[i]!;
+        if (!isSegmentClear(a.net, a.layerId, a.widthMil, a.startX, a.startY, a.endX, a.endY)) return false;
+        for (let j = i + 1; j < list.length; j += 1) {
+          const b = list[j]!;
+          if (a.net === b.net || a.layerId !== b.layerId) continue;
+          const d = segmentToSegmentDist(a.startX, a.startY, a.endX, a.endY, b.startX, b.startY, b.endX, b.endY);
+          if (d - a.widthMil / 2 - b.widthMil / 2 < effectiveClearanceMil) return false;
+        }
+      }
+      return true;
+    };
+
+    // 近共线合并会平移中心线或扩宽局部铜线，须同时复核对已有障碍及合并后异网段之间的净距。
     const deduped = deduplicateRedundantSameNetTracks(merged);
     const compact = deduplicateRedundantSameNetTracks(mergeNearCollinearSameNet(deduped));
-    return compact.every((s) => isSegmentClear(s.net, s.layerId, s.widthMil,
-      s.startX, s.startY, s.endX, s.endY)) ? compact : deduped;
+    if (candidateClear(compact)) return compact;
+    return candidateClear(deduped) ? deduped : [...segs];
   };
 
   // 同网完全重合过孔去重（保留精确复用，避免重复创建同点过孔）
@@ -2031,14 +2063,137 @@ function routeOnGrid(
       }
     }
   }
+  const dedupTracks = deduplicateRedundantSameNetTracks(tracks);
+  const prunedTracks = pruneRedundantSameLayerLoops(pcb, dedupTracks, dedupVias);
   return {
     ok: passResult.unroutedNets.length === 0,
-    tracks: deduplicateRedundantSameNetTracks(tracks),
+    tracks: prunedTracks,
     vias: dedupVias,
     routedNets: passResult.routedNets,
     unroutedNets: passResult.unroutedNets,
     thermalViasAdded
   };
+}
+
+/**
+ * 裁剪新建铜线中的同层闭合冗余回路（消除非 GND 网络的意外 D020 环路警告），
+ * 每次仅在 `getPcbCopperPadGroups` 严格证明整网焊盘仍 100% 单分量连通时才删除成环线段。
+ */
+export function pruneRedundantSameLayerLoops(
+  board: Eprj3PcbGeometry,
+  tracks: readonly RoutedTrackSegment[],
+  vias: readonly RoutedVia[]
+): RoutedTrackSegment[] {
+  if (tracks.length < 3) return [...tracks];
+  const removed = new Set<RoutedTrackSegment>();
+  const tracksByNet = Map.groupBy(tracks, (t) => t.net);
+
+  for (const [net, netTracks] of tracksByNet) {
+    if (!net || isGroundNet(net) || netTracks.length < 3) continue;
+    // 若磁盘原板已存在该网络走线，则保留用户/已有布线不自动剪裁
+    if (board.tracks.some((t) => t.netName === net)) continue;
+    const components = board.components
+      .filter((c) => c.pads.some((p) => p.netName === net))
+      .map((c) => ({ ...c, pads: c.pads.filter((p) => p.netName === net) }));
+    // 保留有意生成的环形 LED 阵列多边形母线（>=4 颗 LED 或含 >=4 段长斜边）
+    if (components.filter((c) => /^LED|^D\d/i.test(c.designator)).length >= 4) continue;
+    const slantedCount = netTracks.filter(
+      (t) => Math.abs(t.endX - t.startX) > 10 && Math.abs(t.endY - t.startY) > 10 &&
+        Math.hypot(t.endX - t.startX, t.endY - t.startY) > 50
+    ).length;
+    if (slantedCount >= 4) continue;
+    const pads = components.flatMap((c) => c.pads);
+    if (pads.length < 2) continue;
+
+    const padEntries = components.flatMap((c, ci) =>
+      c.pads.map((pad, pi) => ({
+        copperId: `p:${ci}:${pi}`,
+        pad,
+        box: padBounds(pad.pcbAt, pad.width, pad.height, c.angle + (pad.padAngleDeg ?? 0))
+      }))
+    );
+
+    const findCycleSegments = (active: readonly RoutedTrackSegment[]): RoutedTrackSegment[] => {
+      const uf = new Map<string, string>();
+      const find = (k: string): string => {
+        let cur = uf.get(k);
+        if (cur === undefined) { uf.set(k, k); return k; }
+        while (cur !== uf.get(cur)) { cur = uf.get(cur)!; }
+        uf.set(k, cur);
+        return cur;
+      };
+      const union = (a: string, b: string): void => {
+        const ra = find(a);
+        const rb = find(b);
+        if (ra !== rb) uf.set(ra, rb);
+      };
+      const cycleClosing: RoutedTrackSegment[] = [];
+      for (const trk of active) {
+        const prefix = `${trk.layerId}|`;
+        const sx = roundCoord(trk.startX, 2);
+        const sy = roundCoord(trk.startY, 2);
+        const ex = roundCoord(trk.endX, 2);
+        const ey = roundCoord(trk.endY, 2);
+        const nodes = [`${prefix}${sx},${sy}`, `${prefix}${ex},${ey}`];
+        const tol = Math.max(0, trk.widthMil / 2 - 1);
+        const contacts = padEntries.filter(({ pad, box }) =>
+          layersInteract(pad.layerId, trk.layerId) &&
+          routeSegmentToAabbDist(sx, sy, ex, ey, box) <= tol
+        );
+        const padKeys = contacts.map((c) => `${prefix}${c.copperId}`);
+        for (let idx = 0; idx < 2; idx += 1) {
+          const px = idx === 0 ? sx : ex;
+          const py = idx === 0 ? sy : ey;
+          const hit = contacts.findIndex(({ box }) => pointToAabbDist(px, py, box) <= tol);
+          if (hit >= 0) nodes[idx] = padKeys[hit]!;
+        }
+        const vertices = [...new Set([nodes[0]!, ...padKeys, nodes[1]!])];
+        let closed = false;
+        for (const v of vertices.slice(1)) {
+          if (find(vertices[0]!) === find(v)) {
+            closed = true;
+            break;
+          }
+          union(vertices[0]!, v);
+        }
+        if (closed) cycleClosing.push(trk);
+      }
+      return cycleClosing;
+    };
+
+    const netVias = vias.filter((v) => v.net === net);
+    const isFullyConnected = (candidate: readonly RoutedTrackSegment[]): boolean => {
+      const projected = projectCopper({ ...board, components, tracks: [], vias: [] }, [
+        ...candidate.map((t) => ({ op: "add_track" as const, ...t })),
+        ...netVias.map((v) => ({ op: "add_via" as const, ...v }))
+      ]);
+      const groups = getPcbCopperPadGroups(projected);
+      const root = groups.get(pads[0]!);
+      return Boolean(root && pads.every((p) => groups.get(p) === root));
+    };
+
+    for (let guard = 0; guard < 12; guard += 1) {
+      const active = netTracks.filter((t) => !removed.has(t));
+      const cycleSegs = findCycleSegments(active);
+      if (cycleSegs.length === 0) break;
+      // 优先裁剪较长的冗余成环线段，保留最短主干
+      const ordered = [...cycleSegs].sort(
+        (a, b) => Math.hypot(b.endX - b.startX, b.endY - b.startY) - Math.hypot(a.endX - a.startX, a.endY - a.startY)
+      );
+      let prunedOne = false;
+      for (const seg of ordered) {
+        const nextActive = active.filter((t) => t !== seg);
+        if (isFullyConnected(nextActive)) {
+          removed.add(seg);
+          prunedOne = true;
+          break;
+        }
+      }
+      if (!prunedOne) break;
+    }
+  }
+
+  return removed.size === 0 ? [...tracks] : tracks.filter((t) => !removed.has(t));
 }
 
 /** 客户端拆分交点后，只裁剪新建信号网中从分叉点到焊盘的冗余支路。 */

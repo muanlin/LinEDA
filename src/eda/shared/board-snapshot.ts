@@ -38,7 +38,32 @@ export function boardSnapshot(board: Eprj3PcbGeometry) {
   };
 }
 
+export function boardRepairCatalog(board: Eprj3PcbGeometry) {
+  return {
+    tracks: board.tracks.map(t => ({
+      id: t.recordId,
+      net: t.netName,
+      layerId: t.layerId,
+      width: t.width,
+      start: t.start,
+      end: t.end,
+      ...(t.locked ? { locked: true } : {})
+    })),
+    vias: board.vias.map(v => ({
+      id: v.recordId,
+      net: v.netName,
+      center: v.center,
+      hole: v.holeDiameter,
+      diameter: v.viaDiameter,
+      ...(v.locked ? { locked: true } : {})
+    })),
+    ...(board.topSilk?.length
+      ? { topSilk: board.topSilk.map(s => ({ text: s.text, anchor: s.anchor, box: s.box })) }
+      : {})
+  };
+}
+
 export function changedBoardFields(before: Record<string, unknown>, after: Record<string, unknown>) {
   return [...new Set([...Object.keys(before), ...Object.keys(after)])]
-    .filter(key => !isDeepStrictEqual(before[key], after[key]));
+    .filter(key => key !== "repairCatalog" && !isDeepStrictEqual(before[key], after[key]));
 }

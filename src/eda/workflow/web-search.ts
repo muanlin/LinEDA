@@ -10,7 +10,8 @@
  * - 直连入口只访问公网 HTTP(S) 地址，拒绝本机、内网与链路本地网段，防止经工具访问本机服务。
  */
 
-import { BROWSER_HEADERS, deepseekCredentials, htmlToText, parseBingLinks } from "./research.ts";
+import { BROWSER_HEADERS, deepseekCredentials, htmlToText, parseBingLinks, readResponseWithSignal } from "./research.ts";
+import { isRecord } from "../shared/guards.ts";
 
 export type WebSearchErrorCode = "invalid-url" | "url-rejected" | "network-unavailable" | "body-not-found";
 
@@ -86,10 +87,6 @@ function readText(record: Record<string, unknown>, key: string, max: number): st
   return typeof value === "string" && value.trim() !== "" ? value.trim().slice(0, max) : undefined;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function toSearchItem(raw: unknown, withContent: boolean, maxContentChars: number): WebSearchItem | undefined {
   if (!isRecord(raw) || typeof raw["url"] !== "string" || !URL.canParse(raw["url"])) return undefined;
   const url = new URL(raw["url"]);
@@ -116,14 +113,18 @@ async function searchViaBing(
     const endpoint = new URL(`https://${host}/search`);
     endpoint.searchParams.set("q", query);
     try {
+      const bingSig = AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
       const response = await request(endpoint, {
-        signal: AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
+        signal: bingSig,
         redirect: "follow",
         headers: BROWSER_HEADERS
       });
       reachable = true;
       if (response.status !== 200) continue;
-      for (const link of parseBingLinks(await response.text())) {
+      const html = await readResponseWithSignal(response.text(), bingSig, () => {
+        void response.body?.cancel().catch(() => {});
+      });
+      for (const link of parseBingLinks(html)) {
         if (!collected.has(link.url) && /^https?:/i.test(link.url)) collected.set(link.url, link);
       }
       // 任一引擎已有结果即返回，不为凑满条数再去请求下一个引擎；没有结果时才继续尝试下一个引擎

@@ -83,3 +83,53 @@ test('原理图事实从实际数据提取并区分同页与跨页', () => {
   assert.equal(facts.sheetCount, 2);
   assert.equal(facts.crossSheetNetPorts.length, 2);
 });
+
+test('布局阶段非 PRE009 的 deferred 人工复核项与含否定电气词的 suggestion 不得误升为阻断，真实电气故障仍阻断', () => {
+  const layoutNotes = reviewIssues([
+    { severity: 'deferred', code: 'D011', ref: 'GND', message: '按规则 D011 不阻断，交付前人工目视复核孤岛' },
+    { severity: 'deferred', code: 'I011', ref: 'U1', message: '量产前按实际电芯实测充电电流与温升' },
+    { severity: 'deferred', code: 'EDGE-ACCESS', ref: 'J1', message: '口面为库外廓估算，交付前按 3D 模型或实物复核' },
+    { severity: 'suggestion', code: 'D020', ref: 'VBUS', message: '客户端飞线为0且DRC错误为0，已确认非断路/短路；建议清理冗余环形支路，不阻断。' }
+  ], false);
+  assert.deepEqual(layoutNotes.blockers, []);
+  assert.equal(layoutNotes.suggestions.length, 4);
+
+  // 真实电气故障与布局阶段未解的 PRE009 仍严格阻断
+  const realFaults = reviewIssues([
+    { severity: 'suggestion', code: 'D020', ref: 'VBUS', message: 'VBUS 与 GND 短路，须立刻修改' },
+    { severity: 'deferred', code: 'PRE009', ref: 'J1', message: 'J1 缺少板边约束' }
+  ], false);
+  assert.equal(realFaults.blockers.length, 2);
+});
+
+test('原理图阶段多位号 PRE009 deferred（如 J1,J2）正确拆分为独立延期项，不误升为阻断', () => {
+  const structured = reviewIssues([
+    {
+      severity: 'deferred',
+      code: 'PRE009',
+      ref: 'J1,J2',
+      owner: 'layout-designer',
+      blockingStage: 'layout',
+      message: 'J1(Type-C)与 J2(PH2.0)均为侧插接口，当前未定义 pcb.edgeAccess，按规则交 PCB 核验。'
+    }
+  ], true);
+  assert.deepEqual(structured.blockers, []);
+  assert.deepEqual(structured.deferred, [
+    'PCB必验 J1 板边锁定及朝向 pcb.edgeAccess',
+    'PCB必验 J2 板边锁定及朝向 pcb.edgeAccess'
+  ]);
+
+  // 含真实电气故障的多位号 PRE009 仍须阻断
+  const faulty = reviewIssues([
+    {
+      severity: 'deferred',
+      code: 'PRE009',
+      ref: 'J1,J2',
+      owner: 'layout-designer',
+      blockingStage: 'layout',
+      message: 'J1 与 J2 缺少 pcb.edgeAccess 且 VBUS 短路。'
+    }
+  ], true);
+  assert.equal(faulty.blockers.length, 1);
+  assert.deepEqual(faulty.deferred, []);
+});

@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { runInNewContext } from "node:vm";
+import { mockClientSave } from "../helpers/client-save.ts";
 import type {
   DesignSpec,
   EdaLibraryDeviceGeometry,
@@ -194,6 +195,7 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
       };
 
       const validated = validateDesignSpec(rawSpec);
+      let staging = "";
       assert.equal(validated.board.layers, 6);
       assert.equal(validated.sch.groups?.length, 1);
 
@@ -217,7 +219,8 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
             message: "ok"
           };
         },
-        async openHeadlessSession() {
+        async openHeadlessSession(projectDir) {
+          staging = projectDir ?? "";
           return { sessionId: "s-inst", headless: true, openedAt: Date.now() };
         },
         async attachOrOpenVisibleSession() {
@@ -294,7 +297,10 @@ describe("嘉立创EDA CLI 全面原生化重构测试 (Phase A/B/C)", () => {
             if (plan["copperLayers"] === 6) sawCopperLayers6 = true;
             return { ok: true, value: { imported: true, schematicParts: 1, created: 1, missing: [], anonNets: [] } };
           }
-          if (code.includes("documentsSaved")) return { ok: true, value: { documentsSaved: 1 } };
+          if (code.includes("documentsSaved")) {
+            await mockClientSave(dir, staging, validated, opts?.args?.["pcb"] === true);
+            return { ok: true, value: { documentsSaved: 1 } };
+          }
           return { ok: true, value: { moved: 1, updated: 2, failed: [] } };
         },
         async closeSession() {},

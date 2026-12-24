@@ -457,15 +457,22 @@ const CORE_LAZY_TOOLS = new Set<string>([
   "eda_workflow_stage",
   "eda_design_workflow",
   "eda_design_rules",
+  "eda_circuit_blocks",
+  "eda_circuit_calc",
   "eda_decision_log",
   "eda_research",
   "web_search",
   "eda_lib_search",
   "eda_lib_resolve",
+  "eda_lib_footprint",
   "eda_design_plan",
   "eda_project_build",
+  "eda_project_inspect",
   "eda_route_design",
+  "eda_pcb_ratlines",
   "eda_verify_all",
+  "eda_client_drc",
+  "eda_delivery_report",
   "eda_quality_audit",
   "eda_sch_polish",
   "eda_pcb_optimize"
@@ -794,7 +801,7 @@ export class BailianModelProvider implements ModelProvider {
       payload["temperature"] = this.options.temperature;
     }
     const effort = request.reasoningEffort ?? this.options.reasoningEffort;
-    if (this.options.enableThinking && effort && !(effort === "low" && this.options.model === "deepseek-v4-pro")) {
+    if (this.options.enableThinking && effort) {
       payload["reasoning_effort"] = effort;
     }
     const wrapUp = routeStopped(request.messages);

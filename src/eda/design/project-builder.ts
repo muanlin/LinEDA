@@ -192,7 +192,7 @@ function buildEmbeddedFootprintDoc(
           num: pad.number,
           centerX: roundCoord(pad.x),
           centerY: roundCoord(pad.y),
-          padAngle: 0,
+          padAngle: roundCoord(pad.padAngleDeg ?? 0),
           hole:
             isThruHole
               ? { holeType: "ROUND", diameter: roundCoord(pad.holeDiameter!) }
@@ -369,11 +369,13 @@ export interface SchAttrItemForAvoidance {
   readonly y: number;
   readonly align: string;
   readonly rotation?: number | undefined;
+  /** 可选：该元件所属功能模块框范围，防止避让时把文字推跨到相邻模块框或图框外 */
+  readonly ownerGroupBox?: BoundingBox2D | undefined;
 }
 
 /**
  * 原理图文字标签轻量碰撞避让器（参考 tscircuit TraceLabelOverlapAvoidanceSolver 思路）：
- * 检测同一图页内文字彼此重叠以及压在元件本体/旗标上，尝试小步偏移至无碰撞空位。
+ * 检测同一图页内文字彼此重叠以及压在元件本体/旗标/导线上，在 A4 图框与所属模块框边界内尝试小步偏移至无碰撞空位。
  */
 export function resolveNonOverlappingSchAttrs(
   items: readonly SchAttrItemForAvoidance[],
@@ -386,35 +388,73 @@ export function resolveNonOverlappingSchAttrs(
   const out: SchAttrItemForAvoidance[] = [];
   const offsets: readonly (readonly [number, number])[] = [
     [0, 0],
-    [0, 12],
-    [0, -12],
-    [18, 0],
-    [-18, 0],
-    [18, 12],
-    [-18, 12],
-    [18, -12],
-    [-18, -12],
+    [0, 10],
+    [0, -10],
+    [14, 0],
+    [-14, 0],
+    [0, 16],
+    [0, -16],
+    [22, 0],
+    [-22, 0],
+    [16, 12],
+    [-16, 12],
+    [16, -12],
+    [-16, -12],
     [0, 24],
     [0, -24],
     [30, 0],
     [-30, 0],
-    [30, 14],
-    [-30, 14],
-    [30, -14],
-    [-30, -14],
-    [42, 0],
-    [-42, 0],
-    [42, 14],
-    [-42, 14],
-    [42, -14],
-    [-42, -14],
-    [0, 36],
-    [0, -36],
+    [26, 14],
+    [-26, 14],
+    [26, -14],
+    [-26, -14],
+    [38, 0],
+    [-38, 0],
+    [38, 14],
+    [-38, 14],
+    [38, -14],
+    [-38, -14],
+    [0, 32],
+    [0, -32],
     [18, 26],
     [-18, 26],
     [18, -26],
-    [-18, -26]
+    [-18, -26],
+    [0, 42],
+    [0, -42],
+    [0, 52],
+    [0, -52],
+    [48, 0],
+    [-48, 0],
+    [-64, 0],
+    [-80, 0],
+    [48, 16],
+    [-48, 16],
+    [48, -16],
+    [-48, -16]
   ];
+
+  // A4 标准图框内部安全区及右下标题栏禁区（仅在坐标位于标准 A4 范围内启用）
+  const outOfA4SafePenalty = (box: BoundingBox2D, origX: number, origY: number): number => {
+    if (origX < 0 || origX > 1200 || origY < 0 || origY > 900) return 0;
+    let penalty = 0;
+    if (box.minX < 40 || box.maxX > 1126 || box.minY < 40 || box.maxY > 786) penalty += 500;
+    if (box.maxX > 445 && box.minY < 205) penalty += 500;
+    return penalty;
+  };
+  const outOfGroupPenalty = (box: BoundingBox2D, group: BoundingBox2D | undefined): number => {
+    if (!group) return 0;
+    const pad = 2;
+    if (
+      box.minX < group.minX + pad ||
+      box.maxX > group.maxX - pad ||
+      box.minY < group.minY + pad ||
+      box.maxY > group.maxY - pad
+    ) {
+      return 200;
+    }
+    return 0;
+  };
 
   for (const item of items) {
     const placed = placedByPage.get(item.pageName) ?? [];
@@ -422,25 +462,28 @@ export function resolveNonOverlappingSchAttrs(
     let bestX = item.x;
     let bestY = item.y;
     let bestBox = estimateLabelBox(item.x, item.y, item.value, item.align, item.rotation);
-    let bestHits = Number.POSITIVE_INFINITY;
+    let bestScore = Number.POSITIVE_INFINITY;
 
     for (const [dx, dy] of offsets) {
       const cx = roundCoord(item.x + dx, 2);
       const cy = roundCoord(item.y + dy, 2);
       const box = estimateLabelBox(cx, cy, item.value, item.align, item.rotation);
-      let hits = 0;
+      let score =
+        outOfA4SafePenalty(box, item.x, item.y) +
+        outOfGroupPenalty(box, item.ownerGroupBox) +
+        Math.hypot(dx, dy) * 0.01;
       for (const p of placed) {
-        if (overlaps(box, p)) hits += 100;
+        if (overlaps(box, p)) score += 100;
       }
       for (const o of obs) {
-        if (overlaps(box, o)) hits += 1;
+        if (overlaps(box, o)) score += 25;
       }
-      if (hits < bestHits) {
-        bestHits = hits;
+      if (score < bestScore) {
+        bestScore = score;
         bestX = cx;
         bestY = cy;
         bestBox = box;
-        if (hits === 0) break;
+        if (score === 0) break;
       }
     }
 
@@ -548,6 +591,12 @@ function buildSheetContent(
       });
       const attrPos = computeSchAttrPositions(place.x, place.y, pins, place.rotation ?? 0, comp.symbolBBox, place.isMirror);
       const cleanName = formatCleanDisplayName(comp.value, comp.device, comp.ref);
+      const sheetGroupRects = (spec.sch.groups ?? [])
+        .filter((g) => (g.sheet ?? defaultSheet) === sheetName)
+        .map((g) => ({ minX: g.x, minY: g.y, maxX: g.x + g.width, maxY: g.y + g.height }));
+      const ownerGroupBox = sheetGroupRects.find(
+        (gb) => place.x >= gb.minX && place.x <= gb.maxX && place.y >= gb.minY && place.y <= gb.maxY
+      );
       rawAttrItems.push({
         pageName: sheetName,
         designator: comp.ref,
@@ -555,7 +604,8 @@ function buildSheetContent(
         value: comp.ref,
         x: attrPos.designator.x,
         y: attrPos.designator.y,
-        align: attrPos.designator.align
+        align: attrPos.designator.align,
+        ...(ownerGroupBox ? { ownerGroupBox } : {})
       });
       rawAttrItems.push({
         pageName: sheetName,
@@ -564,7 +614,8 @@ function buildSheetContent(
         value: cleanName,
         x: attrPos.name.x,
         y: attrPos.name.y,
-        align: attrPos.name.align
+        align: attrPos.name.align,
+        ...(ownerGroupBox ? { ownerGroupBox } : {})
       });
     }
     for (const f of spec.sch.flags ?? []) {
@@ -1216,12 +1267,15 @@ export function checkMaterializedDesign(
   return report;
 }
 
-/** 清洗原理图/PCB/图页标题中的路径非法字符，防止在 Windows/POSIX 下拆分出嵌套子目录破坏表页发现 */
+/** 原理图标题在目录和配置文件名中重复出现，给暂存、发布副本及客户端后缀留空间。 */
 export function sanitizeProjectSegment(raw: string | undefined, fallback: string): string {
   const cleaned = (raw ?? "")
     .replace(/[/\\:*?"<>|]+/g, "_")
     .replace(/\s+/g, " ")
-    .replace(/^[.\s_]+|[.\s_]+$/g, "");
+    .replace(/^[.\s_]+/, "")
+    .slice(0, 64)
+    .replace(/[\uD800-\uDBFF]$/, "")
+    .replace(/[.\s_]+$/, "");
   if (!cleaned || cleaned === "." || cleaned === "..") {
     return fallback;
   }
@@ -1241,7 +1295,16 @@ async function writeProjectFiles(
   const schematicTitle = sanitizeProjectSegment(spec.schematicTitle, "Schematic1");
   const pcbTitle = sanitizeProjectSegment(spec.pcbTitle, "PCB1");
   const rawSheets = spec.sheets && spec.sheets.length > 0 ? spec.sheets : ["P1"];
-  const sheetNames = rawSheets.map((s, idx) => sanitizeProjectSegment(s, `P${idx + 1}`));
+  // 图页名也是器件、导线和跨页端口的关联键，不能静默截断后再按原名查找。
+  const sheetNames = rawSheets.map((s, idx) => {
+    if (s !== sanitizeProjectSegment(s, `P${idx + 1}`)) {
+      throw new Error(`图页名不适合作为文件名，请同步修改 sheets[${idx}] 及其引用（最长 64 个字符）`);
+    }
+    return s;
+  });
+  if (new Set(sheetNames.map(s => s.toLowerCase())).size !== sheetNames.length) {
+    throw new Error("图页名称重复（不区分大小写），禁止覆盖图页");
+  }
 
   const salt = skeletonOnly ? randomBytes(8).toString("hex") : "";
   const ownerUuid = deterministicUuid(`owner:lineda:${salt}`, 32);

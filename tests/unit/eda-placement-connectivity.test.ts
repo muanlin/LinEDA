@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { DesignSpec } from "../../src/eda/contracts/eda.ts";
 import { autoPlacePcb } from "../../src/eda/design/auto-place.ts";
+import { planDesignSpec } from "../../src/eda/design/project-builder.ts";
 import { autoWireSchematic } from "../../src/eda/design/auto-wire.ts";
 
 test("多页工程的同页 SLOW_TIMING 标签不占跨页菱形，密脚左侧保留出线", () => {
@@ -17,6 +18,32 @@ test("多页工程的同页 SLOW_TIMING 标签不占跨页菱形，密脚左侧�
   const result = autoWireSchematic(spec);
   assert.equal(result.sch.flags?.filter(f => f.net === "SLOW_TIMING").length, 2);
   assert.ok(result.sch.wires.some(w => w.points.some(([x, y]) => x === 150 && y === 680)));
+});
+
+test("紧约束按真实外框精修，锁定点和用户间距保持不变，缺少落点不派生距离误报", () => {
+  const anchor = { ref: "X1", xMil: 200, yMil: 250, locked: true };
+  const proximity = ["X2", "X3"].map(ref => ({ ref, nearRef: "X1", maxDistanceMil: 40, pin: "1", nearPin: "1" }));
+  const spec: DesignSpec = {
+    projectName: "Sensor", board: { widthMm: 24, heightMm: 20, layers: 2 },
+    components: ["X1", "X2", "X3"].map(ref => ({ ref, value: "PAD", symbol: "PAD", footprint: "LAND",
+      customPins: [{ number: "1", name: "A", x: 0, y: 0 }],
+      customPads: [{ number: "1", x: 0, y: 0, width: 24, height: 24 }] })),
+    nets: { SIG: ["X1.1", "X2.1", "X3.1"] }, sch: { place: [], wires: [] },
+    pcb: { place: [anchor], autoPlace: { proximity } }
+  };
+  const placed = autoPlacePcb(spec).pcb!.place;
+  assert.deepEqual(placed[0], anchor);
+  assert.equal(placed.length, 3);
+  for (const p of placed.slice(1)) {
+    const d = Math.hypot(p.xMil - anchor.xMil, p.yMil - anchor.yMil);
+    assert.ok(d >= 34 && d <= 40);
+  }
+  const strict = planDesignSpec({ ...spec, pcb: { place: [anchor], autoPlace: { proximity, clearanceMil: 20 } } });
+  assert.ok(strict.errors.some(e => e.code === "PRE009"));
+  const small = planDesignSpec({ ...spec, board: { widthMm: 1, heightMm: 1 }, pcb: { place: [], autoPlace: { proximity } } });
+  assert.ok(small.errors.some(e => e.code === "PRE018" && e.fixHint?.includes("patch.board")));
+  assert.ok(!small.errors.some(e => e.code === "PRE009"));
+  assert.ok(small.errors.some(e => e.code === "PRE002"), "保留独立的原理图错误");
 });
 
 test("互联功能组在疏板上靠近，孤立功能组保留空间", () => {

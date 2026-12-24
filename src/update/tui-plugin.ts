@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import * as nodeSea from "node:sea";
 import { stripVTControlCharacters } from "node:util";
 import { CommandRegistryKey, definePlugin, DialogServiceKey, PLUGIN_API_VERSION, type DialogService, type SlashCommandDefinition, type SlashCommandIo } from "lincode/sdk";
-import { resolveLinEdaPackageRoot } from "../eda/shared/package-root.ts";
+import { isSeaExecutable, resolveLinEdaPackageRoot } from "../eda/shared/package-root.ts";
 import { installedPrefix, scheduleInstall } from "./installer.ts";
 import { prepareFrameworkArchive } from "./framework-source.ts";
 import { checkForUpdate, compareVersion, downloadRelease, hasProductUpdateAccess, latestFrameworkVersion } from "./releases.ts";
@@ -15,17 +15,8 @@ interface SeaRuntimeLike {
   getAsset?: (key: string, encoding?: string) => string | ArrayBuffer;
 }
 
-function isSeaRuntime(): boolean {
-  try {
-    const api = nodeSea as unknown as SeaRuntimeLike;
-    return typeof api.isSea === "function" && api.isSea() === true;
-  } catch {
-    return false;
-  }
-}
-
 function readLinCodeRuntimeVersion(): string {
-  if (isSeaRuntime()) {
+  if (isSeaExecutable()) {
     try {
       const api = nodeSea as unknown as SeaRuntimeLike;
       const raw = api.getAsset?.("lincode-package.json", "utf8");
@@ -127,7 +118,7 @@ export default definePlugin({
     const commands = ctx.get(CommandRegistryKey);
     const dialog = ctx.getOptional(DialogServiceKey);
     const appRoot = resolveLinEdaPackageRoot(import.meta.url);
-    const seaMode = isSeaRuntime();
+    const seaMode = isSeaExecutable();
     const canInstall = !seaMode && Boolean(installedPrefix(appRoot));
     const runtimeVersion = readLinCodeRuntimeVersion();
     let applying = false;

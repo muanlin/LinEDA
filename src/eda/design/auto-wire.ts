@@ -20,13 +20,13 @@ import type {
   DesignSchWireSpec,
   DesignSpec
 } from "../contracts/eda.ts";
-import { computeBBox, roundCoord, sheetPoint, symbolBoxOnSheet, symbolPinToSheet } from "../eprj3/units.ts";
+import { computeBBox, normalizeAngleDeg, rotateCcw2D, roundCoord, sheetPoint, symbolBoxOnSheet, symbolPinToSheet } from "../eprj3/units.ts";
 import { collectSemanticPowerNets, isGroundNet, isPowerNetName } from "../shared/net-semantics.ts";
 import { resolveSymbolPins } from "./presets.ts";
 import { orderGroupRefsByTopology } from "./sch-patterns.ts";
+import { composeSchematicTiles, type SchematicTileUnit } from "./sch-tiles.ts";
 import { simplifySheetWires } from "../shared/sch-labels.ts";
 
-const GROUND_NET_RE = /^(a|p|d)?gnd(\d*|_.*)?$|^vss(\d*|_.*)?$/i;
 const CONTROL_PULL_NET_RE = /^(fb|en|rt|ss|comp|pg|p_?good|rst|reset|cc1|cc2|sda|scl)$/i;
 const SNAP_EPS = 0.5;
 // 原理图单位为 10 mil。未分组时超过约两列元件用同名标签；同一功能模块框内优先长距离直接正交走线导通，大幅减少模块内碎片标签。
@@ -84,7 +84,7 @@ function classifyFlagKind(
   netName: string,
   semanticPowerNets?: ReadonlySet<string>
 ): "ground" | "power" | "port" {
-  if (isGroundNet(netName) || GROUND_NET_RE.test(netName)) return "ground";
+  if (isGroundNet(netName)) return "ground";
   // VBUS_LED 等串联支路是局部信号，不应画成电源母线。
   if (/_LED(?:_[AK])?$/i.test(netName)) return "port";
   if (semanticPowerNets?.has(netName.trim()) || isPowerNetName(netName)) return "power";
@@ -294,8 +294,8 @@ function autoOrientPassivePlaces(
     if (!n0 || !n1) continue;
     const pwr0 = isPwrNet(n0);
     const pwr1 = isPwrNet(n1);
-    const gnd0 = GROUND_NET_RE.test(n0);
-    const gnd1 = GROUND_NET_RE.test(n1);
+    const gnd0 = isGroundNet(n0);
+    const gnd1 = isGroundNet(n1);
     const ctrl0 = CONTROL_PULL_NET_RE.test(n0);
     const ctrl1 = CONTROL_PULL_NET_RE.test(n1);
     const sheet = p.sheet ?? (spec.sheets?.[0] ?? "P1");
@@ -375,8 +375,8 @@ function autoOrientPassivePlaces(
       const p1 = pins[1]!;
       const net0 = declaredNetByRefPin.get(`${comp.ref}.${p0.number}`);
       const net1 = declaredNetByRefPin.get(`${comp.ref}.${p1.number}`);
-      const isGnd0 = Boolean(net0 && GROUND_NET_RE.test(net0));
-      const isGnd1 = Boolean(net1 && GROUND_NET_RE.test(net1));
+      const isGnd0 = Boolean(net0 && isGroundNet(net0));
+      const isGnd1 = Boolean(net1 && isGroundNet(net1));
       const isPwr0 = isPwrNet(net0);
       const isPwr1 = isPwrNet(net1);
       if ((isGnd0 && isPwr1) || (isGnd1 && isPwr0)) {
@@ -408,8 +408,8 @@ function autoOrientPassivePlaces(
     const net1 = declaredNetByRefPin.get(`${comp.ref}.${p1.number}`);
     if (!net0 && !net1) return place;
 
-    const isGnd0 = Boolean(net0 && GROUND_NET_RE.test(net0));
-    const isGnd1 = Boolean(net1 && GROUND_NET_RE.test(net1));
+    const isGnd0 = Boolean(net0 && isGroundNet(net0));
+    const isGnd1 = Boolean(net1 && isGroundNet(net1));
     const isPwr0 = isPwrNet(net0);
     const isPwr1 = isPwrNet(net1);
     const isCtrl0 = Boolean(net0 && CONTROL_PULL_NET_RE.test(net0));
@@ -762,7 +762,20 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
         (Math.abs(abs.x - bbox.minX) <= 1 || Math.abs(abs.x - bbox.maxX) <= 1);
       let outwardX = 0;
       let outwardY = 0;
-      if (allPinsSameX) {
+      const pinRot = typeof pSpec.rotation === "number" && Number.isFinite(pSpec.rotation)
+        ? normalizeAngleDeg(pSpec.rotation)
+        : undefined;
+      if (pinRot === 0 || pinRot === 90 || pinRot === 180 || pinRot === 270) {
+        const lx = pinRot === 0 ? 1 : pinRot === 180 ? -1 : 0;
+        const ly = pinRot === 90 ? 1 : pinRot === 270 ? -1 : 0;
+        let dir = rotateCcw2D(mirror ? -lx : lx, ly, rot);
+        // 嘉立创官方 .esch2 符号的 PIN.rotation 指向元件本体内部（从端点指向中心）；若点积为负则取反为真实向外方向，杜绝反穿绕线与标签压体
+        if (dir.x * dx + dir.y * dy < -0.5) {
+          dir = { x: -dir.x, y: -dir.y };
+        }
+        outwardX = Math.abs(dir.x) >= Math.abs(dir.y) ? (dir.x >= 0 ? 1 : -1) : 0;
+        outwardY = outwardX === 0 ? (dir.y >= 0 ? 1 : -1) : 0;
+      } else if (allPinsSameX) {
         outwardX = abs.x >= origin.x ? 1 : -1;
       } else if (allPinsSameY) {
         outwardY = abs.y >= origin.y ? 1 : -1;
@@ -839,16 +852,38 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
     return false;
   };
 
+  // 部分立创符号（如 MSK12C02、SS-12F15、SS12D00 等拨动开关）的 symbolBBox 包含图形外弧或文字框，
+  // 导致引脚端点本身落在自身 symbolBBox 内。允许从该引脚沿非反向出线并最终离开自身本体框的首段穿过。
+  const segmentExitsOwnBody = (
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    box: SheetBodyBox,
+    escapePin?: PinRecord
+  ): boolean => {
+    if (!escapePin || box.ref !== escapePin.ref) return false;
+    if (!pointInsideBody(escapePin.x, escapePin.y, box)) return false;
+    const fromStart = Math.hypot(x1 - escapePin.x, y1 - escapePin.y) <= SNAP_EPS;
+    const fromEnd = Math.hypot(x2 - escapePin.x, y2 - escapePin.y) <= SNAP_EPS;
+    if (!fromStart && !fromEnd) return false;
+    const ox = fromStart ? x2 : x1;
+    const oy = fromStart ? y2 : y1;
+    if (pointInsideBody(ox, oy, box)) return false;
+    return (ox - escapePin.x) * escapePin.outwardX + (oy - escapePin.y) * escapePin.outwardY >= 0;
+  };
+
   const canPlaceSegment = (
     sheet: string,
     netName: string,
     x1: number,
     y1: number,
     x2: number,
-    y2: number
+    y2: number,
+    escapePin?: PinRecord
   ): boolean => {
     for (const box of bodiesBySheet.get(sheet) ?? []) {
-      if (segmentCrossesBody(x1, y1, x2, y2, box)) {
+      if (segmentCrossesBody(x1, y1, x2, y2, box) && !segmentExitsOwnBody(x1, y1, x2, y2, box, escapePin)) {
         return false;
       }
     }
@@ -895,12 +930,15 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
   const canPlacePath = (
     sheet: string,
     netName: string,
-    path: readonly (readonly [number, number])[]
+    path: readonly (readonly [number, number])[],
+    startPin?: PinRecord,
+    endPin?: PinRecord
   ): boolean => {
     for (let i = 0; i + 1 < path.length; i += 1) {
       const [x1, y1] = path[i]!;
       const [x2, y2] = path[i + 1]!;
-      if (!canPlaceSegment(sheet, netName, x1, y1, x2, y2)) {
+      const escape = i === 0 ? startPin : i + 2 === path.length ? endPin : undefined;
+      if (!canPlaceSegment(sheet, netName, x1, y1, x2, y2, escape)) {
         return false;
       }
     }
@@ -1080,7 +1118,7 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
       if (manhattan >= 30 && len > Math.max(manhattan * maxRatio, manhattan + 120)) continue;
       const sc = pathScore(cand);
       if (sc >= bestScore) continue;
-      if (canPlacePath(sheet, netName, cand)) {
+      if (canPlacePath(sheet, netName, cand, a, b)) {
         best = cand;
         bestScore = sc;
       }
@@ -1119,7 +1157,7 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
         // 策略 A：仅当引脚本身严格垂直引出且方向一致时，直接垂直延伸 >= 15 单位，形成清晰电源/地引线
         // （水平引脚 outwardY === 0 绝不走策略 A，避免在多脚 IC 侧边贴着其他引脚竖直穿越）
         if (p.outwardY === prefY) {
-          for (const vLen of [15, 20, 25, 30, 10]) {
+          for (const vLen of [15, 20, 25, 30, 40, 10]) {
             const fx = p.x;
             const fy = roundCoord(p.y + prefY * vLen, 2);
             const path: readonly (readonly [number, number])[] = [
@@ -1127,7 +1165,7 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
               [fx, fy]
             ];
             if (
-              canPlacePath(p.sheet, netName, path) &&
+              canPlacePath(p.sheet, netName, path, p) &&
               canPlaceFlag(p.sheet, netName, fx, fy, spacing, kind, 0, boxGuard)
             ) {
               addWire(p.sheet, netName, path);
@@ -1148,12 +1186,38 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
                 [mx, fy]
               ];
               if (
-                canPlacePath(p.sheet, netName, path) &&
+                canPlacePath(p.sheet, netName, path, p) &&
                 canPlaceFlag(p.sheet, netName, mx, fy, spacing, kind, 0, boxGuard)
               ) {
                 addWire(p.sheet, netName, path);
                 addFlag(p.sheet, kind, netName, mx, fy, 0);
                 return;
+              }
+            }
+          }
+        }
+        // 策略 B2：垂直引出引脚（尤其是同排多脚开关/连接器，或反向的电源/地脚）先沿引脚外引方向垂直逃逸出引脚排与本体框，再水平错开并朝标准方向折出旗标
+        if (p.outwardX === 0 && p.outwardY !== 0) {
+          for (const vOut of [15, 20, 25, 35, 45]) {
+            const my = roundCoord(p.y + p.outwardY * vOut, 2);
+            for (const dirX of [-1, 1]) {
+              for (const hLen of [20, 30, 45, 60, 15]) {
+                const mx = roundCoord(p.x + dirX * hLen, 2);
+                const fy = roundCoord(my + prefY * 15, 2);
+                const path: readonly (readonly [number, number])[] = [
+                  [p.x, p.y],
+                  [p.x, my],
+                  [mx, my],
+                  [mx, fy]
+                ];
+                if (
+                  canPlacePath(p.sheet, netName, path, p) &&
+                  canPlaceFlag(p.sheet, netName, mx, fy, spacing, kind, 0, boxGuard)
+                ) {
+                  addWire(p.sheet, netName, path);
+                  addFlag(p.sheet, kind, netName, mx, fy, 0);
+                  return;
+                }
               }
             }
           }
@@ -1177,7 +1241,7 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
                   [fx, fy]
                 ];
                 if (
-                  canPlacePath(p.sheet, netName, path) &&
+                  canPlacePath(p.sheet, netName, path, p) &&
                   canPlaceFlag(p.sheet, netName, fx, fy, spacing, kind, 0, boxGuard)
                 ) {
                   addWire(p.sheet, netName, path);
@@ -1230,7 +1294,7 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
           const sx = roundCoord(p.x + dx * len, 2);
           const sy = roundCoord(p.y + dy * len, 2);
           if (
-            canPlaceSegment(p.sheet, netName, p.x, p.y, sx, sy) &&
+            canPlaceSegment(p.sheet, netName, p.x, p.y, sx, sy, p) &&
             canPlaceFlag(p.sheet, netName, sx, sy, spacing, kind, rot, boxGuard)
           ) {
             addWire(p.sheet, netName, [
@@ -1245,6 +1309,31 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
 
       // Port 阶梯 L 形水平外引逃逸（优先于竖直端口！）：绕开相邻密集引脚或垂线（如 BOOT 线前方的 FB/EN），保持端口水平可读
       if (kind === "port") {
+        // 垂直引出引脚（如顶部/底部同排多脚开关）优先先垂直外引出引脚排与自身本体框，再水平放可读 NetLabel
+        if (p.outwardX === 0 && p.outwardY !== 0) {
+          for (const v1 of [15, 20, 30, 40, 50]) {
+            const my = roundCoord(p.y + p.outwardY * v1, 2);
+            for (const portDirX of [1, -1]) {
+              const portRot = portRotationForDirection(portDirX, 0);
+              for (const hOut of [15, 25, 35, 10]) {
+                const fx = roundCoord(p.x + portDirX * hOut, 2);
+                const path: readonly (readonly [number, number])[] = [
+                  [p.x, p.y],
+                  [p.x, my],
+                  [fx, my]
+                ];
+                if (
+                  canPlacePath(p.sheet, netName, path, p) &&
+                  canPlaceFlag(p.sheet, netName, fx, my, spacing, kind, portRot, boxGuard)
+                ) {
+                  addWire(p.sheet, netName, path);
+                  addFlag(p.sheet, kind, netName, fx, my, portRot);
+                  return;
+                }
+              }
+            }
+          }
+        }
         const primaryOutX = p.outwardX !== 0 ? p.outwardX : 1;
         for (const portDirX of [primaryOutX, -primaryOutX]) {
           const portRot = portRotationForDirection(portDirX, 0);
@@ -1260,7 +1349,7 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
                 [fx, my]
               ];
               if (
-                canPlacePath(p.sheet, netName, path) &&
+                canPlacePath(p.sheet, netName, path, p) &&
                 canPlaceFlag(p.sheet, netName, fx, my, spacing, kind, portRot, boxGuard)
               ) {
                 addWire(p.sheet, netName, path);
@@ -1278,7 +1367,7 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
             const sx = roundCoord(p.x + dx * len, 2);
             const sy = roundCoord(p.y + dy * len, 2);
             if (
-              canPlaceSegment(p.sheet, netName, p.x, p.y, sx, sy) &&
+              canPlaceSegment(p.sheet, netName, p.x, p.y, sx, sy, p) &&
               canPlaceFlag(p.sheet, netName, sx, sy, spacing, kind, rot, boxGuard)
             ) {
               addWire(p.sheet, netName, [
@@ -1337,7 +1426,7 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
         const flagSafe =
           wireSafe &&
           !(bodiesBySheet.get(p.sheet) ?? []).some((box) => pointInsideBody(fbX, fbY, box) ||
-            segmentCrossesBody(p.x, p.y, fbX, fbY, box)) &&
+            (segmentCrossesBody(p.x, p.y, fbX, fbY, box) && !segmentExitsOwnBody(p.x, p.y, fbX, fbY, box, p))) &&
           !occupiedFlags.some((f) => f.sheet === p.sheet && Math.hypot(f.x - fbX, f.y - fbY) <= SNAP_EPS);
         if (flagSafe) {
           const text = flagTextBox(kind, fbX, fbY, fbRot, netName);
@@ -1394,9 +1483,14 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
       if (unattached.length === 0) continue;
 
       if (kind === "port" && unattached.length >= 2 && unattached.length <= 6) {
-        // 信号网络：同一模块框内优先直接正交连线导通（导通优先，少用标签），跨模块再用简洁网络标签
+        // 信号网络：同一模块框内优先直接正交连线导通（同器件相邻脚最先直连，少用碎片标签），跨模块再用简洁网络标签
         const uf = new LocalUf(unattached.length);
-        const edges = buildMstEdges(unattached);
+        const edges = [...buildMstEdges(unattached)].sort(([u1, v1, d1], [u2, v2, d2]) => {
+          const sameRef1 = unattached[u1]!.ref === unattached[v1]!.ref ? 0 : 1;
+          const sameRef2 = unattached[u2]!.ref === unattached[v2]!.ref ? 0 : 1;
+          if (sameRef1 !== sameRef2) return sameRef1 - sameRef2;
+          return d1 - d2;
+        });
         for (const [u, v, dist] of edges) {
           const a = unattached[u]!, b = unattached[v]!;
           if (groupOf.get(a.ref) !== groupOf.get(b.ref)) continue;
@@ -1404,8 +1498,8 @@ export function autoWireSchematic(spec: DesignSpec): DesignSpec {
           const maxSpan = sameExplicitGroup ? MAX_INTRA_GROUP_DIRECT_SPAN : MAX_SIGNAL_DIRECT_SPAN;
           if (dist > maxSpan) continue;
           const path = routeOrthogonalPair(sheet, netName, a, b, {
-            maxBends: sameExplicitGroup ? 5 : 3,
-            maxLengthRatio: sameExplicitGroup ? 2.6 : 2.2
+            maxBends: sameExplicitGroup ? 6 : 3,
+            maxLengthRatio: sameExplicitGroup ? 3.4 : 2.2
           });
           if (path && pathLength(path) <= maxSpan) {
             addWire(sheet, netName, path);
@@ -1771,7 +1865,8 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
   const runLayout = (
     singlePageCompact: boolean,
     allowLeftLower = false,
-    scale = 0.88
+    scale = 0.88,
+    enableTiles = true
   ) => {
     const s = Math.max(0.68, Math.min(1.0, scale));
     const round5 = (v: number): number => Math.round(v / 5) * 5;
@@ -1796,6 +1891,13 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
         return [part.ref, {
           w: Math.max(minW, Math.ceil((dx + lead) / 5) * 10),
           h: Math.max(minH, Math.ceil((dy + vPad) / 5) * 10)
+        }];
+      }
+      if (groups.length >= 2) {
+        const lead = Math.max(Math.min(72, portSpace.get(part.ref) ?? 0), pins.length >= 6 ? 78 : 36);
+        return [part.ref, {
+          w: Math.max(96, Math.ceil((dx + lead) / 5) * 10),
+          h: Math.max(88, Math.ceil((dy + 28) / 5) * 10)
         }];
       }
       const lead = Math.max(portSpace.get(part.ref) ?? 0, pins.length >= 6 ? 95 : 42);
@@ -1837,20 +1939,19 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
     };
     const SIDE_PAD = s >= 0.95 ? 14 : s >= 0.84 ? 10 : 8;
     const BOTTOM_PAD = s >= 0.95 ? 16 : 10;
-    const buildShapes = (refs: readonly string[], header: number): Shape[] => {
+    const buildShapes = (units: readonly SchematicTileUnit[], header: number): Shape[] => {
       const shapes: Shape[] = [];
       const maxUsableW = FRAME_RIGHT - FRAME_LEFT;
       const maxUsableH = allowLeftLower ? FRAME_TOP - LOWER_LEFT_MIN_Y : FRAME_TOP - UPPER_MIN_Y;
-      for (let columns = 1; columns <= Math.min(8, refs.length); columns++) {
+      for (let columns = 1; columns <= Math.min(8, units.length); columns++) {
         const widths: number[] = [];
         const heights: number[] = [];
         let count = 0;
-        for (const ref of refs) {
+        for (const unit of units) {
           const col = count % columns;
           const row = Math.floor(count / columns);
-          const size = sizes.get(ref)!;
-          const nextW = Math.max(widths[col] ?? 0, size.w);
-          const nextH = Math.max(heights[row] ?? 0, size.h);
+          const nextW = Math.max(widths[col] ?? 0, unit.width);
+          const nextH = Math.max(heights[row] ?? 0, unit.height);
           if (widths.reduce((a, b) => a + b, SIDE_PAD * 2) + nextW - (widths[col] ?? 0) > maxUsableW ||
               heights.reduce((a, b) => a + b, header + BOTTOM_PAD) + nextH - (heights[row] ?? 0) > maxUsableH) break;
           widths[col] = nextW;
@@ -1879,8 +1980,14 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
           const refs = group.filter((ref) => !placed.has(ref));
           const title = !spec.sch.groups?.length && refs.length === group.length ? spec.sch.groupTitles?.[index] : undefined;
           const header = title ? 30 : 0;
-          const shapes = buildShapes(refs, header).filter((s) => s.count === refs.length);
-          return { refs, title, header, shapes };
+          const tiles = composeSchematicTiles(refs, spec, semanticPowerNets, sizes, {
+            scale: s,
+            maxTileWidth: 420,
+            maxTileHeight: 245,
+            enableMultiPart: enableTiles
+          });
+          const shapes = buildShapes(tiles, header).filter((sh) => sh.count === tiles.length);
+          return { refs, tiles, title, header, shapes };
         })
         .filter((g) => g.refs.length > 0);
       if (activeGroups.length <= 10 && activeGroups.every((g) => g.shapes.length > 0)) {
@@ -2033,16 +2140,21 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
             const padY = Math.round((Math.max(0, (slackY / 2) - Math.min(15, slackY * 0.25))) / 5) * 5;
             let left = x + padX;
             let y = top - g.header - padY;
-            for (const [i, ref] of g.refs.entries()) {
+            for (const [i, tile] of g.tiles.entries()) {
               const col = i % shape.columns;
               const row = Math.floor(i / shape.columns);
               if (!col && row) { left = x + padX; y -= shape.heights[row - 1]!; }
-              nextPlace.push({
-                ref,
-                sheet,
-                x: round5(left + shape.widths[col]! / 2),
-                y: round5(y - shape.heights[row]! / 2)
-              });
+              const cellCx = round5(left + shape.widths[col]! / 2);
+              const cellCy = round5(y - shape.heights[row]! / 2);
+              for (const member of tile.members) {
+                nextPlace.push({
+                  ref: member.ref,
+                  sheet,
+                  x: round5(cellCx + member.dx),
+                  y: round5(cellCy + member.dy),
+                  ...(member.rotation !== undefined ? { rotation: member.rotation } : {})
+                });
+              }
               left += shape.widths[col]!;
             }
           }
@@ -2057,9 +2169,15 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
       const refs = group.filter((ref) => !placed.has(ref));
       const title = !spec.sch.groups?.length && refs.length === group.length ? spec.sch.groupTitles?.[index] : undefined;
       const header = title ? 30 : 0;
-      while (refs.length) {
-        const shapes = buildShapes(refs, header);
-        if (!shapes.length) throw new Error(`器件 ${refs[0]} 超出 A4 自动布局范围，请指定落点`);
+      const tiles = [...composeSchematicTiles(refs, spec, semanticPowerNets, sizes, {
+        scale: s,
+        maxTileWidth: 460,
+        maxTileHeight: 320,
+        enableMultiPart: enableTiles
+      })];
+      while (tiles.length) {
+        const shapes = buildShapes(tiles, header);
+        if (!shapes.length) throw new Error(`器件 ${tiles[0]?.members[0]?.ref ?? ""} 超出 A4 自动布局范围，请指定落点`);
         const capacity = shapes[0]!.count;
         const candidates = shapes.filter((shape) => shape.count === capacity);
         let chosen = candidates[0]!;
@@ -2082,11 +2200,21 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
         if (title) boxes.push({ sheet, title, x, y: top - h, width: w, height: h });
         let left = x + SIDE_PAD;
         let y = top - header;
-        for (const [i, ref] of refs.splice(0, chosen.count).entries()) {
+        for (const [i, tile] of tiles.splice(0, chosen.count).entries()) {
           const col = i % chosen.columns;
           const row = Math.floor(i / chosen.columns);
           if (!col && row) { left = x + SIDE_PAD; y -= chosen.heights[row - 1]!; }
-          nextPlace.push({ ref, sheet, x: round5(left + chosen.widths[col]! / 2), y: round5(y - chosen.heights[row]! / 2) });
+          const cellCx = round5(left + chosen.widths[col]! / 2);
+          const cellCy = round5(y - chosen.heights[row]! / 2);
+          for (const member of tile.members) {
+            nextPlace.push({
+              ref: member.ref,
+              sheet,
+              x: round5(cellCx + member.dx),
+              y: round5(cellCy + member.dy),
+              ...(member.rotation !== undefined ? { rotation: member.rotation } : {})
+            });
+          }
           left += chosen.widths[col]!;
         }
       }
@@ -2109,26 +2237,32 @@ export function autoPlaceSchematic(spec: DesignSpec): DesignSpec {
     return sum + w * h;
   }, 0) + groups.length * 16_000;
   const areaRatio = estimatedBaseArea / usableA4Area;
-  // 多分区模块可沿标题栏绕排并平滑缩放到 0.78（保证标称值与 GND 旗标不穿框、不重叠，超出物理舒适容量时自动均衡分页）；
+  // 多分区模块可沿标题栏绕排并平滑缩放到 0.72（保证 ≤42 器件中小板优先排入单页或最多 2 页均衡排版，避免 3 页大半留白）；
   // 单体未分组大清单保持 ≥0.88 清晰间距
-  const minReadableScale = isMultiGroup ? 0.78 : 0.88;
+  const minReadableScale = isMultiGroup ? 0.72 : 0.88;
   let compactResult: ReturnType<typeof runLayout> | undefined;
-  if (initialSheets === 1 && areaRatio <= (isMultiGroup ? 1.4 : 0.45)) {
+  if (initialSheets === 1 && areaRatio <= (isMultiGroup ? 1.65 : 0.45)) {
     const adaptive = Math.max(minReadableScale, Math.min(0.92, Number(Math.sqrt(0.76 / Math.max(0.25, areaRatio)).toFixed(2))));
-    const scales = [...new Set([0.94, 0.88, adaptive, minReadableScale].filter((v) => v >= minReadableScale))].sort((a, b) => b - a);
-    // 优先在标准上区（y >= 210，不探入标题栏左侧）完成单页排版；只有标准上区放不下时才启用标题栏左侧区
-    for (const sc of scales) {
-      compactResult = runLayout(true, false, sc);
+    const scales = [...new Set([0.94, 0.88, 0.80, adaptive, minReadableScale].filter((v) => v >= minReadableScale))].sort((a, b) => b - a);
+    // 优先在标准上区（y >= 210，不探入标题栏左侧）完成单页排版；先尝试启用子电路 Tile，若太紧则回退纯单件单元
+    for (const enableTiles of [true, false]) {
+      for (const sc of scales) {
+        compactResult = runLayout(true, false, sc, enableTiles);
+        if (compactResult) break;
+      }
       if (compactResult) break;
     }
     if (!compactResult) {
-      for (const sc of scales) {
-        compactResult = runLayout(true, true, sc);
+      for (const enableTiles of [true, false]) {
+        for (const sc of scales) {
+          compactResult = runLayout(true, true, sc, enableTiles);
+          if (compactResult) break;
+        }
         if (compactResult) break;
       }
     }
   }
-  const chosen = compactResult ?? runLayout(false, false, 0.88)!;
+  const chosen = compactResult ?? runLayout(false, isMultiGroup, isMultiGroup ? 0.84 : minReadableScale, isMultiGroup || spec.components.length <= 30)!;
   return {
     ...spec,
     sheets: chosen.sheets,

@@ -22,6 +22,7 @@ import { JlcCliServiceKey, type JlcCliApiDocResult, type JlcCliService } from ".
 import { createJlcCliService } from "../cli/session-pool.ts";
 import { readSavedLiveWatch, saveLiveWatchConfig, type CliProcessRunner } from "../cli/locator.ts";
 import { loadEprj3Project } from "../eprj3/project-loader.ts";
+import { isRecord } from "../shared/guards.ts";
 
 export interface EdaCliPluginConfig {
   readonly rootDir: string;
@@ -34,10 +35,6 @@ export interface EdaCliPluginConfig {
   readonly bridgePollIntervalMs?: number | undefined;
   readonly defaultTimeoutMs?: number | undefined;
   readonly runner?: CliProcessRunner | undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** 官方 doc search 为字面匹配，中英文混排或多词查询常返回空；空结果时补上可直接查询的类名，避免逐个猜类名。 */
@@ -192,6 +189,7 @@ export function createEdaCliPlugin(): PluginDefinition<EdaCliPluginConfig> {
         const toolDisposers = [
           tools.register({
             name: "eda_cli_doctor",
+            metadata: { readOnly: true },
             description:
               "诊断本机嘉立创EDA专业版 CLI（lceda-pro / easyeda-pro）安装路径、版本号门禁 (>=4.1.94) 与本地桥接连通状态（只读）。",
             parameters: {
@@ -236,6 +234,7 @@ export function createEdaCliPlugin(): PluginDefinition<EdaCliPluginConfig> {
 
           tools.register({
             name: "eda_cli_doc_api",
+            metadata: { readOnly: true },
             description:
               "通过 lceda-pro doc api / doc format / doc external 渐进式查询嘉立创EDA专业版官方 Extension API、.eprj3 格式规范或已安装插件注入的外部接口文档（只读）。",
             parameters: {
@@ -338,6 +337,7 @@ export function createEdaCliPlugin(): PluginDefinition<EdaCliPluginConfig> {
 
           tools.register({
             name: "eda_cli_functions",
+            metadata: { readOnly: true },
             description:
               "调用 lceda-pro functions 列出当前客户端会话中全部已注册扩展及其命令空间索引（只读）。",
             parameters: {
@@ -387,6 +387,7 @@ export function createEdaCliPlugin(): PluginDefinition<EdaCliPluginConfig> {
 
           tools.register({
             name: "eda_cli_format_validate",
+            metadata: { readOnly: true },
             description:
               "调用官方内置 lceda-pro format validate 逐行校验 .esch2 / .epcb2 / .epan2 文件的 JSON Schema、文档头与跨原子引用完整性（只读，打开编辑器前先验盘）。",
             parameters: {
@@ -430,6 +431,7 @@ export function createEdaCliPlugin(): PluginDefinition<EdaCliPluginConfig> {
 
           tools.register({
             name: "eda_cli_sessions",
+            metadata: { readOnly: true },
             description:
               "列出当前嘉立创EDA专业版桌面端与 CLI 的全部活跃窗口会话（含可见窗口 sessionId、工程路径与 Live Watch 开关状态；可选 cleanupOrphans=true 一键回收泄漏的无头僵尸会话）。",
             parameters: {

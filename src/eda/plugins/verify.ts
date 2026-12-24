@@ -11,6 +11,7 @@
  */
 
 import { resolve } from "node:path";
+import { projectQuery } from "../shared/role-query.ts";
 import {
   definePlugin,
   PLUGIN_API_VERSION,
@@ -143,6 +144,7 @@ export function createEdaVerifyPlugin(): PluginDefinition<EdaVerifyPluginConfig>
       const disposers = [
         tools.register({
           name: "eda_verify_all",
+          metadata: projectQuery,
           description:
             "对指定 .eprj3 工程执行全量六级离线校验（Format / ERC / Layout Lint / Design Intent / Netlist Audit / Local AABB DRC）。若本会话刚用 eda_project_build 构建过该工程，可省略 designSpec 参数自动复用缓存，大幅节省 Token（只读）。",
           parameters: {
@@ -166,8 +168,9 @@ export function createEdaVerifyPlugin(): PluginDefinition<EdaVerifyPluginConfig>
 
         tools.register({
           name: "eda_verify_erc",
+          metadata: projectQuery,
           description:
-            "执行原理图专项离线校验（Format + ERC E001–E006 + Layout Lint L001–L005），排查悬空脚、电源地短路、悬空导线、跨页端口缺失与符号重叠（只读）。",
+            "执行原理图专项离线校验（Format + ERC E001–E006 + Layout Lint L001–L013），排查悬空脚、电源地短路、悬空导线、跨页端口缺失、文字重叠与符号朝向（只读）。",
           parameters: {
             type: "object",
             properties: {
@@ -203,8 +206,9 @@ export function createEdaVerifyPlugin(): PluginDefinition<EdaVerifyPluginConfig>
 
         tools.register({
           name: "eda_verify_netlist",
+          metadata: projectQuery,
           description:
-            "执行逐脚网表审计（N001–N004：DesignSpec ↔ 原理图 ↔ PCB）与硬件暗知识设计意图校验（I001–I005：USB-C 独立 CC 5.1kΩ、LDO 去耦、LED 极性、分压比、差分对）（只读）。",
+            "执行逐脚网表审计（N001–N004：DesignSpec ↔ 原理图 ↔ PCB）与硬件暗知识设计意图校验（I001–I012：USB-C 独立 CC 5.1kΩ、LDO 去耦、LED 极性、分压比、差分对、Buck 拓扑、锂电充电与器件极性）（只读）。",
           parameters: {
             type: "object",
             properties: {
@@ -225,8 +229,9 @@ export function createEdaVerifyPlugin(): PluginDefinition<EdaVerifyPluginConfig>
 
         tools.register({
           name: "eda_verify_drc",
+          metadata: projectQuery,
           description:
-            "执行 PCB 本地离线 AABB DRC（D001–D014：线宽、异网间距、板边距离、过孔钻孔/焊环、锐角<45°、器件重叠/出板框，以及可选 checkRouted 飞线检查）（只读）。",
+            "执行 PCB 本地离线 AABB DRC（D001–D021：线宽、异网间距、板边距离、过孔钻孔/焊环、锐角<45°、器件重叠/出板框、铺铜孤岛、丝印重叠、同层冗余环路、异网钻孔冲突，以及可选 checkRouted 飞线检查）（只读）。",
           parameters: {
             type: "object",
             properties: {
@@ -247,6 +252,7 @@ export function createEdaVerifyPlugin(): PluginDefinition<EdaVerifyPluginConfig>
 
         tools.register({
           name: "eda_quality_audit",
+          metadata: projectQuery,
           description:
             "执行工程品质与走线质量体检（只读）：在 0 error 后量化原理图 L007 排版瑕疵、PCB 逐网绕行比、冗余过孔、微短碎段与共线可合并段，输出 0–100 质量评分与 Top-N 可执行精修建议（指向 eda_sch_polish / eda_pcb_optimize）。",
           parameters: {

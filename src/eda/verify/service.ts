@@ -15,6 +15,7 @@ import type {
 } from "../contracts/eda.ts";
 import { isDeepStrictEqual } from "node:util";
 import { validateDesignSpec } from "../design/spec-validator.ts";
+import { changedEdgePlacements } from "../design/edge-access.ts";
 import { extractProjectGeometry } from "../eprj3/geometry.ts";
 import { readDesignSnapshot } from "../eprj3/project-metadata.ts";
 import { loadEprj3Project } from "../eprj3/project-loader.ts";
@@ -42,9 +43,9 @@ const MUST_VERIFY_IN_CLIENT: readonly string[] = [
 ];
 
 const GATE_LOCAL_CLAIMS: Readonly<Record<EdaVerifyGate, string>> = {
-  format: "Format Gate (F001–F006)：.eprj3 清单无重复节点/UUID 冲突、文档头、嵌入符号/封装引用、标准 A4 图框与板框存在性",
+  format: "Format Gate (F001–F007)：.eprj3 清单无重复节点/UUID 冲突、文档头、嵌入符号/封装引用、标准 A4 图框、板框存在性与嵌入库 META.source 来源一致性",
   erc: "ERC (E001–E006)：原理图悬空引脚、单脚网络、电源-地短路、悬空导线、跨页端口与重复位号",
-  lint: "Layout Lint (L001–L010)：原理图元件重叠、导线穿体、PCB 重复位号、电源/地朝向、属性完整性、符号非空、文字/标签碰撞、超长显示名、A4 越界/标题栏侵入与电感/电容布局方向",
+  lint: "Layout Lint (L001–L013)：原理图元件重叠、导线穿体、PCB 重复位号、电源/地朝向、属性完整性、符号非空、文字/标签碰撞、超长显示名、A4 越界/标题栏侵入、电感/电容布局方向、四路十字交点、电源/地误用普通标签与同框信号碎片化提醒",
   intent: "Design Intent (I001–I011)：已执行适用的设计意图规则，未覆盖项和警告见问题清单",
   netlist: "Netlist Audit (N001–N004)：DesignSpec ↔ 原理图 ↔ PCB 逐脚网表全量比对与 NC 隔离验证",
   drc: "Local AABB DRC (D001–D021)：线宽、间距、板边、过孔、锐角、器件重叠、丝印、铺铜记录与同网钻孔压盘检查（AABB 近似）"
@@ -107,6 +108,15 @@ export function createEdaVerifyService(workspaceRoot: string): EdaVerifyService 
       }
 
       if (gateSet.has("drc")) {
+        // 交接草稿可能还没有自动落点。以构建时保存的板边姿态核对实际 PCB。
+        const board = geometry.pcbs[0];
+        if (board && geometry.pcbs.length === 1 && baseline?.pcb?.edgeAccess?.length &&
+            baseline.pcb.edgeAccess.every(e => baseline.pcb?.place.some(p => p.ref === e.ref && p.locked))) {
+          for (const issue of changedEdgePlacements(board, baseline)) {
+            findings.push({ gate: "drc", code: issue.code, message: issue.message, severity: "error", objects: [issue.ref],
+              location: { file: board.relPath }, fixHint: "核对原始封装、机械约束与实际板边姿态，不要在已布线板上强移锁定器件。" });
+          }
+        }
         const placement = spec?.pcb?.autoPlace;
         const clearance = typeof placement === "object" ? placement.routeClearanceMil : undefined;
         findings.push(...runLocalDrcGate(geometry, { ...options.drcRules,

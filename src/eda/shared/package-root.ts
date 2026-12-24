@@ -15,7 +15,7 @@ interface SeaRuntimeLike {
   isSea?: () => boolean;
 }
 
-function isSeaExecutable(): boolean {
+export function isSeaExecutable(): boolean {
   try {
     const api = nodeSea as unknown as SeaRuntimeLike;
     return typeof api.isSea === "function" && api.isSea() === true;

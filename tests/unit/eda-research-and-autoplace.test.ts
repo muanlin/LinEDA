@@ -15,7 +15,7 @@ import type { DesignSpec } from "../../src/eda/contracts/eda.ts";
 import { autoPlaceSchematic } from "../../src/eda/design/auto-wire.ts";
 import { runPrewriteConnectivityGate } from "../../src/eda/design/connectivity-gate.ts";
 import { materializeDesignSpec } from "../../src/eda/design/project-builder.ts";
-import { EdaResearchError, isSourceUrl, readEdaSource, searchEdaSources } from "../../src/eda/workflow/research.ts";
+import { EdaResearchError, isSourceUrl, readEdaSource, sanitizePdfForTextExtraction, searchEdaSources } from "../../src/eda/workflow/research.ts";
 import { WebSearchError, fetchWebPage, isPublicWebUrl, searchWeb } from "../../src/eda/workflow/web-search.ts";
 
 function htmlResponse(body: string, url: string, contentType = "text/html; charset=utf-8"): Response {
@@ -165,6 +165,30 @@ test("readEdaSource: PDF 无可读文本时回退转码服务", async () => {
   const res = await readEdaSource("https://www.ti.com/lit/ds/symlink/sc8701.pdf", [], AbortSignal.timeout(5000), request);
   assert.ok(called.includes("r.jina.ai"));
   assert.match(res.excerpts[0] ?? "", /2A continuous/);
+});
+
+test("readEdaSource: 含畸形截断大流与 CR-only stream 的 PDF 不阻塞且可正常摘录", async () => {
+  const truncatedHugeBinary = "X".repeat(300_000);
+  const content = "BT /F1 12 Tf (Supply voltage 2.0V to 15V) Tj ET";
+  const pdf = [
+    "%PDF-1.4",
+    `1 0 obj << /Length ${truncatedHugeBinary.length} >>\nstream\n${truncatedHugeBinary}\nendobj`,
+    `2 0 obj << /Subtype /Image /Length 100000 >>\nstream\n${"I".repeat(100_000)}\nendstream\nendobj`,
+    `3 0 obj << /Length ${content.length} >>\rstream\r${content}\rendstream\rendobj`,
+    "%%EOF"
+  ].join("\n");
+  const sanitized = sanitizePdfForTextExtraction(Buffer.from(pdf, "latin1")).toString("latin1");
+  assert.ok(!sanitized.includes(truncatedHugeBinary), "缺少 endstream 的截断大对象应被预清洗剔除");
+  assert.ok(!sanitized.includes("/Subtype /Image"), "图片二进制流对象应被预清洗剔除");
+  assert.ok(sanitized.includes("stream\r\n"), "CR-only stream 应被规范化为 stream\\r\\n");
+
+  const sourceUrl = "https://www.ti.com/lit/ds/symlink/tlc555.pdf";
+  const started = Date.now();
+  const res = await readEdaSource(sourceUrl, ["Supply voltage"], AbortSignal.timeout(5000), async () =>
+    htmlResponse(pdf, sourceUrl, "application/pdf")
+  );
+  assert.ok(Date.now() - started < 3000, "畸形大流 PDF 解析不应发生正则回溯阻塞");
+  assert.match(res.excerpts[0] ?? "", /2\.0V to 15V/);
 });
 
 test("searchEdaSources: 有 DEEPSEEK_API_KEY 时优先官方 Search API 并按允许域过滤", async () => {

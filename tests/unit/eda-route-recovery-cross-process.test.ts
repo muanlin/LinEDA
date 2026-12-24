@@ -285,6 +285,38 @@ describe("跨进程布线中断恢复 (route-state)", () => {
       assert.equal(stillGuarded.persistence, "pending");
       assert.equal(stillGuarded.stalled, true);
       assert.match(stillGuarded.message, /客户端未确认保存/);
+      // 无 savedConfirmed 时即使传 acknowledgePartial=true 也必须拒绝解锁
+      const refusedAck = await mfg2.runClientAutoRoute("board-crash", { verifyOnly: true, acknowledgePartial: true });
+      assert.equal(refusedAck.persistence, "pending");
+      assert.equal(refusedAck.stalled, true);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("已确认保存的部分落盘允许主模型通过 verifyOnly+acknowledgePartial 显式解除待核对锁并接管局部补线", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "lineda-ack-partial-"));
+    try {
+      let diskBoard = makeTwoPadBoard();
+      const engine = makeStubEngine(() => diskBoard);
+      const cli = makeMockCli(async (code) => {
+        const parsed = parseApplyRoutesPayload(code);
+        // 仅落盘 VIN，丢弃 SIG
+        const vinOnly = parsed.tracks.filter((t) => t.net === "VIN");
+        diskBoard = projectCopper(diskBoard, vinOnly.map((t) => ({ op: "add_track" as const, ...t })));
+        return { ok: true, value: { committed: true, saved: true, tracks: parsed.tracks.length, vias: parsed.vias.length, errors: [] } };
+      });
+      const mfg = createEdaManufactureService(workDir, cli, engine);
+      const first = await mfg.runClientAutoRoute("board-ack", { save: true });
+      assert.equal(first.persistence, "pending");
+      assert.throws(() => mfg.assertScriptAllowed?.(join(workDir, "board-ack")), /待核对/);
+
+      const ack = await mfg.runClientAutoRoute("board-ack", { verifyOnly: true, acknowledgePartial: true });
+      assert.equal(ack.persistence, "saved");
+      assert.equal(ack.saved, true);
+      assert.deepEqual(ack.unroutedNets, ["SIG"]);
+      // 解锁后主模型可自由调用局部事务/铺铜补齐剩余断网
+      mfg.assertScriptAllowed?.(join(workDir, "board-ack"));
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

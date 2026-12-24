@@ -2470,6 +2470,142 @@ describe("EDA 工程品质、短走线布局、规则布线与 Token 优化回�
     assert.equal(gapFixed[0]?.endY, 931.54, "增量补线端点应精确吸附到已落盘走线");
   });
 
+  it("prepareRouteTracks 清除倒角斜线外侧残留的 90° 闭合三角环，同时保留含过孔拐点", () => {
+    const emptyBoard: Parameters<typeof prepareRouteTracks>[0] = {
+      pcbName: "PCB1",
+      relPath: "pcb/PCB1.epcb2",
+      components: [],
+      tracks: [],
+      vias: [],
+      hasPours: false,
+      hasBottomLayerComponents: false,
+      warnings: []
+    };
+    const triangleTracks = [
+      { net: "V555", layerId: 1 as const, startX: 670, startY: 821.16, endX: 670, endY: 872.8, widthMil: 16 },
+      { net: "V555", layerId: 1 as const, startX: 670, startY: 872.8, endX: 670, endY: 890, widthMil: 16 },
+      { net: "V555", layerId: 1 as const, startX: 670, startY: 890, endX: 687.2, endY: 890, widthMil: 16 },
+      { net: "V555", layerId: 1 as const, startX: 687.2, startY: 890, endX: 670, endY: 872.8, widthMil: 16 },
+      { net: "V555", layerId: 1 as const, startX: 687.2, startY: 890, endX: 729.37, endY: 890, widthMil: 16 }
+    ];
+    const cleaned = prepareRouteTracks(emptyBoard, triangleTracks, []);
+    assert.equal(cleaned.length, 3, "应移除 (670,872.8)->(670,890)->(687.2,890) 两条冗余直角边");
+    assert.ok(cleaned.every((t) => !(t.startX === 670 && t.startY === 890) && !(t.endX === 670 && t.endY === 890)));
+    // 拐点存在过孔时不得移除
+    const withVia = prepareRouteTracks(emptyBoard, triangleTracks, [
+      { net: "V555", xMil: 670, yMil: 890, holeMil: 12, diameterMil: 24 }
+    ]);
+    assert.equal(withVia.length, 5, "拐点有过孔时应保留直角边");
+  });
+
+  it("prepareRouteTracks 在首次写入时也单向对齐同向 0.01 mil 微偏端接，消除 T 接微裂隙", () => {
+    const emptyBoard: Parameters<typeof prepareRouteTracks>[0] = {
+      pcbName: "PCB1",
+      relPath: "pcb/PCB1.epcb2",
+      components: [],
+      tracks: [],
+      vias: [],
+      hasPours: false,
+      hasBottomLayerComponents: false,
+      warnings: []
+    };
+    const aligned = prepareRouteTracks(emptyBoard, [
+      { net: "VBUS", layerId: 1, startX: 732.42, startY: 582.5, endX: 732.42, endY: 653.86, widthMil: 22 },
+      { net: "VBUS", layerId: 1, startX: 732.42, startY: 653.86, endX: 834.28, endY: 653.86, widthMil: 24 },
+      { net: "VBUS", layerId: 1, startX: 732.43, startY: 653.86, endX: 732.43, endY: 676.11, widthMil: 24 }
+    ], []);
+    assert.equal(aligned.length, 3);
+    assert.ok(aligned.every((t) => t.startX === 732.42 || t.endX === 732.42));
+    assert.ok(aligned.every((t) => t.startX !== 732.43 && t.endX !== 732.43));
+  });
+
+  it("autoRoutePcbGeometry 同网共线合并保留窄间距焊盘的线宽颈缩过渡，不扩宽导致异网间距违例", () => {
+    const board: Parameters<typeof autoRoutePcbGeometry>[0] = {
+      pcbName: "PCB1",
+      relPath: "pcb/PCB1.epcb2",
+      outline: {
+        recordId: "outline-1",
+        widthMil: asPcbMil(800),
+        heightMil: asPcbMil(600),
+        polygon: [pcbPoint(0, 0), pcbPoint(800, 0), pcbPoint(800, 600), pcbPoint(0, 600)],
+        bbox: { minX: asPcbMil(0), minY: asPcbMil(0), maxX: asPcbMil(800), maxY: asPcbMil(600) }
+      },
+      components: [
+        {
+          designator: "U1",
+          recordId: "u1",
+          value: "FS8205A",
+          footprintName: "TSSOP-8",
+          footprintUuid: "fp-u1",
+          origin: pcbPoint(200, 200),
+          angle: 0,
+          layerId: 1,
+          isBottomLayer: false,
+          locked: true,
+          bbox: { minX: asPcbMil(175), minY: asPcbMil(180), maxX: asPcbMil(225), maxY: asPcbMil(220) },
+          pads: [
+            { padId: "u1-1", number: "1", netName: "DRAIN", layerId: 1, local: pcbPoint(-12.8, 0), pcbAt: pcbPoint(187.2, 200), width: asPcbMil(15), height: asPcbMil(36) },
+            { padId: "u1-2", number: "2", netName: "BMINUS", layerId: 1, local: pcbPoint(12.8, 0), pcbAt: pcbPoint(212.8, 200), width: asPcbMil(15), height: asPcbMil(36) }
+          ]
+        },
+        {
+          designator: "J1",
+          recordId: "j1",
+          value: "CONN",
+          footprintName: "CONN-1",
+          footprintUuid: "fp-j1",
+          origin: pcbPoint(187.2, 460),
+          angle: 0,
+          layerId: 1,
+          isBottomLayer: false,
+          locked: true,
+          bbox: { minX: asPcbMil(167.2), minY: asPcbMil(440), maxX: asPcbMil(207.2), maxY: asPcbMil(480) },
+          pads: [
+            { padId: "j1-1", number: "1", netName: "DRAIN", layerId: 1, local: pcbPoint(0, 0), pcbAt: pcbPoint(187.2, 460), width: asPcbMil(40), height: asPcbMil(40) }
+          ]
+        },
+        {
+          designator: "J2",
+          recordId: "j2",
+          value: "CONN",
+          footprintName: "CONN-1",
+          footprintUuid: "fp-j2",
+          origin: pcbPoint(360, 200),
+          angle: 0,
+          layerId: 1,
+          isBottomLayer: false,
+          locked: true,
+          bbox: { minX: asPcbMil(340), minY: asPcbMil(180), maxX: asPcbMil(380), maxY: asPcbMil(220) },
+          pads: [
+            { padId: "j2-1", number: "1", netName: "BMINUS", layerId: 1, local: pcbPoint(0, 0), pcbAt: pcbPoint(360, 200), width: asPcbMil(40), height: asPcbMil(40) }
+          ]
+        }
+      ],
+      tracks: [],
+      vias: [],
+      hasPours: false,
+      hasBottomLayerComponents: false,
+      warnings: []
+    };
+    const plan = autoRoutePcbGeometry(board, {
+      clearanceMil: 7.5,
+      netTrackWidthsMil: {
+        DRAIN: { minMil: 15, defaultMil: 20 },
+        BMINUS: { minMil: 15, defaultMil: 20 }
+      }
+    });
+    assert.equal(plan.ok, true);
+    const projected = projectCopper(board, [
+      ...prepareRouteTracks(board, plan.tracks, plan.vias).map((t) => ({ op: "add_track" as const, ...t })),
+      ...plan.vias.map((v) => ({ op: "add_via" as const, ...v }))
+    ]);
+    const drcErrors = runLocalDrcGate(
+      { projectDir: "mem", projectName: "mem", sheets: [], pcbs: [projected] },
+      { checkRouted: true, minClearanceMil: 7.5 }
+    ).filter((f) => f.severity === "error");
+    assert.deepEqual(drcErrors, []);
+  });
+
   it("eda_design_plan 支持 patch.removeComponents 移除未连网冗余器件并清理引用", async () => {
     const workDir = await mkdtemp(join(tmpdir(), "lineda-patch-rm-"));
     const runtime = await startEdaTestRuntime(workDir, [

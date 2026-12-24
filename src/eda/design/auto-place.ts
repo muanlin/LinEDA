@@ -817,6 +817,19 @@ export function autoPlacePcb(
     return spec;
   }
 
+  const isParallelPassivePair = (refA: string, refB: string): boolean => {
+    const typeA = /^([RC])(?:\d|_)/i.exec(refA)?.[1]?.toUpperCase();
+    const typeB = /^([RC])(?:\d|_)/i.exec(refB)?.[1]?.toUpperCase();
+    if (!typeA || typeA !== typeB) return false;
+    const netsA = netsByRef.get(refA);
+    const netsB = netsByRef.get(refB);
+    if (!netsA || !netsB || netsA.size !== 2 || netsB.size !== 2) return false;
+    for (const n of netsA) {
+      if (!netsB.has(n)) return false;
+    }
+    return true;
+  };
+
   const sharedNetWeight = (refA: string, refB: string): number => {
     const netsA = netsByRef.get(refA);
     const netsB = netsByRef.get(refB);
@@ -830,6 +843,10 @@ export function autoPlacePcb(
         const pointToPointBoost = fanout === 2 && !isGroundNet(n) && !semanticPowerNets.has(n) ? 1.8 : 1;
         w += getNetWeight(n) * degreeFactor * pointToPointBoost;
       }
+    }
+    // 并联同网两脚无源器件（如 C9||C10 同接 {ENV, GND}）强制聚合紧邻，避免被拆至板子两端
+    if (isParallelPassivePair(refA, refB)) {
+      w = Math.max(w, 1) * 4.5;
     }
     return w;
   };
@@ -882,15 +899,20 @@ export function autoPlacePcb(
       }
     }
     const seeds = new Map([...groupCenters].map(([group, p]) => [group, { ...p }]));
+    const minZoneSpread = Math.min(boardW, boardH) * 0.34;
+    const padXMin = boardMinX + boardW * 0.14;
+    const padXMax = boardMaxX - boardW * 0.14;
+    const padYMin = boardMinY + boardH * 0.16;
+    const padYMax = boardMaxY - boardH * 0.16;
     for (let iteration = 0; iteration < 48; iteration++) {
       const forces = new Map(icGroups.map((g) => [g, { x: 0, y: 0 }]));
       for (let i = 0; i < icGroups.length; i++) for (let j = i + 1; j < icGroups.length; j++) {
         const a = icGroups[i]!, b = icGroups[j]!;
         const pa = groupCenters.get(a)!, pb = groupCenters.get(b)!;
         const dx = pb.x - pa.x, dy = pb.y - pa.y, distance = Math.max(1, Math.hypot(dx, dy));
-        const desired = radii.get(a)! + radii.get(b)!;
+        const desired = Math.max(radii.get(a)! + radii.get(b)!, minZoneSpread);
         const weight = links.get(`${a}/${b}`) ?? 0;
-        const force = Math.min(1, weight / 3) * Math.max(0, distance - desired)
+        const force = Math.min(0.65, weight / 4) * Math.max(0, distance - desired)
           - Math.max(0, desired - distance);
         const fa = forces.get(a)!, fb = forces.get(b)!;
         fa.x += force * dx / distance; fa.y += force * dy / distance;
@@ -898,8 +920,8 @@ export function autoPlacePcb(
       }
       for (const group of icGroups) {
         const p = groupCenters.get(group)!, seed = seeds.get(group)!, f = forces.get(group)!;
-        p.x = Math.max(boardMinX, Math.min(boardMaxX, p.x + 0.16 * (f.x + 0.04 * (seed.x - p.x))));
-        p.y = Math.max(boardMinY, Math.min(boardMaxY, p.y + 0.16 * (f.y + 0.04 * (seed.y - p.y))));
+        p.x = Math.max(padXMin, Math.min(padXMax, p.x + 0.16 * (f.x + 0.22 * (seed.x - p.x))));
+        p.y = Math.max(padYMin, Math.min(padYMax, p.y + 0.16 * (f.y + 0.22 * (seed.y - p.y))));
       }
     }
     const otherGroups = [...new Set([...groupOf.values()])].filter((group) => group >= 0 && !groupCenters.has(group));
@@ -935,14 +957,16 @@ export function autoPlacePcb(
 
   // 只收紧默认布局留白，用户显式指定的最小边距和间距不能放宽。
   const minMargin = typeof autoPlaceCfg === "object" ? Math.max(14, autoPlaceCfg.marginMil ?? 14) : 14;
-  const minGap = typeof autoPlaceCfg === "object" ? autoPlaceCfg.clearanceMil ?? 10 : 10;
+  const minGap = typeof autoPlaceCfg === "object" ? Math.max(10, autoPlaceCfg.clearanceMil ?? 10) : 10;
   const rotateIc = trialRoute && unplacedAll.some((part) =>
     roleByRef.get(part.ref) === "main_ic" && existingByRef.get(part.ref)?.angle === undefined);
   const attempts = [
     [requestedMargin, requestedClearance, 0],
     [requestedMargin, requestedClearance, 90],
     [48, 36, 0], [34, 26, 0], [22, 18, 0], [16, 14, 0], [14, 10, 0],
-    [requestedMargin, requestedClearance, 180]
+    [requestedMargin, requestedClearance, 180],
+    // 紧约束下，保留首轮的另一种出线方向，在允许的最小留白下复核。
+    ...(proximity.length ? [[minMargin, minGap, 90] as const] : [])
   ] as const;
   let bestPlacements: DesignPcbPlaceSpec[] | undefined;
   let bestProximityDeficit = Number.POSITIVE_INFINITY;
@@ -1282,6 +1306,9 @@ export function autoPlacePcb(
           } else if (role === "power_inductor" && otherRole === "main_ic" && SW_NET_RE.test(pad.net)) {
             w *= 2.5;
           }
+          if (isParallelPassivePair(comp.ref, otherRef)) {
+            w *= 4.0;
+          }
           sumX += pad.x * w;
           sumY += pad.y * w;
           sumW += w;
@@ -1320,8 +1347,15 @@ export function autoPlacePcb(
           return { tx: x, ty: y, swPads };
         }
         const hasRightConn = outputConnRefs.length > 0;
-        const heroCenterX = usableMinX + usableW * (emitterList.length >= 4 ? 0.72 : emitterList.length >= 2 ? 0.76 : 0.85);
-        const heroCenterY = usableMinY + usableH * (hasRightConn ? 0.28 : 0.44);
+        // 单颗主功能/呼吸 LED 置于右侧视觉中心（保持清晰偏右分区且垂直居中偏上，避免塞在极右下角）
+        const heroCenterX = usableMinX + usableW * (
+          emitterList.length >= 4 ? 0.72
+            : emitterList.length >= 2 ? 0.76
+              : 0.78
+        );
+        const heroCenterY = usableMinY + usableH * (
+          emitterList.length === 1 ? (hasRightConn ? 0.50 : 0.56) : (hasRightConn ? 0.28 : 0.44)
+        );
         if ((led || pairedLed) && emitterList.length >= 2) {
           const targetLed = led ? comp.ref : pairedLed!;
           const idx = emitterRank.get(targetLed) ?? 0;
@@ -1965,14 +1999,16 @@ export function autoPlacePcb(
       return bestState;
     };
 
+    const point = (st: PlacedState, pin?: string) => pin ? st.pads.find(p => p.padNumber === pin) : { x: st.xMil, y: st.yMil };
+    const excess = (p: typeof proximity[number], a = placedMap.get(p.ref), b = placedMap.get(p.nearRef)) => {
+      const pa = a && point(a, p.pin), pb = b && point(b, p.nearPin);
+      return pa && pb ? Math.max(0, Math.hypot(pa.x - pb.x, pa.y - pb.y) - p.maxDistanceMil) : Infinity;
+    };
     const satisfiesKnownProximity = (group: readonly PlacedState[]): boolean => proximity.every((p) => {
       if (!group.some((s) => s.comp.ref === p.ref || s.comp.ref === p.nearRef)) return true;
       const a = group.find((s) => s.comp.ref === p.ref) ?? placedMap.get(p.ref);
       const b = group.find((s) => s.comp.ref === p.nearRef) ?? placedMap.get(p.nearRef);
-      if (!a || !b) return true;
-      const pa = p.pin ? a.pads.find((pad) => pad.padNumber === p.pin) : { x: a.xMil, y: a.yMil };
-      const pb = p.nearPin ? b.pads.find((pad) => pad.padNumber === p.nearPin) : { x: b.xMil, y: b.yMil };
-      return !!pa && !!pb && Math.hypot(pa.x - pb.x, pa.y - pb.y) <= p.maxDistanceMil;
+      return !a || !b || excess(p, a, b) === 0;
     });
 
     // 同一滤波节点的 R/C 共用 IC 引脚，沿引脚外法线并排试放。
@@ -2261,15 +2297,125 @@ export function autoPlacePcb(
       }
     }
 
-    const deficit = proximity.reduce((sum, { ref, nearRef, maxDistanceMil, pin, nearPin }) => {
-      const a = placedMap.get(ref);
-      const b = placedMap.get(nearRef);
-      if (!a || !b) return Number.POSITIVE_INFINITY;
-      const pointA = pin ? a.pads.find((pad) => pad.padNumber === pin) : { x: a.xMil, y: a.yMil };
-      const pointB = nearPin ? b.pads.find((pad) => pad.padNumber === nearPin) : { x: b.xMil, y: b.yMil };
-      return pointA && pointB ? sum + Math.max(0, Math.hypot(pointA.x - pointB.x, pointA.y - pointB.y) - maxDistanceMil)
-        : Number.POSITIVE_INFINITY;
-    }, 0);
+    // 贪心放置的中心点网格可能错过紧贴邻件的可行解。只精修超距端点，以实际外框加间距求候选。
+    const movable = (st: PlacedState) => !st.locked && !st.rigid && st.layer === "top" &&
+      !mouths.has(st.comp.ref) && !isConnectorComponent(st.comp);
+    const bodyBox = (s: PlacedState) => computeLocalFootprintBox(s.comp, padsByRef.get(s.comp.ref) ?? [], s.angle, 1, false);
+    const body = (s: PlacedState) => rectFor(s.xMil, s.yMil, bodyBox(s));
+    const usable = (rect: PlacedRect) => rectInsideUsable(rect, usableMinX, usableMinY, usableMaxX, usableMaxY) &&
+      clearsCorners(rect) && !blocksBus(rect) && !corridors.some(c => rectsOverlapWithGap(rect, c, 0));
+    const refine = (current: PlacedState, replacement?: PlacedState): PlacedState[] => {
+      const ref = current.comp.ref;
+      const constraints = proximity.filter(p => p.ref === ref || p.nearRef === ref);
+      const neighbors = [...placedMap.values()].filter(s => s !== current && s.layer === "top")
+        .map(s => replacement?.comp.ref === s.comp.ref ? replacement : s);
+      const others = neighbors.map(body);
+      const before = constraints.map(p => excess(p));
+      const blocked = new Map<PlacedState, { next: PlacedState; distance: number }>();
+      let best: PlacedState | undefined, bestCost = Infinity;
+      for (const angle of [0, 90, 180, 270]) {
+        const origin = buildStateAt(current.comp, 0, 0, angle);
+        const box = bodyBox(origin);
+        const xs = new Set([current.xMil]), ys = new Set([current.yMil]);
+        if (replacement) {
+          const vacated = placedMap.get(replacement.comp.ref)!;
+          xs.add(vacated.xMil); ys.add(vacated.yMil);
+        }
+        for (const p of constraints) {
+          const forward = p.ref === ref;
+          const a = point(origin, forward ? p.pin : p.nearPin);
+          const peer = forward ? p.nearRef : p.ref;
+          const target = replacement?.comp.ref === peer ? replacement : placedMap.get(peer);
+          const b = target && point(target, forward ? p.nearPin : p.pin);
+          if (!a || !b) continue;
+          const x = b.x - a.x, y = b.y - a.y;
+          xs.add(x); ys.add(y);
+          for (const r of others) {
+            for (const cx of [r.minX - minGap - box.maxX, r.maxX + minGap - box.minX]) if (Math.abs(cx - x) <= p.maxDistanceMil) xs.add(cx);
+            for (const cy of [r.minY - minGap - box.maxY, r.maxY + minGap - box.minY]) if (Math.abs(cy - y) <= p.maxDistanceMil) ys.add(cy);
+          }
+        }
+        for (const x of xs) for (const y of ys) {
+          const rect = rectFor(roundCoord(x, 2), roundCoord(y, 2), box);
+          if (!usable(rect)) continue;
+          const hit = others.findIndex(r => rectsOverlapWithGap(rect, r, minGap));
+          const blocker = neighbors[hit];
+          if (blocker && (replacement || !movable(blocker) || others.some((r, i) => i > hit && rectsOverlapWithGap(rect, r, minGap)))) continue;
+          const next = buildStateAt(current.comp, roundCoord(x, 2), roundCoord(y, 2), angle);
+          const distance = Math.hypot(x - current.xMil, y - current.yMil);
+          if (replacement) {
+            if (distance < bestCost && satisfiesKnownProximity([replacement, next])) { best = next; bestCost = distance; }
+            continue;
+          }
+          const after = constraints.map(p => p.ref === ref ? excess(p, next) : excess(p, undefined, next));
+          if (after.some((v, i) => v > before[i]!) || !after.some((v, i) => v < before[i]!)) continue;
+          const remaining = after.reduce((a, b) => a + b, 0);
+          if (blocker) {
+            if (!remaining && distance < (blocked.get(blocker)?.distance ?? Infinity)) blocked.set(blocker, { next, distance });
+            continue;
+          }
+          const cost = remaining * 1000 + distance;
+          if (cost < bestCost) { best = next; bestCost = cost; }
+        }
+      }
+      // 只允许让位一次。按移动距离检查候选，两件均满足原约束才一起落位。
+      if (!replacement && (!best || !satisfiesKnownProximity([best]))) {
+        for (const [blocker, { next }] of [...blocked].sort((a, b) => a[1].distance - b[1].distance)) {
+          const [moved] = refine(blocker, next);
+          if (moved) return [next, moved];
+        }
+      }
+      return best ? [best] : [];
+    };
+    for (const rule of proximity) {
+      const over = excess(rule);
+      if (!over || !Number.isFinite(over)) continue;
+      for (const ref of [rule.ref, rule.nearRef]) {
+        const current = placedMap.get(ref)!;
+        if (!movable(current)) continue;
+        for (const st of refine(current)) placedMap.set(st.comp.ref, st);
+        if (!excess(rule)) break;
+      }
+    }
+    // 单件被挡时，固定另一端，沿超距焊盘连线平移同侧的关联器件。
+    for (const rule of proximity) {
+      const over = excess(rule);
+      if (!over || !Number.isFinite(over)) continue;
+      for (const ref of [rule.ref, rule.nearRef]) {
+        const anchor = ref === rule.ref ? rule.nearRef : rule.ref;
+        const group = new Set<string>();
+        const include = (id: string) => {
+          const st = placedMap.get(id);
+          if (id !== anchor && st && movable(st)) group.add(id);
+        };
+        include(ref);
+        for (const id of group) for (const p of proximity) {
+          if (id === p.ref) include(p.nearRef);
+          if (id === p.nearRef) include(p.ref);
+        }
+        if (!group.size) continue;
+        const a = point(placedMap.get(rule.ref)!, rule.pin)!, b = point(placedMap.get(rule.nearRef)!, rule.nearPin)!;
+        const sign = ref === rule.ref ? 1 : -1;
+        const dx = (b.x - a.x) * sign, dy = (b.y - a.y) * sign;
+        const scale = (over + 0.05) / (over + rule.maxDistanceMil);
+        const shifted = [...group].map(id => {
+          const st = placedMap.get(id)!;
+          return buildStateAt(st.comp, roundCoord(st.xMil + dx * scale, 2), roundCoord(st.yMil + dy * scale, 2), st.angle);
+        });
+        if (!satisfiesKnownProximity(shifted)) continue;
+        const obstacles = [...placedMap.values()].filter(s => !group.has(s.comp.ref) && s.layer === "top").map(body);
+        const fits = shifted.every(st => {
+          const rect = body(st);
+          if (!usable(rect) || obstacles.some(r => rectsOverlapWithGap(rect, r, minGap))) return false;
+          obstacles.push(rect);
+          return true;
+        });
+        if (!fits) continue;
+        for (const st of shifted) placedMap.set(st.comp.ref, st);
+        break;
+      }
+    }
+    const deficit = proximity.reduce((sum, p) => sum + excess(p), 0);
     if (bestPlacements && deficit > bestProximityDeficit) continue;
     if (trialRoute && deficit === 0) {
       const route = evaluate(placedMap);

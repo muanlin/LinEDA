@@ -242,6 +242,14 @@ export interface DesignComponentSpec {
    * 输入侧也接受顶层 design.ncPins: { "U2": ["6"] } 语法糖，校验时合并到本字段。
    */
   readonly ncPins?: readonly string[] | undefined;
+  /** 可选：来自官方库的独立标称值（用于与电路 value 交叉核验，不以库标题代替） */
+  readonly libraryValue?: string | undefined;
+  /** 可选：来自官方库的额定耐压文本（如 "16V"、"50V"），用于电容耐压核验 */
+  readonly voltageRating?: string | undefined;
+  /** 可选：来自官方库商品名称的生命周期状态标记 */
+  readonly lifecycle?: "flagged" | "unreported" | "unknown" | undefined;
+  /** 可选：来自官方库的现货库存数（0 表示当前无现货库存） */
+  readonly stock?: number | undefined;
   readonly customPins?: readonly DesignPinSpec[] | undefined;
   readonly customPads?: readonly DesignPadSpec[] | undefined;
   /** 符号局部外框，原理图单位为 10 mil。 */
@@ -371,6 +379,45 @@ export interface DesignSelectionEvidence {
   readonly finding: string;
 }
 
+export interface DesignElectricalLdoSpec {
+  readonly ref: string;
+  readonly source: string;
+  readonly vinPin: string;
+  readonly voutPin: string;
+  readonly vinMinV: number;
+  readonly vinMaxV: number;
+  readonly voutV: number;
+  readonly ratedMa: number;
+  readonly dropoutV: number;
+  readonly peakMa: number;
+  readonly limitW: number;
+}
+
+export interface DesignElectricalUsbSpec {
+  readonly noChargeOnPC?: boolean | undefined;
+  readonly reversible?: boolean | undefined;
+  readonly voltageV?: number | undefined;
+  readonly pcLimitMa?: number | undefined;
+  readonly chargerLimitMa?: number | undefined;
+  readonly systemMa?: number | undefined;
+  readonly vbusNet?: string | undefined;
+}
+
+export interface DesignElectricalBatterySpec {
+  readonly chargeMa?: number | undefined;
+  readonly chargeV?: number | undefined;
+  readonly minV?: number | undefined;
+  readonly ccMinV?: number | undefined;
+  readonly maxChargeMa?: number | undefined;
+  readonly requireTemp?: boolean | undefined;
+}
+
+export interface DesignElectricalSpec {
+  readonly usb?: DesignElectricalUsbSpec | undefined;
+  readonly battery?: DesignElectricalBatterySpec | undefined;
+  readonly ldos?: readonly DesignElectricalLdoSpec[] | undefined;
+}
+
 export interface DesignSpec {
   readonly projectName: string;
   readonly schematicTitle?: string | undefined;
@@ -382,6 +429,8 @@ export interface DesignSpec {
   /** 影响关键选型和电路决定的原厂资料章节及适用工况。 */
   readonly evidence?: readonly DesignSelectionEvidence[] | undefined;
   readonly batteryCharging?: DesignBatteryCharging | undefined;
+  /** 可选：声明式工况包络（通用 LDO 压差/热耗、USB 禁充/电流预算、电池热耗与极性追踪） */
+  readonly electrical?: DesignElectricalSpec | undefined;
   readonly sch: {
     readonly place: readonly DesignSchPlaceSpec[];
     readonly wires: readonly DesignSchWireSpec[];
@@ -427,7 +476,7 @@ export interface ConnectivityIssue {
   readonly code:
     | "PRE001" | "PRE002" | "PRE003" | "PRE004" | "PRE005" | "PRE006" | "PRE007"
     | "PRE008" | "PRE009" | "PRE010" | "PRE011" | "PRE012" | "PRE013" | "PRE014" | "PRE015" | "PRE016" | "PRE017"
-    | "PRE018" | "PRE019" | "PRE020" | "PRE021" | "PRE022" | "PRE023";
+    | "PRE018" | "PRE019" | "PRE020" | "PRE021" | "PRE022" | "PRE023" | "PRE024" | "PRE025";
   readonly severity: "error" | "warning";
   readonly fieldPath?: string | undefined;
   readonly sheet?: string | undefined;
@@ -441,6 +490,8 @@ export interface ConnectivityIssue {
 }
 
 export interface Eprj3PlanReport {
+  /** 自动布局物化后的板框，可能小于输入上限。 */
+  readonly board?: DesignBoardSpec;
   readonly chargingEstimate?: {
     readonly ref: string;
     readonly programmingOhms: number;
@@ -569,6 +620,8 @@ export interface Eprj3EngineService {
   ): Promise<Eprj3PatchResult>;
   /** 获取该工程最近一次成功构建缓存的 DesignSpec，避免下游校验工具重复传递大段 JSON */
   getCachedDesignSpec?(projectDir: string): DesignSpec | undefined;
+  /** 读取已缓存或持久化在工程快照中的 DesignSpec（重启恢复后不依赖内存缓存）。 */
+  readDesignSpecSnapshot?(projectDir: string): Promise<DesignSpec | undefined>;
   /** 重启后仅为尚未布线的单板查找匹配的原理图快照，不恢复待写批次或移件权限。 */
   readUnroutedDesign?(projectDir: string): Promise<DesignSpec | undefined>;
   /** 仅本次新建客户端工程中由自动布局生成的位号。 */
@@ -605,6 +658,7 @@ export interface JlcCliRemoteSession {
   readonly projectPath?: string | undefined;
   readonly title?: string | undefined;
   readonly headless?: boolean | undefined;
+  readonly status?: string | undefined;
 }
 
 export interface JlcCliInvokeOptions {
@@ -781,9 +835,19 @@ export interface EdaLibraryDeviceItem {
   readonly model3dUuid?: string | undefined;
   /** 是否为立创 SMT 基础库器件 */
   readonly isBasic?: boolean | undefined;
+  /** 立创商城实时库存（若客户端返回） */
+  readonly stock?: number | undefined;
   readonly manufacturer?: string | undefined;
   readonly manufacturerPart?: string | undefined;
   readonly description?: string | undefined;
+  /** 来自官方库 otherProperty.Value 的独立标称值 */
+  readonly libraryValue?: string | undefined;
+  /** 来自官方库 otherProperty["LCSC Part Name"] 的商品名称 */
+  readonly libraryPartName?: string | undefined;
+  /** 依据商品名称/描述识别的停产/EOL/NRND 标记 */
+  readonly lifecycle?: "flagged" | "unreported" | "unknown" | undefined;
+  /** 来自官方库属性的电气额定值子集（Voltage Rating、Tolerance、Power(Watts) 等） */
+  readonly ratings?: Readonly<Record<string, string>> | undefined;
 }
 
 export interface EdaLibraryDeviceGeometry {
@@ -1203,6 +1267,7 @@ export interface EdaScreenshotOptions {
 
 export interface EdaScreenshotItem {
   readonly kind: "sch" | "pcb" | "pcb_2d" | "pcb_3d";
+  readonly captureMethod?: "png" | "zip" | "viewport" | "region";
   readonly source?: "client" | "offline" | undefined;
   readonly title: string;
   readonly filePath: string;
@@ -1436,6 +1501,9 @@ export interface EdaPcbImportChangesResult {
 }
 
 export interface EdaManufactureService {
+  fingerprintProject?(projectDir: string): Promise<string>;
+  /** 在单次只读交付作用域内按需懒打开并复用同一无头会话，退出时必然关闭，消除多次冷启 */
+  withReadOnlySessionScope?<T>(projectDir: string, fn: () => Promise<T>): Promise<T>;
   assertScriptAllowed?(projectPath?: string): void;
   exportClientNetlist(projectDir: string): Promise<EdaClientNetlistResult>;
   runClientSchDrc(projectDir: string): Promise<EdaClientDrcResult>;
@@ -1509,6 +1577,8 @@ export interface EdaManufactureService {
       readonly signal?: AbortSignal | undefined;
       readonly verifyOnly?: boolean | undefined;
       readonly resumePending?: boolean | undefined;
+      readonly acknowledgePartial?: boolean | undefined;
+      readonly forceClearPending?: boolean | undefined;
       readonly gndPlanePourPlanned?: boolean | undefined;
     }
   ): Promise<EdaAutoRouteResult>;
@@ -1536,6 +1606,7 @@ export interface EdaConvergenceStatus {
 }
 
 export interface EdaDeliveryReport {
+  readonly blockers?: readonly string[];
   readonly ok: boolean;
   readonly releaseStatus: "blocked" | "review-pending";
   readonly projectName: string;

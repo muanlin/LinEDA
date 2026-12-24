@@ -13,6 +13,8 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
+import { mockClientSave } from "../helpers/client-save.ts";
 import type {
   DesignSpec,
   EdaLibraryDeviceGeometry,
@@ -21,6 +23,7 @@ import type {
   JlcCliSessionInfo
 } from "../../src/eda/contracts/eda.ts";
 import {
+  ClientDocumentSaveError,
   instantiateDesignInClient,
   stripEmptyShells
 } from "../../src/eda/cli/instantiator.ts";
@@ -360,6 +363,9 @@ describe("V2 工程品质全链路回归测试 (Phase 1–4)", () => {
       const invokedStages: string[] = [];
       let sessionOpens = 0;
       let savePcbFails = false;
+      let saveScript = "";
+      let verifyScript = "";
+      let staging = "", skipSave = "";
 
       const mockCli: JlcCliService = {
         doctor: async () => ({
@@ -369,11 +375,10 @@ describe("V2 工程品质全链路回归测试 (Phase 1–4)", () => {
           versionSatisfied: true,
           message: "ok"
         }),
-        openHeadlessSession: async () => ({
-          sessionId: `s${++sessionOpens}`,
-          headless: true,
-          openedAt: Date.now()
-        }),
+        openHeadlessSession: async projectDir => {
+          staging = projectDir ?? "";
+          return { sessionId: `s${++sessionOpens}`, headless: true, openedAt: Date.now() };
+        },
         attachOrOpenVisibleSession: async () => ({
           sessionId: "v1",
           headless: false,
@@ -393,12 +398,17 @@ describe("V2 工程品质全链路回归测试 (Phase 1–4)", () => {
             return { ok: true, value: { wires: [{ net: "MID", ok: true }] } };
           }
           if (code.includes("documentsSaved")) {
+            saveScript = code;
+            invokedStages.push(options?.args?.["pcb"] ? "SAVE_PCB" : "SAVE_SCH");
             if (savePcbFails && options?.args?.["pcb"] === true) {
               return { ok: false, error: { code: "SAVE_FAILED", message: "模拟 PCB 保存返回 false" } };
             }
+            const pcb = options?.args?.["pcb"] === true;
+            if (skipSave !== (pcb ? "pcb" : "sch")) await mockClientSave(workDir, staging, spec, pcb);
             return { ok: true, value: { documentsSaved: 1 } };
           }
           if (code.includes("unstandardized")) {
+            verifyScript = code;
             return { ok: true, value: { saved: true, unstandardized: [], drcErrors: [] } };
           }
           if (code.includes("pcb_Document.importChanges")) {
@@ -529,16 +539,72 @@ describe("V2 工程品质全链路回归测试 (Phase 1–4)", () => {
         "ADD_FLAGS",
         "DRAW_WIRES",
         "UPDATE_ATTRS",
+        "SAVE_SCH",
         "IMPORT_PCB",
         "MOVE_FOOTPRINTS",
-        "ADD_PCB_GEOM"
+        "ADD_PCB_GEOM",
+        "SAVE_PCB"
       ]);
 
+      // 执行捕获的真实 CLI 脚本，计时器仅推进异步步骤。
+      const saves: string[] = [];
+      let opened = "", opens = 0, persist = true;
+      const pages = [{ uuid: "s1", name: "P1" }, { uuid: "s2", name: "P2" }];
+      const eda = {
+        dmt_Project: { waitForReady: async () => {}, getCurrentProjectInfo: async () => ({ uuid: "project" }) },
+        dmt_Schematic: { getAllSchematicPagesInfo: async () => pages },
+        dmt_Pcb: { getAllPcbsInfo: async () => [{ uuid: "board" }] },
+        dmt_EditorControl: {
+          openDocument: async (uuid: string) => { opened = uuid; opens++; return "tab-" + uuid; },
+          waitForDocumentReady: async () => true
+        },
+        dmt_SelectControl: { getCurrentDocumentInfo: async () => ({
+          documentType: opens === 1 || opened === "board" ? 3 : 1, uuid: opens === 1 ? "board" : opened
+        }) },
+        sch_Document: {
+          waitForAllDocsConsistent: async () => ({ ok: true }),
+          save: async () => { saves.push(opened); return saves.length !== 1; }
+        },
+        pcb_Document: { save: async () => { saves.push(opened); return true; } },
+        sch_SourceDocument: { waitForPersistReady: async ({ projectId }: { projectId: string }) => {
+          assert.equal(projectId, "project");
+          return { ok: persist, error: { code: "WRITE_TIMEOUT" } };
+        } },
+        sch_PrimitiveComponent: { getAll: async () => [] },
+        sch_Drc: { check: async () => { throw new Error("DRC 断连"); } }
+      };
+      const run = async (code: string, pcb = false): Promise<unknown> =>
+        runInNewContext(`(async () => {\n${code}\n})()`, {
+          eda, __CLI__: { args: { pcb, expected: pcb ? 1 : 2 } }, setTimeout: (fn: () => void) => fn()
+        });
+      assert.equal(JSON.stringify(await run(saveScript)), '{"documentsSaved":2}');
+      assert.equal(opens, 4);
+      assert.deepEqual(saves, ["s1", "s1", "s2"]);
+      await run(saveScript, true);
+      assert.equal(saves.at(-1), "board");
+      await assert.rejects(run(verifyScript), /DRC 断连/);
+      persist = false;
+      await assert.rejects(run(saveScript), /WRITE_TIMEOUT/);
+      saves.length = 0;
+      eda.sch_Document.save = async () => { saves.push(opened); return false; };
+      await assert.rejects(run(saveScript), /保存返回 false：P1.*tab-s1.*documentType.*uuid.*s1/);
+      assert.equal(saves.length, 3);
+      eda.sch_Document.waitForAllDocsConsistent = async () => ({ ok: false });
+      await assert.rejects(run(saveScript), /画布一致性未确认/);
+      eda.dmt_SelectControl.getCurrentDocumentInfo = async () => ({ uuid: "s2", documentType: 1 });
+      await assert.rejects(run(saveScript), /目标文档未激活.*s2/);
+      assert.equal(saves.length, 3, "一致性未确认或同类型页面 UUID 不匹配时不得保存");
+
+      for (skipSave of ["sch", "pcb"]) {
+        await assert.rejects(() => engine.buildDesign(spec, { projectDir: "protected", mode: "client", overwrite: true }),
+          skipSave === "sch" ? /原理图保存后磁盘回读.*R1/ : /PCB 保存后磁盘回读.*R1/);
+      }
+      skipSave = "";
       savePcbFails = true;
       for (const projectDir of ["protected", "new-project"]) {
         await assert.rejects(
           () => engine.buildDesign(spec, { projectDir, mode: "auto", overwrite: true }),
-          /PCB 客户端最终保存失败：模拟 PCB 保存返回 false/
+          (err: unknown) => err instanceof ClientDocumentSaveError && /PCB 客户端最终保存失败：模拟 PCB 保存返回 false/.test(err.message)
         );
       }
       assert.deepEqual(await readFile(protectedBuild.manifestPath), originalManifest);

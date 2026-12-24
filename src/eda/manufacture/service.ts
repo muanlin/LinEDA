@@ -6,7 +6,7 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { basename } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { plannedGroundNet } from "../shared/pcb-geometry.ts";
@@ -52,7 +52,7 @@ import type {
   JlcCliService
 } from "../contracts/eda.ts";
 import { resolveSafeExistingPath, resolveSafeWritePath } from "lincode/workspace";
-import { autoRoutePcbGeometry, planRatlineRepair, pruneSignalBranches, routeFailureFacts, type AutoRoutePcbOptions, type AutoRoutePcbResult } from "../design/auto-route.ts";
+import { autoRoutePcbGeometry, planRatlineRepair, pruneSignalBranches, routeFailureFacts } from "../design/auto-route.ts";
 import { connectorMouth, reversedMouth, findPlacementRepair } from "../design/auto-place.ts";
 import { changedEdgePlacements, localHeading } from "../design/edge-access.ts";
 import {
@@ -66,24 +66,42 @@ import { checkPcbCopperConnectivity, checkPourEvidence, checkTrackViaClearance, 
 import { parseBoardOutline } from "../eprj3/geometry.ts";
 import { annotateRatlines } from "../design/ratline-annotation.ts";
 import { renderOfflinePcbPng, renderOfflineSchematicPng } from "./offline-preview.ts";
-import { hasVisiblePngContent } from "./png-check.ts";
+import { computeNormalizedCropRect, cropPngRegion, hasVisiblePngContent } from "./png-check.ts";
+import { captureSchematicPages } from "./schematic-capture.ts";
 import { createRouteStateStore, type PendingRouteRecord } from "./route-state.ts";
 
-/** 默认使用独立无头会话执行；但若已开启 Live Watch（可见窗口已打开同一工程），改为复用附着会话避免双开同一 .eprj3 导致截图/导出阻塞超时 */
+const RENDER_CRASH_RE =
+  /session render died|session render is gone|render-process-gone|command-space-missing|GPU process launch failed|Network service crashed|打开可见观战窗口失败/i;
+
+/** 默认使用独立无头会话执行；但若已开启 Live Watch（可见窗口已打开同一工程），改为复用附着会话避免双开同一 .eprj3 导致截图/导出阻塞超时。
+ *  仅当 readOnly=true（只读校验/截图/查询）且 Live Watch 附着窗口因渲染进程 OOM/崩溃中断时，自动切独立无头会话补跑一次，绝不重放任何写入操作。 */
 async function runIsolatedHeadless<T>(
   cli: JlcCliService,
   projectDir: string,
-  fn: (session: { readonly sessionId: string }) => Promise<T>
+  fn: (session: { readonly sessionId: string }) => Promise<T>,
+  readOnly = false
 ): Promise<T> {
+  const runFreshHeadless = async (): Promise<T> => {
+    const session = await cli.openHeadlessSession(projectDir);
+    try {
+      return await fn(session);
+    } finally {
+      await cli.closeSession(session.sessionId).catch(() => {});
+    }
+  };
   if (typeof cli.isLiveWatchEnabled === "function" && cli.isLiveWatchEnabled()) {
-    return cli.withHeadlessSession(projectDir, fn);
+    try {
+      return await cli.withHeadlessSession(projectDir, fn);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (readOnly && RENDER_CRASH_RE.test(msg)) {
+        await cli.cleanupOrphanHeadlessSessions?.().catch(() => 0);
+        return runFreshHeadless();
+      }
+      throw err;
+    }
   }
-  const session = await cli.openHeadlessSession(projectDir);
-  try {
-    return await fn(session);
-  } finally {
-    await cli.closeSession(session.sessionId).catch(() => {});
-  }
+  return runFreshHeadless();
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1885,16 +1903,18 @@ return { ok: imported, saved: imported && save !== false };
 const CLIENT_LIST_SCH_PAGES_SCRIPT = `
 ${WAIT_LIST_HELPER}
 const pages = await waitList(() => eda.dmt_Schematic.getAllSchematicPagesInfo());
-return pages.map((p) => ({ name: p.name || "sheet", uuid: p.uuid }));
+const parents = await eda.dmt_Schematic.getAllSchematicsInfo().catch(() => []);
+return pages.map(p => ({ name: p.name, uuid: p.uuid,
+  schematicName: parents.find(s => s.uuid === (p.parentSchematicUuid || p.schematicUuid))?.name }));
 `;
 
 const CLIENT_SCREENSHOT_SCH_PAGE_SCRIPT = `
 ${WAIT_LIST_HELPER}
 ${TO_BASE64_HELPER}
-const { pageIndex, pageUuid, region } = __CLI__.args;
+const { pageUuid, region, viewport } = __CLI__.args;
 const pages = await waitList(() => eda.dmt_Schematic.getAllSchematicPagesInfo());
-const p = pageUuid ? pages.find((page) => page.uuid === pageUuid) : pages[pageIndex || 0];
-if (!p) throw new Error("未找到目标原理图页 (index=" + String(pageIndex || 0) + ")");
+const p = pages.find(page => page.uuid === pageUuid);
+if (!p) throw new Error("未找到目标原理图页 " + pageUuid);
 const tabId = await openAndActivateDoc(p.uuid, 1);
 if (!tabId) throw new Error("目标原理图页未打开: " + p.name);
 if (typeof tabId === "string" && typeof eda.dmt_EditorControl.waitForDocumentReady === "function") {
@@ -1910,50 +1930,40 @@ if (eda.dmt_SelectControl && typeof eda.dmt_SelectControl.getCurrentDocumentInfo
   const active = await eda.dmt_SelectControl.getCurrentDocumentInfo();
   if (!active || active.uuid !== p.uuid || active.documentType !== 1) throw new Error("目标原理图页未激活: " + p.name);
 }
-await new Promise((r) => setTimeout(r, 700));
-let imgData = null;
-if (
-  region &&
-  typeof region.minX === "number" &&
-  eda.sch_Document &&
-  typeof eda.sch_Document.renderRegion === "function"
-) {
-  try {
-    const schs = await waitList(() => eda.dmt_Schematic.getAllSchematicsInfo());
-    const parentUuid = p.schematicUuid || p.parentSchematicUuid;
-    const sch = parentUuid ? schs.find((s) => s.uuid === parentUuid) : schs.length === 1 ? schs[0] : undefined;
-    if (sch) {
-      const rRes = await eda.sch_Document.renderRegion({
-        projectId: sch.parentProjectUuid,
-        schematicName: sch.name,
-        pageName: p.name || "P1",
-        region: { x: region.minX, y: region.minY, width: region.maxX - region.minX, height: region.maxY - region.minY },
-        width: 1800,
-        format: "png"
-      });
-      if (rRes && rRes.ok !== false && rRes.value) {
-        imgData = await toBase64(rRes.value);
-      }
-    }
-  } catch {}
+let file;
+if (viewport) {
+  const tab = typeof tabId === "string" ? tabId : undefined;
+  const editor = eda.dmt_EditorControl;
+  if (region) {
+    if (!await editor.zoomToRegion(region.minX, region.maxX, region.maxY, region.minY, tab)) throw new Error("无法定位指定区域");
+  } else if (typeof editor.zoomToAllPrimitives === "function") {
+    await editor.zoomToAllPrimitives(tab);
+  }
+  await new Promise(r => setTimeout(r, 700));
+  file = await editor.getCurrentRenderedAreaImage(tab);
+} else if (region) {
+  if (typeof eda.sch_Document?.renderRegion !== "function") throw new Error("当前客户端不支持 renderRegion");
+  const schs = await waitList(() => eda.dmt_Schematic.getAllSchematicsInfo());
+  const parent = p.parentSchematicUuid || p.schematicUuid;
+  const sch = parent ? schs.find(s => s.uuid === parent) : schs.length === 1 ? schs[0] : undefined;
+  if (!sch) throw new Error("无法确定图页所属原理图");
+  const result = await eda.sch_Document.renderRegion({
+    projectId: sch.parentProjectUuid, schematicName: sch.name, pageName: p.name,
+    region, width: 1800, format: "png"
+  });
+  if (!result?.ok) throw new Error(result?.error?.message || "区域渲染失败");
+  file = result.value;
+} else {
+  file = await eda.sch_ManufactureData.getPngFile(p.name, { width: 2400 }).catch(() => null)
+    ?? await eda.sch_ManufactureData.getPngFile(p.name);
 }
-if (!imgData) {
-  try {
-    let png = await eda.sch_ManufactureData.getPngFile(p.name || "sheet", { width: 2400 }).catch(() => null);
-    if (!png) {
-      png = await eda.sch_ManufactureData.getPngFile(p.name || "sheet").catch(() => null);
-    }
-    const isZip = png && typeof png === "object" && (String(png.type || "").includes("zip") || String(png.name || "").endsWith(".zip"));
-    if (png && !isZip) {
-      imgData = await toBase64(png);
-    }
-  } catch {}
+if (typeof eda.dmt_SelectControl?.getCurrentDocumentInfo === "function") {
+  const active = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+  if (active?.uuid !== p.uuid || active.documentType !== 1) throw new Error("截图期间图页发生切换");
 }
-if (!imgData) {
-  const fallback = await eda.dmt_EditorControl.getCurrentRenderedAreaImage(typeof tabId === "string" ? tabId : undefined).catch(() => null);
-  imgData = await toBase64(fallback);
-}
-return { captured: [{ kind: "sch", title: p.name || "sheet", pageUuid: p.uuid, base64: imgData }] };
+const base64 = await toBase64(file);
+if (!base64) throw new Error("客户端未返回图像数据");
+return { captured: [{ kind: "sch", title: p.name, pageUuid: p.uuid, base64 }] };
 `;
 
 const CLIENT_SCREENSHOT_PCB_SCRIPT = `
@@ -2191,6 +2201,107 @@ async function publishExportFile(outDir: string, name: string, content: Buffer |
   }
 }
 
+function parseDelimitedRow(line: string, delimiter: string): string[] {
+  const cells: string[] = [];
+  let cur = "";
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (inQuotes) {
+      if (ch === "\"") {
+        if (line[i + 1] === "\"") {
+          cur += "\"";
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cur += ch;
+      }
+    } else if (ch === "\"") {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      cells.push(cur);
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  cells.push(cur);
+  return cells;
+}
+
+/** 解析嘉立创客户端导出的 UTF-8 BOM（TSV/CSV），检出 0 库存或未返回库存的器件并输出投产前库存预警 */
+export function parseExportedBomStock(csvText: string): ReadonlyMap<string, number> {
+  const out = new Map<string, number>();
+  const cleaned = csvText.replace(/^\uFEFF/, "");
+  const lines = cleaned.split(/\r?\n/).filter((l) => l.trim() !== "");
+  if (lines.length < 2) return out;
+  const headerLine = lines[0]!;
+  const delimiter = headerLine.includes("\t") ? "\t" : ",";
+  const headers = parseDelimitedRow(headerLine, delimiter).map((h) => h.trim());
+  const stockCol = headers.findIndex((h) => /^(lcsc\s*stock|stock|库存)$/i.test(h));
+  const partCol = headers.findIndex((h) => /^(supplier\s*part|lcsc(\s*part)?|立创编号)$/i.test(h));
+  if (stockCol < 0 || partCol < 0) return out;
+  for (let i = 1; i < lines.length; i += 1) {
+    const cells = parseDelimitedRow(lines[i]!, delimiter);
+    const part = (cells[partCol] ?? "").trim().toUpperCase();
+    const stockRaw = (cells[stockCol] ?? "").trim().replace(/,/g, "");
+    if (!/^C\d{3,}$/.test(part) || !/^\d+(\.\d+)?$/.test(stockRaw)) continue;
+    const stock = Math.floor(Number(stockRaw));
+    if (Number.isFinite(stock) && stock >= 0) {
+      out.set(part, stock);
+    }
+  }
+  return out;
+}
+
+export function auditExportedBomStock(csvText: string): readonly string[] {
+  const cleaned = csvText.replace(/^\uFEFF/, "");
+  const lines = cleaned.split(/\r?\n/).filter((l) => l.trim() !== "");
+  if (lines.length < 2) return [];
+  const headerLine = lines[0]!;
+  const delimiter = headerLine.includes("\t") ? "\t" : ",";
+  const headers = parseDelimitedRow(headerLine, delimiter).map((h) => h.trim());
+  const findCol = (re: RegExp): number => headers.findIndex((h) => re.test(h));
+  const stockCol = findCol(/^(lcsc\s*stock|stock|库存)$/i);
+  if (stockCol < 0) return [];
+  const designatorCol = findCol(/^(designator|位号)$/i);
+  const commentCol = findCol(/^(comment|value|device|name)$/i);
+  const partCol = findCol(/^(supplier\s*part|lcsc(\s*part)?|立创编号)$/i);
+  const addBomCol = findCol(/^add\s*into\s*bom$/i);
+
+  const zeroStock: string[] = [];
+  const unknownStock: string[] = [];
+  for (let i = 1; i < lines.length; i += 1) {
+    const cells = parseDelimitedRow(lines[i]!, delimiter);
+    if (addBomCol >= 0) {
+      const addVal = (cells[addBomCol] ?? "").trim().toLowerCase();
+      if (addVal === "no" || addVal === "false" || addVal === "0") continue;
+    }
+    const designator = (designatorCol >= 0 ? cells[designatorCol] : "")?.trim() ?? "";
+    const comment = (commentCol >= 0 ? cells[commentCol] : "")?.trim() ?? "";
+    const part = (partCol >= 0 ? cells[partCol] : "")?.trim() ?? "";
+    if (!designator && !comment && !part) continue;
+    const stockRaw = (cells[stockCol] ?? "").trim();
+    const meta = [comment, part].filter((s) => s !== "").join(", ");
+    const label = designator ? (meta ? `${designator} (${meta})` : designator) : meta;
+    if (stockRaw === "") {
+      unknownStock.push(label);
+    } else if (/^-?\d+(\.\d+)?$/.test(stockRaw) && Number(stockRaw) <= 0) {
+      zeroStock.push(label);
+    }
+  }
+  const out: string[] = [];
+  if (zeroStock.length > 0) {
+    out.push(`BOM 库存预警（0 库存，投产前请替换现货基础库料）：${zeroStock.join("、")}`);
+  }
+  if (unknownStock.length > 0) {
+    out.push(`BOM 库存未返回（请核对立创商城现货与停产状态）：${unknownStock.join("、")}`);
+  }
+  return out;
+}
+
 function manufacturingSubdir(kind: string): string {
   if (kind === "bom" || kind === "ibom") return "bom";
   return drawingExportDir(kind === "schPdf" || kind === "schSvg" ? "sch" : "pcb");
@@ -2209,6 +2320,50 @@ export function createEdaManufactureService(
     }
   }
   const lastExports = new Map<string, { readonly fingerprint: string; readonly result: EdaManufactureExportResult }>();
+  const lastSchDrc = new Map<string, { readonly fingerprint: string; readonly result: EdaClientDrcResult }>();
+  const lastPcbDrc = new Map<string, { readonly fingerprint: string; readonly result: EdaClientDrcResult }>();
+  const lastRatlines = new Map<string, { readonly fingerprint: string; readonly result: EdaPcbRatlinesResult }>();
+  const lastFullScreenshots = new Map<
+    string,
+    { readonly fingerprint: string; readonly outDir: string; readonly images: readonly EdaScreenshotItem[] }
+  >();
+  // 只读交付作用域：允许同一次 generateDeliveryReport 内的多个未命中缓存只读操作复用同一无头会话，作用域退出时必然关闭
+  interface ScopedReadSession {
+    readonly projectDir: string;
+    sessionId?: string | undefined;
+    depth: number;
+  }
+  const activeReadScopes = new Map<string, ScopedReadSession>();
+
+  async function runScopedReadOnly<T>(
+    projectDir: string,
+    fn: (session: { readonly sessionId: string }) => Promise<T>
+  ): Promise<T> {
+    const scopeKey = await resolveSafeExistingPath(workspaceRoot, projectDir).catch(() => projectDir);
+    const scope = activeReadScopes.get(scopeKey);
+    if (!scope || (typeof cli.isLiveWatchEnabled === "function" && cli.isLiveWatchEnabled())) {
+      return runIsolatedHeadless(cli, projectDir, fn, true);
+    }
+    if (!scope.sessionId) {
+      const opened = await cli.openHeadlessSession(projectDir);
+      scope.sessionId = opened.sessionId;
+    }
+    try {
+      return await fn({ sessionId: scope.sessionId });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (RENDER_CRASH_RE.test(msg)) {
+        const brokenId = scope.sessionId;
+        scope.sessionId = undefined;
+        await cli.closeSession(brokenId).catch(() => {});
+        await cli.cleanupOrphanHeadlessSessions?.().catch(() => 0);
+        const reopened = await cli.openHeadlessSession(projectDir);
+        scope.sessionId = reopened.sessionId;
+        return await fn({ sessionId: scope.sessionId });
+      }
+      throw err;
+    }
+  }
 
   async function fingerprintProject(projectDir: string): Promise<string> {
     const loaded = await loadEprj3Project(workspaceRoot, projectDir);
@@ -2220,17 +2375,54 @@ export function createEdaManufactureService(
     return createHash("sha256").update(JSON.stringify([paths, digests])).digest("hex");
   }
 
+  /** 安全指纹读取：若单测使用无磁盘 .eprj3 的 mock 工程则返回 undefined，跳过缓存直走原路径。 */
+  async function safeProjectCacheContext(
+    projectDir: string
+  ): Promise<{ readonly key: string; readonly fingerprint: string } | undefined> {
+    try {
+      const key = await resolveSafeExistingPath(workspaceRoot, projectDir);
+      const fingerprint = await fingerprintProject(projectDir);
+      return { key, fingerprint };
+    } catch {
+      return undefined;
+    }
+  }
+
   function layoutKey(board: Eprj3PcbGeometry): string {
     return createHash("sha256").update(JSON.stringify([board.relPath, layoutSnapshot(board)])).digest("hex");
   }
 
   const service: EdaManufactureService = {
+    fingerprintProject,
+    async withReadOnlySessionScope<T>(projectDir: string, fn: () => Promise<T>): Promise<T> {
+      const scopeKey = await resolveSafeExistingPath(workspaceRoot, projectDir).catch(() => projectDir);
+      const existing = activeReadScopes.get(scopeKey);
+      if (existing) {
+        existing.depth += 1;
+        try {
+          return await fn();
+        } finally {
+          existing.depth -= 1;
+        }
+      }
+      const scope: ScopedReadSession = { projectDir, depth: 1 };
+      activeReadScopes.set(scopeKey, scope);
+      try {
+        return await fn();
+      } finally {
+        activeReadScopes.delete(scopeKey);
+        if (scope.sessionId) {
+          await cli.closeSession(scope.sessionId).catch(() => {});
+          scope.sessionId = undefined;
+        }
+      }
+    },
     assertScriptAllowed(path) {
       if (path) assertRouteSettled(path);
       else if (routeState.hasAnyPendingRoute()) throw new Error("布线落盘待核对，禁止停服或执行无工程上下文的 CLI 脚本");
     },
     async exportClientNetlist(projectDir: string): Promise<EdaClientNetlistResult> {
-      const value = await runIsolatedHeadless(cli, projectDir, async (sess) => {
+      const value = await runScopedReadOnly(projectDir, async (sess) => {
         const res = await cli.invokeSession(sess.sessionId, CLIENT_NETLIST_SCRIPT);
         if (!res.ok) {
           throw new Error(`客户端网表导出失败: ${res.error?.message ?? "未知错误"}`);
@@ -2322,7 +2514,14 @@ export function createEdaManufactureService(
     },
 
     async runClientSchDrc(projectDir: string): Promise<EdaClientDrcResult> {
-      const value = await runIsolatedHeadless(cli, projectDir, async (sess) => {
+      const cacheCtx = await safeProjectCacheContext(projectDir);
+      if (cacheCtx) {
+        const hit = lastSchDrc.get(cacheCtx.key);
+        if (hit && hit.fingerprint === cacheCtx.fingerprint && hit.result.status !== "unavailable") {
+          return hit.result;
+        }
+      }
+      const value = await runScopedReadOnly(projectDir, async (sess) => {
         const res = await cli.invokeSession(sess.sessionId, CLIENT_SCH_DRC_SCRIPT);
         if (!res.ok) {
           throw new Error(`客户端原理图 DRC 执行失败: ${res.error?.message ?? "未知错误"}`);
@@ -2389,17 +2588,28 @@ export function createEdaManufactureService(
 
       const recognized = Array.isArray(value) || (isRecord(value) && value["recognized"] !== false &&
         (typeof value["passed"] === "boolean" || Array.isArray(value["violations"])));
-      return {
+      const result: EdaClientDrcResult = {
         ok: recognized && errorCount === 0,
         status: !recognized ? "unavailable" : errorCount === 0 ? "passed" : "failed",
         errorCount,
         warningCount,
         violations
       };
+      if (cacheCtx && result.status !== "unavailable") {
+        lastSchDrc.set(cacheCtx.key, { fingerprint: cacheCtx.fingerprint, result });
+      }
+      return result;
     },
 
     async runClientPcbDrc(projectDir: string): Promise<EdaClientDrcResult> {
-      const value = await runIsolatedHeadless(cli, projectDir, async (sess) => {
+      const cacheCtx = await safeProjectCacheContext(projectDir);
+      if (cacheCtx) {
+        const hit = lastPcbDrc.get(cacheCtx.key);
+        if (hit && hit.fingerprint === cacheCtx.fingerprint && hit.result.status !== "unavailable") {
+          return hit.result;
+        }
+      }
+      const value = await runScopedReadOnly(projectDir, async (sess) => {
         const res = await cli.invokeSession(sess.sessionId, CLIENT_PCB_DRC_SCRIPT, {
           timeoutMs: 120_000
         });
@@ -2508,13 +2718,17 @@ export function createEdaManufactureService(
         });
       }
 
-      return {
+      const result: EdaClientDrcResult = {
         ok: passed && errorCount === 0,
         status: errorCount > 0 ? "failed" : passed ? "passed" : "unavailable",
         errorCount,
         warningCount,
         violations
       };
+      if (cacheCtx && result.status !== "unavailable") {
+        lastPcbDrc.set(cacheCtx.key, { fingerprint: cacheCtx.fingerprint, result });
+      }
+      return result;
     },
 
     async runClientDfm(
@@ -2530,7 +2744,7 @@ export function createEdaManufactureService(
           throw new Error(`客户端 DFM 检查执行失败: ${res.error?.message ?? "未知错误"}`);
         }
         return res.value;
-      });
+      }, true);
 
       const rec = isRecord(value) ? value : {};
       const available = rec["available"] !== false;
@@ -2682,7 +2896,21 @@ export function createEdaManufactureService(
       projectDir: string,
       options?: { readonly net?: string | undefined; readonly limit?: number | undefined; readonly planRepair?: boolean }
     ): Promise<EdaPcbRatlinesResult> {
-      const value = await runIsolatedHeadless(cli, projectDir, async (sess) => {
+      const cacheCtx = await safeProjectCacheContext(projectDir);
+      const ratlineCacheKey = cacheCtx
+        ? `${cacheCtx.key}|${options?.net ?? ""}|${options?.limit ?? ""}|${options?.planRepair ? "1" : "0"}`
+        : undefined;
+      if (cacheCtx && ratlineCacheKey) {
+        const hit =
+          lastRatlines.get(ratlineCacheKey) ??
+          (!options?.net && !options?.planRepair
+            ? lastRatlines.get(`${cacheCtx.key}|||0`)
+            : undefined);
+        if (hit && hit.fingerprint === cacheCtx.fingerprint && hit.result.ok && (!hit.result.hasMore || hit.result.total === 0)) {
+          return hit.result;
+        }
+      }
+      const value = await runScopedReadOnly(projectDir, async (sess) => {
         const res = await cli.invokeSession(sess.sessionId, CLIENT_PCB_RATLINES_SCRIPT, {
           args: {
             ...(options?.net ? { net: options.net } : {}),
@@ -2726,7 +2954,7 @@ export function createEdaManufactureService(
         }
         if (Object.keys(out).length > 0) netLengths = out;
       }
-      return {
+      const result: EdaPcbRatlinesResult = {
         ok: true,
         total,
         hasMore,
@@ -2743,6 +2971,10 @@ export function createEdaManufactureService(
                 : options?.planRepair ? "未得到完整可用路径，核对端点、障碍与规则，禁止直连飞线或盲加过孔。"
                 : "仅对单个未连网络指定 net 与 planRepair=true 请求局部寻路，禁止直连飞线。先完成走线再铺铜，重铺后重新检查飞线与 DRC。")
       };
+      if (cacheCtx && ratlineCacheKey) {
+        lastRatlines.set(ratlineCacheKey, { fingerprint: cacheCtx.fingerprint, result });
+      }
+      return result;
     },
 
     async managePcbRules(
@@ -3194,7 +3426,7 @@ return { imported, saved };
       }
       const projectKey = await resolveSafeWritePath(workspaceRoot, projectDir);
       return withProjectWrite(projectKey, async () => {
-        assertRouteSettled(projectKey);
+        if (req.dryRun !== true) assertRouteSettled(projectKey);
         const original = (await eprj3.queryGeometry(projectDir)).pcbs[0];
         if (!original) throw new Error("工程中未找到 PCB 文档");
         if (req.expectedBoard && JSON.stringify(original) !== JSON.stringify(req.expectedBoard)) {
@@ -3466,6 +3698,8 @@ return { imported, saved };
         readonly signal?: AbortSignal | undefined;
         readonly verifyOnly?: boolean | undefined;
         readonly resumePending?: boolean | undefined;
+        readonly acknowledgePartial?: boolean | undefined;
+        readonly forceClearPending?: boolean | undefined;
         readonly gndPlanePourPlanned?: boolean | undefined;
       }
     ): Promise<EdaAutoRouteResult> {
@@ -3476,9 +3710,17 @@ return { imported, saved };
       // （功率加粗、敏感 FB 避让 SW、自动 EP 散热过孔、24mil 合规过孔），再经官方 API 原生写入客户端；
       // 嘉立创自带自动布线（client_ultrafast / client）偏机械，保留为显式可选策略，或作为 auto 降级兜底。
       const resume = options?.resumePending === true;
+      const acknowledgePartial = options?.acknowledgePartial === true;
+      const forceClearPending = options?.forceClearPending === true;
       if (resume && (options?.verifyOnly || options?.clearExisting || !save ||
           options?.strategy === "client" || options?.strategy === "client_ultrafast")) {
         throw new Error("resumePending 只支持保存增量规则布线，不能清空铜线或与 verifyOnly 同用");
+      }
+      if (acknowledgePartial && (!options?.verifyOnly || resume || options?.clearExisting)) {
+        throw new Error("acknowledgePartial 仅允许配合 verifyOnly=true 使用，用于确认已保存的部分落盘并解除待核对锁");
+      }
+      if (forceClearPending && (!options?.verifyOnly || resume || options?.clearExisting)) {
+        throw new Error("forceClearPending 仅允许配合 verifyOnly=true 使用，用于在人工确认客户端状态后清理崩溃遗留的待核对锁");
       }
       const strategy = resume ? "netclass_astar" : options?.strategy ?? "netclass_astar";
       const clearExisting = options?.clearExisting === true;
@@ -3490,7 +3732,9 @@ return { imported, saved };
         let resumeSnapshot: string | undefined;
         const verifyPendingRoute = async (
           pending: PendingRouteRecord,
-          allowResume = false
+          allowResume = false,
+          allowAcknowledgePartial = false,
+          allowForceClear = false
         ): Promise<EdaAutoRouteResult> => {
           let missingTracks = pending.plan.tracks.length;
           let missingVias = pending.plan.vias.length;
@@ -3598,11 +3842,21 @@ return { imported, saved };
                 };
               }
               if (pending.clientError && !pending.savedConfirmed) {
+                if (allowForceClear) {
+                  await routeState.deletePendingRoute(resolvedRouteKey);
+                  return {
+                    ok: false, saved: null, committed: pending.committed, persistence: "saved",
+                    strategy: "netclass_astar", missingTracks, missingVias, unroutedNets: disconnected,
+                    warnings: [pending.clientError, "已按 forceClearPending 清理崩溃遗留待核对锁，请立即复核客户端飞线与 DRC。"],
+                    message: "已按人工确认清理崩溃遗留待核对锁（磁盘已覆盖原计划铜线）。",
+                    nextStep: "请立即运行 eda_pcb_ratlines 与 eda_client_drc 复核客户端状态。"
+                  };
+                }
                 return {
                   ok: false, saved: null, committed: pending.committed, persistence: "pending",
                   strategy: "netclass_astar", stalled: true, canResume: false, missingTracks, missingVias,
                   message: "磁盘覆盖已匹配，但客户端未确认保存，停止写入。",
-                  warnings: [pending.clientError], nextStep: "请在客户端复核保存、飞线和 DRC，禁止重发。"
+                  warnings: [pending.clientError], nextStep: "请在客户端复核保存、飞线和 DRC，禁止重发；人工确认状态后可用 verifyOnly=true + forceClearPending=true 解除崩溃遗留锁。"
                 };
               }
               const warnings = checkPcbCopperConnectivity(board)
@@ -3630,27 +3884,80 @@ return { imported, saved };
           const partial = missingTracks < pending.plan.tracks.length || missingVias < pending.plan.vias.length;
           const canResume = !previous && partial && pending.savedConfirmed === true && !readbackError &&
             !pending.clientError && disconnected.length > 0;
+          const canAcknowledge = pending.savedConfirmed === true && !readbackError && !pending.clientError;
+          if (allowForceClear) {
+            if (readbackError) {
+              return {
+                ok: false, saved: null, committed: pending.committed, persistence: "pending",
+                strategy: "netclass_astar", stalled: true, canResume: false,
+                message: "磁盘回读失败，无法清理崩溃遗留待核对锁。",
+                warnings: [...[pending.clientError, readbackError].filter((err) => err !== undefined), ...gapDetails],
+                nextStep: "请先确认工程文件可读后，再运行 verifyOnly=true 回读。"
+              };
+            }
+            await routeState.deletePendingRoute(resolvedRouteKey);
+            return {
+              ok: false, saved: pending.savedConfirmed === true ? true : null, committed: pending.committed, persistence: "saved",
+              strategy: "netclass_astar", missingTracks, missingVias, unroutedNets: disconnected,
+              clientMissingTracks: pending.clientMissingTracks,
+              diskMissingBeforeClose: pending.diskMissingBeforeClose,
+              warnings: [...(pending.clientError ? [pending.clientError] : []), ...gapDetails],
+              message: `已按人工确认清理崩溃遗留待核对锁（未确认走线 ${missingTracks} 条、过孔 ${missingVias} 个）`,
+              nextStep: "已解除待核对锁，禁止盲目重发整板布线。请立即核对 eda_pcb_ratlines、网表与客户端 DRC，再按需局部补线。"
+            };
+          }
+          if (allowAcknowledgePartial) {
+            if (!canAcknowledge) {
+              return {
+                ok: false, saved: null, committed: pending.committed, persistence: "pending",
+                strategy: "netclass_astar", stalled: true, canResume: false,
+                ...(readbackError ? {} : { missingTracks, missingVias, unroutedNets: disconnected }),
+                message: "保存未确认或存在磁盘/客户端异常，无法解除落盘待核对锁。",
+                warnings: [...[pending.clientError, readbackError].filter((err) => err !== undefined), ...gapDetails],
+                nextStep: "客户端保存状态不明，请在客户端核对保存后再调用 verifyOnly=true 回读。"
+              };
+            }
+            await routeState.deletePendingRoute(resolvedRouteKey);
+            return {
+              ok: false, saved: true, committed: true, persistence: "saved",
+              strategy: "netclass_astar", missingTracks, missingVias, unroutedNets: disconnected,
+              clientMissingTracks: pending.clientMissingTracks,
+              diskMissingBeforeClose: pending.diskMissingBeforeClose,
+              warnings: gapDetails,
+              message: `已确认部分落盘状态并解除待核对锁（未确认走线 ${missingTracks} 条、过孔 ${missingVias} 个）`,
+              nextStep: "已解除待核对锁，禁止重发整板布线。请直接调用 eda_pcb_ratlines(net, planRepair=true) 与 eda_pcb_transaction 局部补齐断网，随后铺铜并复核飞线与客户端 DRC。"
+            };
+          }
           const nextStep = canResume
-            ? "磁盘仅覆盖部分铜线，先查飞线和网表；确有缺口才可用 resumePending=true 增量补线一次。"
-            : "停止写入，报告缺段、过孔及未连网络。仅在客户端状态变化后用 verifyOnly=true 回读，禁止重发或绕过保护。";
+            ? "磁盘仅覆盖部分铜线，先查飞线和网表；确有缺口可用 resumePending=true 增量补线一次，或由主模型用 verifyOnly=true + acknowledgePartial=true 解除锁后直接局部补线。"
+            : canAcknowledge
+              ? "客户端已确认保存且磁盘状态可读，但仍有缺口。主模型可调用 eda_pcb_autoroute(verifyOnly=true, acknowledgePartial=true) 解除待核对锁，随后直接用 eda_pcb_ratlines + eda_pcb_transaction 局部补线并铺铜复验。"
+              : "停止写入，报告缺段、过孔及未连网络。仅在客户端状态变化后用 verifyOnly=true 回读，禁止重发或绕过保护。";
           if (allowResume && canResume) {
-            const lines = await service.queryClientRatlines?.(projectDir, { limit: 100 }).catch(() => undefined);
+            let ratlineErr: string | undefined;
+            const lines = await service.queryClientRatlines?.(projectDir, { limit: 100 }).catch((e: unknown) => {
+              ratlineErr = e instanceof Error ? e.message : String(e);
+              return undefined;
+            });
             signal?.throwIfAborted();
             let confirmed = !!lines?.ok && lines.total > 0;
             for (const net of disconnected) {
               if (!confirmed) break;
               if (lines?.unroutedNets.includes(net)) continue;
-              // 全板列表可能被待铺铜的地网占满。只对缺失的网络取证，不从截断列表推断连通。
-              const scoped = lines?.hasMore && net
+              // 全板列表可能被待铺铜的地网占满或未展开指定网络；直接按网络查询确认断网。
+              const scoped = net
                 ? await service.queryClientRatlines?.(projectDir, { net, limit: 100 }).catch(() => undefined) : undefined;
               signal?.throwIfAborted();
               confirmed = scoped?.ok === true && scoped.total > 0 && scoped.unroutedNets.includes(net);
             }
             if (!confirmed || !lines) {
+              const detail = ratlineErr ? `（飞线查询异常：${ratlineErr}）`
+                : lines ? `（客户端飞线总数=${lines.total}，涉及=[${lines.unroutedNets.slice(0, 8).join(",")}]，磁盘断网=[${disconnected.join(",")}]）`
+                : "";
               return {
                 ok: false, saved: null, persistence: "pending", stalled: true, canResume: false,
                 missingTracks, missingVias, ratlinesRemaining: lines?.total, unroutedNets: disconnected,
-                message: "客户端飞线与磁盘断网未能相互印证，未写入", warnings: [],
+                message: "客户端飞线与磁盘断网未能相互印证，未写入" + detail, warnings: [],
                 nextStep: "停止写入，报告飞线和落盘差异"
               };
             }
@@ -3678,10 +3985,10 @@ return { imported, saved };
         const pendingRoute = await routeState.getPendingRoute(resolvedRouteKey);
         let resumed: EdaAutoRouteResult | undefined;
         if (pendingRoute) {
-          const checked = await verifyPendingRoute(pendingRoute, resume);
+          const checked = await verifyPendingRoute(pendingRoute, resume, acknowledgePartial, forceClearPending);
           if (checked.persistence !== "partial") return checked;
           resumed = checked;
-        } else if (options?.verifyOnly || resume) {
+        } else if (options?.verifyOnly || resume || acknowledgePartial || forceClearPending) {
           return { ok: false, saved: false, warnings: [], message: "当前工程没有待核对的布线批次" };
         }
 
@@ -4018,11 +4325,125 @@ return { imported, saved };
       const wantPcb2d = doc === "pcb_2d" || doc === "all";
       const wantPcb3d = doc === "pcb_3d" || doc === "all";
 
+      const computeSchCanvasBounds = (sheetIdx: number) => {
+        const sheet = geom.sheets[sheetIdx];
+        if (!sheet) return { minX: 0, minY: 0, maxX: 1169, maxY: 827 };
+        let minX = 0, minY = 0, maxX = 1169, maxY = 827;
+        for (const c of sheet.components) {
+          if (c.origin.x < minX) minX = c.origin.x;
+          if (c.origin.x > maxX) maxX = c.origin.x;
+          if (c.origin.y < minY) minY = c.origin.y;
+          if (c.origin.y > maxY) maxY = c.origin.y;
+        }
+        for (const w of sheet.wires) {
+          for (const seg of w.segments) {
+            for (const pt of [seg.start, seg.end]) {
+              if (pt.x < minX) minX = pt.x;
+              if (pt.x > maxX) maxX = pt.x;
+              if (pt.y < minY) minY = pt.y;
+              if (pt.y > maxY) maxY = pt.y;
+            }
+          }
+        }
+        return { minX, minY, maxX, maxY };
+      };
+      const computePcbCanvasBounds = () => {
+        const ob = geom.pcbs[0]?.outline;
+        if (ob && ob.widthMil > 0 && ob.heightMil > 0) {
+          const padX = ob.widthMil * 0.05;
+          const padY = ob.heightMil * 0.05;
+          return {
+            minX: ob.bbox.minX - padX,
+            minY: ob.bbox.minY - padY,
+            maxX: ob.bbox.maxX + padX,
+            maxY: ob.bbox.maxY + padY
+          };
+        }
+        return undefined;
+      };
+
+      // 同指纹全图客户端截图缓存复用：避免同一未修改工程重复冷启客户端，同时为 region 局部放大提供 0 冷启精确裁切源图
+      const cacheCtx = await safeProjectCacheContext(projectDir);
+      const screenshotCacheKey = cacheCtx ? `${cacheCtx.key}|${safeOutDir}` : undefined;
+      const cachedFull = screenshotCacheKey ? lastFullScreenshots.get(screenshotCacheKey) : undefined;
+      const validCachedImages: EdaScreenshotItem[] = [];
+      if (cacheCtx && cachedFull && cachedFull.fingerprint === cacheCtx.fingerprint) {
+        for (const img of cachedFull.images) {
+          if (img.source !== "client") continue;
+          const exists = await access(img.filePath).then(() => true, () => false);
+          if (exists) validCachedImages.push(img);
+        }
+      }
+
+      const cachedSchImages = validCachedImages.filter((img) => img.kind === "sch");
+      const cachedPcbImages = validCachedImages.filter((img) => img.kind === "pcb");
+      const cachedPcb2dImages = validCachedImages.filter((img) => img.kind === "pcb_2d");
+      const cachedPcb3dImages = validCachedImages.filter((img) => img.kind === "pcb_3d");
+
+      // 无 region 请求：若本次请求的全部文档类型均已在同指纹缓存中存在有效原生 PNG，直接命中返回
+      if (!options.region && validCachedImages.length > 0) {
+        const schReady = !wantSch || cachedSchImages.length >= geom.sheets.length;
+        const pcbReady = !wantPcb || cachedPcbImages.length >= geom.pcbs.length;
+        const pcb2dReady = !wantPcb2d || cachedPcb2dImages.length > 0;
+        const pcb3dReady = !wantPcb3d || cachedPcb3dImages.length > 0;
+        if (schReady && pcbReady && pcb2dReady && pcb3dReady) {
+          const reused: EdaScreenshotItem[] = [
+            ...(wantSch ? cachedSchImages : []),
+            ...(wantPcb ? cachedPcbImages : []),
+            ...(wantPcb2d ? cachedPcb2dImages : []),
+            ...(wantPcb3d ? cachedPcb3dImages : [])
+          ];
+          return { ok: reused.length > 0, outDir: safeOutDir, images: reused };
+        }
+      }
+
+      // 带 region 局部放大请求：优先基于同指纹高分辨率全图 PNG 精确裁切放大（零冷启且杜绝客户端 zoomToRegion 失效返回全图）
+      if (options.region && !wantPcb2d && !wantPcb3d && validCachedImages.length > 0) {
+        const croppedImages: EdaScreenshotItem[] = [];
+        let canSatisfySch = !wantSch;
+        let canSatisfyPcb = !wantPcb;
+        if (wantSch && cachedSchImages.length >= geom.sheets.length && geom.sheets.length > 0) {
+          let allCropped = true;
+          for (let i = 0; i < geom.sheets.length; i += 1) {
+            const srcImg = cachedSchImages[i];
+            const rect = computeNormalizedCropRect(computeSchCanvasBounds(i), options.region);
+            if (!srcImg || !rect) { allCropped = false; break; }
+            const cropped = cropPngRegion(await readFile(srcImg.filePath), rect);
+            if (!cropped || !hasVisiblePngContent(cropped)) { allCropped = false; break; }
+            const baseStem = basename(srcImg.filePath, ".png");
+            const outPath = await resolveSafeWritePath(await screenshotDir("sch"), `${baseStem}_region.png`);
+            await writeFile(outPath, cropped);
+            croppedImages.push({ ...srcImg, filePath: outPath, captureMethod: "region" });
+          }
+          canSatisfySch = allCropped;
+        }
+        if (wantPcb && cachedPcbImages.length >= geom.pcbs.length && geom.pcbs.length > 0) {
+          const pcbBounds = computePcbCanvasBounds();
+          const rect = pcbBounds ? computeNormalizedCropRect(pcbBounds, options.region) : undefined;
+          let allCropped = Boolean(rect);
+          if (rect) {
+            for (const srcImg of cachedPcbImages) {
+              const cropped = cropPngRegion(await readFile(srcImg.filePath), rect);
+              if (!cropped || !hasVisiblePngContent(cropped)) { allCropped = false; break; }
+              const baseStem = basename(srcImg.filePath, ".png");
+              const outPath = await resolveSafeWritePath(await screenshotDir("pcb"), `${baseStem}_region.png`);
+              await writeFile(outPath, cropped);
+              croppedImages.push({ ...srcImg, filePath: outPath, captureMethod: "region" });
+            }
+          }
+          canSatisfyPcb = allCropped;
+        }
+        if (canSatisfySch && canSatisfyPcb && croppedImages.length > 0) {
+          return { ok: true, outDir: safeOutDir, images: croppedImages };
+        }
+      }
+
       // 对齐官方 scripts/eda.js：将原理图逐页截图、PCB 画布与 2D/3D 预览拆分为独立轻调用，避免单次重脚本超时
+      let schErrors = new Map<number, string>();
       let schCaptureError: string | undefined;
       let pcbCaptureError: string | undefined;
       try {
-        await runIsolatedHeadless(cli, projectDir, async (sess) => {
+        await runScopedReadOnly(projectDir, async (sess) => {
           if (wantSch) {
             try {
               const listRes = await cli.invokeSession(sess.sessionId, CLIENT_LIST_SCH_PAGES_SCRIPT, {
@@ -4031,30 +4452,40 @@ return { imported, saved };
               if (!listRes.ok || !Array.isArray(listRes.value)) {
                 throw new Error("无法读取客户端原理图页列表");
               }
-              const matched = new Set<number>();
-              for (let pageIndex = 0; pageIndex < listRes.value.length; pageIndex += 1) {
-                const page: unknown = listRes.value[pageIndex];
-                if (!isRecord(page) || typeof page["uuid"] !== "string") continue;
-                let sheetIndex = geom.sheets.findIndex((s, i) => !matched.has(i) && s.sheetName === page["name"]);
-                if (sheetIndex < 0 && pageIndex < geom.sheets.length && !matched.has(pageIndex)) sheetIndex = pageIndex;
-                if (sheetIndex >= 0) matched.add(sheetIndex);
-                try {
-                  const pageRes = await cli.invokeSession(sess.sessionId, CLIENT_SCREENSHOT_SCH_PAGE_SCRIPT, {
-                    args: {
-                      pageIndex, pageUuid: page["uuid"],
-                      outDir: await screenshotDir("sch"),
-                      ...(options.region ? { region: options.region } : {})
-                    },
-                    timeoutMs: 90_000
-                  });
-                  if (!pageRes.ok) throw new Error(pageRes.error?.message ?? "原理图截图调用失败");
-                  const count = images.length;
-                  await pushCapturedValue(pageRes.value, "sch");
-                  if (images.length > count && sheetIndex >= 0) capturedSheetIndexes.add(sheetIndex);
-                  else schCaptureError = "客户端返回空白或无效的原理图帧";
-                } catch (err: unknown) {
-                  schCaptureError = err instanceof Error ? err.message : String(err);
+              const captured = await captureSchematicPages(geom.sheets, listRes.value, !!options.region, async (pageUuid, viewport) => {
+                const response = await cli.invokeSession(sess.sessionId, CLIENT_SCREENSHOT_SCH_PAGE_SCRIPT, {
+                  args: { pageUuid, viewport, ...(options.region ? { region: options.region } : {}) }, timeoutMs: 90_000
+                });
+                if (!response.ok) throw new Error(response.error?.message ?? "原理图截图调用失败");
+                const value = response.value;
+                const item: unknown = isRecord(value) && Array.isArray(value.captured) ? value.captured[0] : value;
+                if (!isRecord(item) || (item.kind !== undefined && item.kind !== "sch") ||
+                    (item.pageUuid !== undefined && item.pageUuid !== pageUuid)) throw new Error("返回图页与请求不一致");
+                if (typeof item.base64 === "string") return Buffer.from(item.base64.replace(/^data:[^,]+;base64,/i, ""), "base64");
+                if (typeof item.filePath === "string") return readFile(await resolveSafeExistingPath(await screenshotDir("sch"), item.filePath));
+                throw new Error("原理图导出无图像数据");
+              });
+              schErrors = captured.errors;
+              for (const [index, sheet] of geom.sheets.entries()) {
+                const frame = captured.frames.get(index);
+                if (!frame) continue;
+                let finalBytes = frame.bytes;
+                let finalMethod = frame.method;
+                // 若带 region 且客户端 renderRegion 失败回退为全图 viewport，自动做确定性像素裁切放大
+                if (options.region && frame.method !== "region") {
+                  const rect = computeNormalizedCropRect(computeSchCanvasBounds(index), options.region);
+                  const cropped = rect ? cropPngRegion(frame.bytes, rect) : undefined;
+                  if (cropped && hasVisiblePngContent(cropped)) {
+                    finalBytes = cropped;
+                    finalMethod = "region";
+                  }
                 }
+                const safeName = (sheet.sheetName + "_" + frame.uuid).replace(/[^A-Za-z0-9_.-]/g, "_");
+                const path = await resolveSafeWritePath(await screenshotDir("sch"), "sch_" + safeName + (options.region ? "_region" : "") + ".png");
+                await writeFile(path, finalBytes);
+                images.push({ kind: "sch", title: sheet.sheetName, source: "client", filePath: path,
+                  anchorSummary: schAnchor, captureMethod: finalMethod });
+                capturedSheetIndexes.add(index);
               }
             } catch (err: unknown) {
               schCaptureError = err instanceof Error ? err.message : String(err);
@@ -4113,11 +4544,35 @@ return { imported, saved };
         if (!pcbCaptureError) pcbCaptureError = msg;
       }
 
+      // 若 Live Watch 可见窗口在原理图截图后渲染进程 OOM/崩溃导致仅 PCB 截图缺失，切独立无头会话补拍一次 PCB 原生截图
+      if (wantPcb && !images.some((img) => img.kind === "pcb") && pcbCaptureError && RENDER_CRASH_RE.test(pcbCaptureError)) {
+        try {
+          await cli.cleanupOrphanHeadlessSessions?.().catch(() => 0);
+          const fresh = await cli.openHeadlessSession(projectDir);
+          try {
+            const pcbRes = await cli.invokeSession(fresh.sessionId, CLIENT_SCREENSHOT_PCB_SCRIPT, {
+              args: {
+                outDir: await screenshotDir("pcb"),
+                ...(options.region ? { region: options.region } : {})
+              },
+              timeoutMs: 90_000
+            });
+            if (pcbRes.ok) {
+              await pushCapturedValue(pcbRes.value, "pcb");
+              if (images.some((img) => img.kind === "pcb")) {
+                pcbCaptureError = undefined;
+              }
+            }
+          } finally {
+            await cli.closeSession(fresh.sessionId).catch(() => {});
+          }
+        } catch {
+          // 补拍失败时沿用下方离线预览降级并保留原错误诊断
+        }
+      }
+
       // 若客户端无头模式未产出原理图或 PCB 图像，仅对缺失的一侧降级为离线几何渲染 PNG 预览（显式标注来源）
       const hasPcbImg = images.some((img) => img.kind === "pcb");
-      const schFallbackNote = schCaptureError
-        ? `[离线几何渲染预览（客户端原理图截图不可用: ${schCaptureError}）]`
-        : "[离线几何渲染预览（无头客户端未返回原理图帧，真实文字/符号渲染仍需在客户端复核）]";
       const pcbFallbackNote = pcbCaptureError
         ? `[离线几何渲染预览（客户端 PCB 截图不可用: ${pcbCaptureError}）]`
         : "[离线几何渲染预览（无头客户端未返回 PCB 帧，真实丝印/3D/铺铜仍需在客户端复核）]";
@@ -4125,6 +4580,7 @@ return { imported, saved };
       if (wantSch) {
         for (const [index, sheet] of geom.sheets.entries()) {
           if (capturedSheetIndexes.has(index)) continue;
+          const reason = schErrors.get(index) ?? schCaptureError ?? "客户端图页无法与工程唯一匹配";
           const safeName = sheet.sheetName.replace(/[^A-Za-z0-9_.-]/g, "_");
           const filePath = await resolveSafeWritePath(await screenshotDir("sch"), `sch_${safeName}_offline.png`);
           await writeFile(filePath, renderOfflineSchematicPng(sheet));
@@ -4133,7 +4589,7 @@ return { imported, saved };
             source: "offline",
             title: `${sheet.sheetName} (offline preview)`,
             filePath,
-            anchorSummary: `${schFallbackNote} ${schAnchor}`
+            anchorSummary: `[离线几何渲染预览（客户端原理图截图不可用: ${reason}）] ${schAnchor}`
           });
         }
       }
@@ -4149,6 +4605,20 @@ return { imported, saved };
             title: `${pcb.pcbName} (offline preview)`,
             filePath,
             anchorSummary: `${pcbFallbackNote} ${pcbAnchor}`
+          });
+        }
+      }
+
+      if (!options.region && cacheCtx && screenshotCacheKey) {
+        const clientImages = images.filter((img) => img.source === "client");
+        if (clientImages.length > 0) {
+          const merged = new Map<string, EdaScreenshotItem>();
+          for (const prev of validCachedImages) merged.set(`${prev.kind}:${prev.filePath}`, prev);
+          for (const cur of clientImages) merged.set(`${cur.kind}:${cur.filePath}`, cur);
+          lastFullScreenshots.set(screenshotCacheKey, {
+            fingerprint: cacheCtx.fingerprint,
+            outDir: safeOutDir,
+            images: [...merged.values()]
           });
         }
       }
@@ -4202,8 +4672,12 @@ return { imported, saved };
         dsn: includeDsn, odb: includeOdb, ipcD356A: includeIpcD356A
       }).filter(([, enabled]) => enabled).map(([kind]) => kind);
       const projectKey = await resolveSafeExistingPath(workspaceRoot, projectDir);
-      lastExports.delete(projectKey);
       const fingerprint = await fingerprintProject(projectDir);
+      const prevEntry = lastExports.get(projectKey);
+      const prevSameFp = prevEntry && prevEntry.fingerprint === fingerprint ? prevEntry.result : undefined;
+      if (prevEntry && prevEntry.fingerprint !== fingerprint) {
+        lastExports.delete(projectKey);
+      }
 
       const safeOutDir = await resolveSafeWritePath(workspaceRoot,
         options.outDir ?? projectOutputDir(workspaceRoot, projectKey));
@@ -4241,34 +4715,60 @@ return { imported, saved };
         exportedFiles.push(await publishExportFile(await artifactDir("bom"), "bom_offline_audit.csv", `${bomLines.join("\n")}\n`));
       }
 
-      // 2. 经客户端无头会话触发原生 Gerber / BOM / CPL / SCH PDF / SCH SVG / PCB PDF / 3D STEP / iBOM 导出并将 File 数据解码落盘
+      // 2. 经客户端无头会话分批触发原生导出（核心制板包 gerber/bom/cpl 与重型图纸/3D PDF 隔离调用，避免单个 PDF 渲染超时拖垮核心制板包）
       //    超过 4.5MB 的大文件（如 3D STEP 模型）自动在同一会话内分片拉取，规避客户端 8MB 单次 invoke 返回上限
-      const cliVal = requested.length === 0 ? undefined : await runIsolatedHeadless(cli, projectDir, async (sess) => {
-        const res = await cli.invokeSession(sess.sessionId, CLIENT_EXPORT_MFG_SCRIPT, {
-          args: {
-            includeGerber,
-            includeBom,
-            includeCpl,
-            includeSchPdf,
-            includeSchSvg,
-            includePcbPdf,
-            includeStep3d,
-            includeIbom,
-            includeDsn,
-            includeOdb,
-            includeIpcD356A,
-            outDir: safeOutDir
-          },
+      const exportBatches: Array<{ readonly label: string; readonly args: Record<string, boolean>; readonly timeoutMs: number }> = [];
+      if (includeGerber || includeBom || includeCpl) {
+        exportBatches.push({
+          label: "gerber/bom/cpl",
+          args: { includeGerber, includeBom, includeCpl },
+          timeoutMs: 180_000
+        });
+      }
+      if (includeSchPdf || includeSchSvg) {
+        exportBatches.push({
+          label: "schPdf/schSvg",
+          args: { includeSchPdf, includeSchSvg },
+          timeoutMs: 180_000
+        });
+      }
+      if (includePcbPdf) {
+        exportBatches.push({
+          label: "pcbPdf",
+          args: { includePcbPdf },
+          timeoutMs: 180_000
+        });
+      }
+      if (includeStep3d || includeIbom || includeDsn || includeOdb || includeIpcD356A) {
+        exportBatches.push({
+          label: "step3d/ibom/dsn/odb/ipcD356A",
+          args: { includeStep3d, includeIbom, includeDsn, includeOdb, includeIpcD356A },
           timeoutMs: 240_000
         });
-        if (!res.ok) {
-          throw new Error(`客户端制造文件导出失败: ${res.error?.message ?? "未知错误"}`);
-        }
-        const val = res.value;
-        if (isRecord(val) && Array.isArray(val["items"])) {
-          const CHUNK_SIZE = 4_000_000;
-          const hydratedItems: unknown[] = [];
-          const errors: unknown[] = Array.isArray(val["errors"]) ? [...val["errors"]] : [];
+      }
+      const cliVal = exportBatches.length === 0 ? undefined : await runIsolatedHeadless(cli, projectDir, async (sess) => {
+        const CHUNK_SIZE = 4_000_000;
+        const hydratedItems: unknown[] = [];
+        const errors: unknown[] = [];
+        const baseFlags = {
+          includeGerber: false, includeBom: false, includeCpl: false,
+          includeSchPdf: false, includeSchSvg: false, includePcbPdf: false,
+          includeStep3d: false, includeIbom: false, includeDsn: false,
+          includeOdb: false, includeIpcD356A: false
+        };
+        for (const batch of exportBatches) {
+          const res = await cli.invokeSession(sess.sessionId, CLIENT_EXPORT_MFG_SCRIPT, {
+            args: { ...baseFlags, ...batch.args, outDir: safeOutDir },
+            timeoutMs: batch.timeoutMs
+          }).catch((err: unknown) => ({ ok: false as const, error: { message: err instanceof Error ? err.message : String(err) }, value: undefined }));
+          if (!res.ok) {
+            errors.push(`${batch.label}: 客户端制造文件导出失败: ${res.error?.message ?? "未知错误"}`);
+            continue;
+          }
+          const val = res.value;
+          if (!isRecord(val)) continue;
+          if (Array.isArray(val["errors"])) errors.push(...val["errors"]);
+          if (!Array.isArray(val["items"])) continue;
           for (const rawItem of val["items"]) {
             if (!isRecord(rawItem)) continue;
             const chunkId = typeof rawItem["chunkId"] === "string" ? rawItem["chunkId"] : undefined;
@@ -4301,9 +4801,8 @@ return { imported, saved };
               hydratedItems.push(rawItem);
             }
           }
-          return { items: hydratedItems, errors };
         }
-        return val;
+        return { items: hydratedItems, errors };
       }).catch((err: unknown) => {
         warnings.push(`客户端制造导出未完成：${err instanceof Error ? err.message : String(err)}`);
         return undefined;
@@ -4340,6 +4839,38 @@ return { imported, saved };
               exportedFiles.push(publishedPath);
               nativeArtifacts[key] = { path: publishedPath, sha256: createHash("sha256").update(content).digest("hex") };
               exportedKinds.add(key);
+              if (key === "bom") {
+                const bomText = typeof content === "string" ? content : content.toString("utf-8");
+                warnings.push(...auditExportedBomStock(bomText));
+                // 将嘉立创真实 BOM 导出的现货/0库存实测数据回写到几何缓存，供后续预检 PRE024 拦截 0 库存料号
+                const stockByLcsc = parseExportedBomStock(bomText);
+                if (stockByLcsc.size > 0) {
+                  try {
+                    const cachePath = await resolveSafeExistingPath(workspaceRoot, ".lineda/cache/lcsc-geometry-cache.json");
+                    const parsed: unknown = JSON.parse(await readFile(cachePath, "utf-8"));
+                    if (isRecord(parsed) && isRecord(parsed["entries"])) {
+                      let dirty = false;
+                      for (const entry of Object.values(parsed["entries"])) {
+                        if (!isRecord(entry) || !isRecord(entry["device"])) continue;
+                        const sid = typeof entry["device"]["supplierId"] === "string"
+                          ? entry["device"]["supplierId"].trim().toUpperCase()
+                          : "";
+                        const liveStock = sid ? stockByLcsc.get(sid) : undefined;
+                        if (liveStock !== undefined && entry["device"]["stock"] !== liveStock) {
+                          entry["device"]["stock"] = liveStock;
+                          entry["stockUpdatedAt"] = Date.now();
+                          dirty = true;
+                        }
+                      }
+                      if (dirty) {
+                        await writeFile(cachePath, `${JSON.stringify({ ...parsed, updatedAt: new Date().toISOString() }, null, 2)}\n`, "utf-8");
+                      }
+                    }
+                  } catch {
+                    // 缓存文件不存在或只读时忽略，不阻断 BOM 导出
+                  }
+                }
+              }
             } catch (err: unknown) {
               clientErrors.push(`${key}: ${err instanceof Error ? err.message : String(err)}`);
             }
@@ -4366,7 +4897,10 @@ return { imported, saved };
       );
 
       const sameProject = fingerprint === await fingerprintProject(projectDir);
-      if (!sameProject) warnings.push("导出期间工程源文件有变化，请在当前工程上重新导出。");
+      if (!sameProject) {
+        warnings.push("导出期间工程源文件有变化，请在当前工程上重新导出。");
+        lastExports.delete(projectKey);
+      }
       const result: EdaManufactureExportResult = {
         ok: missingArtifacts.length === 0 && sameProject,
         missingArtifacts,
@@ -4375,7 +4909,46 @@ return { imported, saved };
         nativeArtifacts,
         warnings
       };
-      if (requested.length > 0 && sameProject) lastExports.set(projectKey, { fingerprint, result });
+      if (requested.length > 0 && sameProject) {
+        // 同指纹下增量合并已验证的原生产物（例如先导 gerber/bom/cpl 成功，再单独补导可选 pcbPdf 失败时，保留先前已校验的制板包）
+        const mergedNativeArtifacts: Record<string, { readonly path: string; readonly sha256: string }> = {
+          ...(prevSameFp?.nativeArtifacts ?? {}),
+          ...nativeArtifacts
+        };
+        const mergedFiles: string[] = [];
+        const seenFiles = new Set<string>();
+        for (const f of [...(prevSameFp?.exportedFiles ?? []), ...exportedFiles]) {
+          const norm = process.platform === "win32" ? f.toLowerCase() : f;
+          if (!seenFiles.has(norm)) {
+            seenFiles.add(norm);
+            mergedFiles.push(f);
+          }
+        }
+        const mergedMissing = [
+          ...new Set([
+            ...(prevSameFp?.missingArtifacts ?? []),
+            ...missingArtifacts
+          ])
+        ].filter((kind) => !mergedNativeArtifacts[kind]);
+        const mergedWarnings = [
+          ...new Set([
+            ...(prevSameFp?.warnings ?? []).filter((w) => !w.startsWith("缺少客户端制造产物：")),
+            ...warnings.filter((w) => !w.startsWith("缺少客户端制造产物："))
+          ])
+        ];
+        if (mergedMissing.length > 0) {
+          mergedWarnings.push(`缺少客户端制造产物：${mergedMissing.join(", ")}`);
+        }
+        const cachedResult: EdaManufactureExportResult = {
+          ok: mergedMissing.length === 0,
+          missingArtifacts: mergedMissing,
+          outDir: safeOutDir,
+          exportedFiles: mergedFiles,
+          nativeArtifacts: mergedNativeArtifacts,
+          warnings: mergedWarnings
+        };
+        lastExports.set(projectKey, { fingerprint, result: cachedResult });
+      }
       return result;
     }
   };

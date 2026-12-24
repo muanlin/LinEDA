@@ -27,20 +27,10 @@ import type {
 } from "../contracts/eda.ts";
 import { roundCoord } from "../eprj3/units.ts";
 import { parseEngineeringValue } from "../design/spec-validator.ts";
+import { isRecord, readNum, readStr } from "../shared/guards.ts";
+import { classifyPartLifecycle, isOfficialLcscId, PSEUDO_LCSC_RE } from "../shared/part-classification.ts";
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function readStr(obj: Record<string, unknown>, key: string): string | undefined {
-  const val = obj[key];
-  return typeof val === "string" && val.trim() !== "" ? val.trim() : undefined;
-}
-
-function readNum(obj: Record<string, unknown>, key: string, fallback = 0): number {
-  const val = obj[key];
-  return typeof val === "number" && Number.isFinite(val) ? val : fallback;
-}
+export { classifyPartLifecycle, isOfficialLcscId };
 
 function parseBBox(raw: unknown): BoundingBox2D | undefined {
   if (!isRecord(raw)) return undefined;
@@ -63,6 +53,19 @@ function parseBBox(raw: unknown): BoundingBox2D | undefined {
   }
   return undefined;
 }
+
+const RATING_ATTR_KEYS = [
+  "Tolerance",
+  "Voltage Rating",
+  "Power(Watts)",
+  "Temperature Coefficient",
+  "Voltage - Supply",
+  "Current Rating",
+  "Charge Current - Max",
+  "Charging Saturation Voltage",
+  "DC Resistance(DCR)",
+  "Operating Temperature"
+] as const;
 
 function normalizeDeviceItem(raw: unknown): EdaLibraryDeviceItem | null {
   if (!isRecord(raw)) return null;
@@ -116,6 +119,10 @@ function normalizeDeviceItem(raw: unknown): EdaLibraryDeviceItem | null {
       : partClass
         ? /basic|基础/i.test(partClass)
         : undefined;
+  const rawStock = raw["stock"] ?? (other ? other["LCSC Stock"] ?? other["Stock"] ?? other["库存"] : undefined);
+  const parsedStock = typeof rawStock === "number" ? rawStock
+    : typeof rawStock === "string" && rawStock.trim() !== "" ? Number(rawStock.replace(/,/g, "")) : NaN;
+  const stock = Number.isFinite(parsedStock) && parsedStock >= 0 ? parsedStock : undefined;
   const manufacturer =
     readStr(raw, "manufacturer") ??
     (other ? readStr(other, "Manufacturer") : undefined);
@@ -123,6 +130,21 @@ function normalizeDeviceItem(raw: unknown): EdaLibraryDeviceItem | null {
     readStr(raw, "manufacturerPart") ??
     (other ? readStr(other, "Manufacturer Part") : undefined);
   const description = readStr(raw, "description");
+  const libraryValue =
+    readStr(raw, "libraryValue") ??
+    (other ? readStr(other, "Value") : undefined);
+  const libraryPartName =
+    readStr(raw, "libraryPartName") ??
+    (other ? readStr(other, "LCSC Part Name") : undefined);
+  const ratingsObj: Record<string, string> = {};
+  if (other) {
+    for (const key of RATING_ATTR_KEYS) {
+      const val = readStr(other, key);
+      if (val) ratingsObj[key] = val;
+    }
+  }
+  const hasRatings = Object.keys(ratingsObj).length > 0;
+  const lifecycle = classifyPartLifecycle(libraryPartName ?? description);
 
   return {
     uuid,
@@ -138,9 +160,14 @@ function normalizeDeviceItem(raw: unknown): EdaLibraryDeviceItem | null {
     ...(model3dName ? { model3dName } : {}),
     ...(model3dUuid ? { model3dUuid } : {}),
     ...(isBasic !== undefined ? { isBasic } : {}),
+    ...(stock !== undefined ? { stock } : {}),
     ...(manufacturer ? { manufacturer } : {}),
     ...(manufacturerPart ? { manufacturerPart } : {}),
-    ...(description ? { description } : {})
+    ...(description ? { description } : {}),
+    ...(libraryValue ? { libraryValue } : {}),
+    ...(libraryPartName ? { libraryPartName } : {}),
+    ...(lifecycle !== "unknown" ? { lifecycle } : {}),
+    ...(hasRatings ? { ratings: ratingsObj } : {})
   };
 }
 
@@ -278,6 +305,11 @@ function mapDeviceSummary(d, sys, fpMeta) {
     model3dName: model3dName,
     model3dUuid: model3dUuid,
     isBasic: partClass ? /basic|基础/i.test(partClass) : undefined,
+    stock: (() => {
+      const s = attrs['LCSC Stock'] ?? attrs['Stock'] ?? attrs['Stock Number'] ?? attrs['库存'] ?? attrs['库存数量'] ?? d.stock ?? d.stockCount ?? d.lcscStock ?? d.inventory ?? d.lcscInventory;
+      const n = s !== undefined && s !== null && String(s).trim() !== '' ? Number(String(s).replace(/,/g, '')) : NaN;
+      return Number.isFinite(n) && n >= 0 ? n : undefined;
+    })(),
     manufacturer: attrs.Manufacturer || d.manufacturer || null,
     manufacturerPart: attrs['Manufacturer Part'] || d.manufacturerPart || null,
     description: d.description || null
@@ -340,7 +372,23 @@ if ((!items || !items.length) && query) {
     });
   }
   if (!items || !items.length) {
-    items = await fuzzySearch(query, sys, effLimit, page || 1);
+    const basicHits = wdPrimary !== query ? await fuzzySearch(wdPrimary, sys, effLimit, page || 1).catch(() => []) : [];
+    const generalHits = basicHits.length < effLimit ? await fuzzySearch(query, sys, effLimit, page || 1) : [];
+    const seen = new Set();
+    items = [...(basicHits || []), ...(generalHits || [])].filter((d) => {
+      const attrs = d.otherProperty || d.attributes || {};
+      const key = d.uuid || String(attrs['Supplier Part'] || attrs['LCSC Part'] || d.supplierId || '') + '|' + String(d.name || d.displayTitle || d.title || '');
+      if (!key || key === '|') return true;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    if (!items.length) {
+      const relaxed = String(query).replace(/(?:立创|现货|基础库|扩展库|立式贴片|立贴|卧贴|直插|贴片|针座|拨动开关)/g, ' ').replace(/\\s+/g, ' ').trim();
+      if (relaxed && relaxed !== query && relaxed.length >= 3) {
+        items = await fuzzySearch(relaxed, sys, effLimit, page || 1).catch(() => []);
+      }
+    }
   }
 }
 return (items || []).map((d) => mapDeviceSummary(d, sys, null)).filter(Boolean);
@@ -403,7 +451,24 @@ for (let i = 0; i < queries.length; i += 1) {
       }
     }
     if ((!items || !items.length) && query) {
-      items = await fuzzySearch(query, sys, fetchLimit, page || 1);
+      const wdPrimary = q.preferBasic && !/\\b(basic|基础)\\b/i.test(query) ? query + ' basic' : query;
+      const basicHits = wdPrimary !== query ? await fuzzySearch(wdPrimary, sys, fetchLimit, page || 1).catch(() => []) : [];
+      const generalHits = basicHits.length < fetchLimit ? await fuzzySearch(query, sys, fetchLimit, page || 1) : [];
+      const seen = new Set();
+      items = [...(basicHits || []), ...(generalHits || [])].filter((d) => {
+        const attrs = d.otherProperty || d.attributes || {};
+        const key = d.uuid || String(attrs['Supplier Part'] || attrs['LCSC Part'] || d.supplierId || '') + '|' + String(d.name || d.displayTitle || d.title || '');
+        if (!key || key === '|') return true;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      if (!items.length) {
+        const relaxed = String(query).replace(/(?:立创|现货|基础库|扩展库|立式贴片|立贴|卧贴|直插|贴片|针座|拨动开关)/g, ' ').replace(/\\s+/g, ' ').trim();
+        if (relaxed && relaxed !== query && relaxed.length >= 3) {
+          items = await fuzzySearch(relaxed, sys, fetchLimit, page || 1).catch(() => []);
+        }
+      }
     }
     out[i] = (items || []).map((d) => mapDeviceSummary(d, sys, null)).filter(Boolean);
   } catch (e) {
@@ -502,30 +567,45 @@ for (const q of queries) {
 return out;
 `;
 
-const LCSC_ID_RE = /^C\d{3,}$/i;
-/** 嘉立创官方文档明确提示：模糊搜索会返回社区伪编号（如 C99xxxxxxx），非立创商城真实可购件 */
-const PSEUDO_LCSC_RE = /^C99\d{5,}$/i;
+const passivePair = /^(\d+(?:\.\d+)?)\s*([kKMm]?(?:Ω|ohms?)?|[Rr]|[uµμnp]F)\s+(0201|0402|0603|0805|1206|1210)(?:\s+(电阻|电容))?$/i;
+const passiveSizeRe = /\b(0201|0402|0603|0805|1206|1210)\b/;
+const passiveValueRe = /\b\d+(?:\.\d+)?\s*(?:[uµμnp]f|[km]?\s*(?:ohms?|Ω)|[kmr])(?=$|\s|%|v\b)/i;
+const passiveNameError = "阻容值与封装不是唯一型号。请用 eda_lib_search 检索并核对实际值和封装，再以 lcsc 解析。";
 
-export function isOfficialLcscId(id: string | undefined): boolean {
-  if (!id) return false;
-  const trimmed = id.trim();
-  return LCSC_ID_RE.test(trimmed) && !PSEUDO_LCSC_RE.test(trimmed);
+function isPassiveLikeQuery(query: string): boolean {
+  return passivePair.test(query) || (passiveSizeRe.test(query) && passiveValueRe.test(query));
 }
 
-const passivePair = /^(\d+(?:\.\d+)?)\s*([kKMm]?(?:Ω|ohms?)?|[Rr]|[uµμnp]F)\s+(0201|0402|0603|0805|1206|1210)(?:\s+(电阻|电容))?$/i;
-const passiveNameError = "阻容值与封装不是唯一型号。请用 eda_lib_search 检索并核对实际值和封装，再以 lcsc 解析。";
+const ENGLISH_LED_COLOR_MAP: readonly (readonly [RegExp, string])[] = [
+  [/\bred\b/i, "红光"],
+  [/\bgreen\b/i, "绿光"],
+  [/\b(?:yellow|amber)\b/i, "黄光"],
+  [/\bblue\b/i, "蓝光"],
+  [/\bwhite\b/i, "白光"]
+];
 
 export function passiveSearchKeyword(query: string): string {
   const pair = passivePair.exec(query);
-  if (!pair) return query;
-  const [, value, unit, size, kind] = pair;
-  if (/f$/i.test(unit!)) {
-    return kind === "电阻" ? query : `${value}${unit!.replace(/[µμU]/g, "u")} ${size}`;
+  if (pair) {
+    const [, value, unit, size, kind] = pair;
+    if (/f$/i.test(unit!)) {
+      return kind === "电阻" ? query : `${value}${unit!.replace(/[µμU]/g, "u")} ${size}`;
+    }
+    if (kind === "电容") return query;
+    const scale = unit!.replace(/Ω|ohms?$/i, "");
+    if (scale === "M") return `CR${size} ${value}M`;
+    return `${value}${scale || "R"} ${size}`;
   }
-  if (kind === "电容") return query;
-  const scale = unit!.replace(/Ω|ohms?$/i, "");
-  if (scale === "M") return `CR${size} ${value}M`;
-  return `${value}${scale || "R"} ${size}`;
+  // 英文贴片 LED 查询（如 "0603 red LED" / "LED 0603 yellow"）在立创中文库召回率低，规范为高召回中文关键词；已有中文色名保持原样
+  const trimmed = query.trim();
+  if (/\bled\b/i.test(trimmed) && !/[\u4e00-\u9fa5]/.test(trimmed)) {
+    const smdSize = /\b(0402|0603|0805|1206)\b/.exec(trimmed)?.[1];
+    const colorHit = ENGLISH_LED_COLOR_MAP.find(([re]) => re.test(trimmed))?.[1];
+    if (smdSize && colorHit && !/^[A-Z]{2,5}[-_]\d/i.test(trimmed)) {
+      return `发光二极管 ${smdSize} ${colorHit}`;
+    }
+  }
+  return query;
 }
 
 /**
@@ -564,9 +644,15 @@ export function rankAndFilterLibraryItems(
   const res = /\b\d+(?:\.\d+)?\s*(?:[km]\s*(?:ohms?|Ω)?|ohms?|Ω|r)(?=$|\s)/i.exec(valueQuery);
   const isCapQuery = !!cap;
   const isResQuery = !cap && (!!res || (!!size && /^\d+(?:\.\d+)?$/.test(valueQuery)));
-  const isLedQuery = /(?:\bled\b|发光二极管|白光|红光|绿光|蓝光|黄光|\bLTST[-_])/i.test(query);
-  const colors = [/白色?|白光|(?:^|[^a-z])white(?![a-z])/i, /绿色?|绿光|(?:^|[^a-z])green(?![a-z])/i,
-    /红色?|红光|(?:^|[^a-z])red(?![a-z])/i, /蓝色?|蓝光|(?:^|[^a-z])blue(?![a-z])/i, /全彩|RGB/i];
+  const isLedQuery = /(?:\bled\b|发光二极管|白光|红光|绿光|蓝光|黄光|黄色|红色|绿色|蓝色|\bLTST[-_])/i.test(query);
+  const colors = [
+    /白色?|白光|(?:^|[^a-z])white(?![a-z])/i,
+    /绿色?|绿光|(?:^|[^a-z])green(?![a-z])/i,
+    /红色?|红光|(?:^|[^a-z])red(?![a-z])/i,
+    /黄色?|黄光|琥珀|(?:^|[^a-z])(?:yellow|amber)(?![a-z])/i,
+    /蓝色?|蓝光|(?:^|[^a-z])blue(?![a-z])/i,
+    /全彩|RGB/i
+  ];
   const requestedColors = isLedQuery ? colors.filter((color) => color.test(query)) : [];
   const numeric = (s: string) => parseEngineeringValue(s.replace(/\s/g, "").replace(/[μµU]/g, "u").replace(/ω/gi, "Ω"));
   const requested = numeric(cap?.[0] ?? res?.[0] ?? valueQuery);
@@ -602,7 +688,10 @@ export function rankAndFilterLibraryItems(
     } else {
       score -= 30;
     }
-    if (it.isBasic === true) score += 25;
+    if (it.isBasic === true) score += 120;
+    // 0 库存强降权必须压过 isBasic(+120)，避免 0 库存基础库（如 C96446/C23182）排在现货扩展库之前
+    if (it.stock === 0) score -= 260;
+    else if (typeof it.stock === "number" && it.stock > 0) score += it.stock >= 100 ? 25 : 10;
     if (it.has3DModel === true) score += 18;
     if (it.symbolUuid || it.symbolName) score += 15;
     else score -= 40;
@@ -661,7 +750,21 @@ export function rankAndFilterLibraryItems(
       else if (pref.startsWith("U")) score -= 45;
     }
 
-    // 4. 惩罚超长非规范中文拼接名称（多为非标个人库条目）
+    // 4. 惩罚停产/不推荐新设计描述、未显式要求时的车规/旧版冷门后缀（如 TLC555QDRG4），优先商用常备编带后缀（如 IDR/CDR/DR）
+    if (/(?:停产|不推荐新设计|\bnrnd\b|\bobsolete\b|\bdiscontinued\b|\bend of life\b)/i.test(descLower)) {
+      score -= 120;
+    }
+    const wantsAutomotiveOrLegacy = /(?:车规|automotive|[-_\s]q1\b|qdr|qdg|g4\b|e4\b)/i.test(qLower);
+    const partId = (it.manufacturerPart ?? it.name).trim();
+    if (!wantsAutomotiveOrLegacy && partId.length >= 5) {
+      if (/(?:qdr|qdg|qdbv|qpw)g?4?$|[-_]q1\b|(?:dr|dg|pw|dbv)[ge]4$/i.test(partId)) {
+        score -= 35;
+      } else if (!/q(?:dr|dg|d|sr|tr)$/i.test(partId) && /(?:idr|cdr|dr|sr|tr)$/i.test(partId)) {
+        score += 12;
+      }
+    }
+
+    // 5. 惩罚超长非规范中文拼接名称（多为非标个人库条目）
     if (it.name.length > 42) score -= 15;
     return score;
   };
@@ -725,15 +828,24 @@ export function createEdaLibraryService(
   const searchCache = new Map<string, readonly EdaLibraryDeviceItem[]>();
   const cacheFilePath = options?.cacheFilePath?.trim() || undefined;
 
-  // 启动时按需加载持久化 LCSC 几何缓存（严格 unknown 校验，任何文件损坏均静默降级）
+  // 启动时按需加载持久化 LCSC 几何缓存（version: 2 含 stock/lifecycle/libraryValue；自动淘汰旧版缺库存字段的 v1 缓存）
+  const BOM_ZERO_STOCK_TTL_MS = 24 * 60 * 60 * 1000;
   if (cacheFilePath && existsSync(cacheFilePath)) {
     try {
       const parsed: unknown = JSON.parse(readFileSync(cacheFilePath, "utf-8"));
-      if (isRecord(parsed) && isRecord(parsed["entries"])) {
+      if (isRecord(parsed) && parsed["version"] === 2 && isRecord(parsed["entries"])) {
+        const now = Date.now();
         for (const [k, v] of Object.entries(parsed["entries"])) {
           const requested = k.split("|", 1)[0];
           if (isValidCachedGeometry(v) && (!requested || v.device.supplierId?.toUpperCase() === requested)) {
-            geometryCache.set(k, { ...v, fromCache: true });
+            const rawUpdatedAt = isRecord(v) && typeof v["stockUpdatedAt"] === "number" ? v["stockUpdatedAt"] : undefined;
+            const staleZeroStock = v.device.stock === 0 && rawUpdatedAt !== undefined && now - rawUpdatedAt > BOM_ZERO_STOCK_TTL_MS;
+            if (staleZeroStock) {
+              const { stock: _expiredStock, ...deviceRest } = v.device;
+              geometryCache.set(k, { ...v, device: deviceRest, fromCache: true });
+            } else {
+              geometryCache.set(k, { ...v, fromCache: true });
+            }
           }
         }
       }
@@ -752,7 +864,7 @@ export function createEdaLibraryService(
       }
       writeFileSync(
         cacheFilePath,
-        `${JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), entries }, null, 2)}\n`,
+        `${JSON.stringify({ version: 2, updatedAt: new Date().toISOString(), entries }, null, 2)}\n`,
         "utf-8"
       );
     } catch {
@@ -832,7 +944,7 @@ export function createEdaLibraryService(
       const inferredLcsc = !lcsc && query && /^C\d{3,}$/i.test(query) ? query.toUpperCase() : lcsc?.toUpperCase();
       const preferredFootprint = options.preferredFootprint?.trim();
       const requireLcsc = options.requireLcsc !== false;
-      const preferBasic = options.preferBasic === true;
+      const preferBasic = options.preferBasic !== undefined ? options.preferBasic === true : Boolean(query && isPassiveLikeQuery(query));
       const requireFootprintMatch = options.requireFootprintMatch === true;
       const limit = options.limit ?? 6;
       const page = options.page ?? 1;
@@ -905,7 +1017,7 @@ export function createEdaLibraryService(
         const query = q.query?.trim();
         const preferredFootprint = q.preferredFootprint?.trim();
         const requireLcsc = q.requireLcsc !== false;
-        const preferBasic = q.preferBasic === true;
+        const preferBasic = q.preferBasic !== undefined ? q.preferBasic === true : Boolean(query && isPassiveLikeQuery(query));
         const requireFootprintMatch = q.requireFootprintMatch === true;
         const limit = q.limit ?? 4;
         const page = q.page ?? 1;

@@ -47,6 +47,8 @@ function classifyTool(name: string): Exclude<ToolCategory, "all"> {
     name.startsWith("eda_sch_") ||
     name === "eda_geometry_query" ||
     name === "eda_workflow_stage" ||
+    name === "eda_circuit_blocks" ||
+    name === "eda_circuit_calc" ||
     name === "eda_decision_log" ||
     name === "eda_research" ||
     name.startsWith("eda_skill_")
@@ -94,6 +96,7 @@ export function createEdaToolSearchPlugin(): PluginDefinition<Record<string, nev
 
       const searchTool: ToolDefinition = {
         name: "eda_tool_search",
+        metadata: { readOnly: true },
         description:
           "按关键词、分类或精确名称检索已注册的 LinEDA / 工作区工具，并返回匹配工具说明；命中工具的完整参数定义会在下一轮自动加载到上下文中，无需首轮全量注入。",
         parameters: {

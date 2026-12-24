@@ -67,7 +67,7 @@ export const CIRCUIT_BLOCKS: readonly CircuitBlockSpec[] = [
     keywords: ["pmos", "ao3401", "power path", "load switch", "负载开关", "切换", "充电断电"],
     summary: "高边 P-MOSFET（如 AO3401A）在插入外部 5V 时自动切断电池向后级负载供电，拔出后自动导通。",
     ports: ["VBUS (detect)", "BAT (in)", "VLOAD (out)", "GND"],
-    schematicLayoutHint: "Q_PMOS 居中偏上：S 接 BAT、D 接 VLOAD；G 经 10kΩ 接 VBUS 并经 1MΩ 下拉到 GND。",
+    schematicLayoutHint: "Q_PMOS 居中偏上：S 接 BAT、D 接 VLOAD（注意若需边充边亮且存在 VBUS 经肖特基二极管供电到 VLOAD，须确认体二极管方向防 5V 倒灌电芯）；G 经 10kΩ 接 VBUS 并经 100kΩ 下拉到 GND（避免 1MΩ 造成拔 USB 后数秒黑屏延迟）。",
     pcbLayoutHint: "紧邻充电管理与后级主控之间过渡区；S/D 电源走线 ≥ 20 mil。",
     keyFormulas: ["未插 5V 时 V_G ≈ 0V → V_GS ≈ -3.7V 导通；插入 5V 时 V_G ≈ 5V > V_BAT → 截止"],
     pitfalls: ["严格核对 SOT-23 封装实际 G/S/D 引脚编号（常用 1=G, 2=S, 3=D，必须以 eda_lib_resolve 为准）"]

@@ -14,6 +14,7 @@
  */
 
 import { Buffer } from "node:buffer";
+import { Worker } from "node:worker_threads";
 import { extractPdfTextFromBuffer } from "lincode/documents";
 
 const SOURCE_DOMAINS = [
@@ -110,7 +111,7 @@ function throwIfAborted(signal: AbortSignal): void {
   }
 }
 
-async function readResponseWithSignal<T>(
+export async function readResponseWithSignal<T>(
   readPromise: Promise<T>,
   combinedSignal: AbortSignal,
   cancelBody?: () => void
@@ -172,18 +173,240 @@ export function deepseekCredentials(): DeepSeekCredentials | undefined {
   return { apiKey, baseUrl: raw.replace(/\/+$/, "").replace(/\/v1$/, "") };
 }
 
+const PDF_EXTRACT_TIMEOUT_MS = 10_000;
+const MAX_PDF_SANITIZED_OBJECTS = 4000;
+const MAX_PDF_NON_STREAM_BODY = 65_536;
+const MAX_PDF_HEADER_BYTES = 65_536;
+const MAX_PDF_TEXT_STREAM_BYTES = 2 * 1024 * 1024;
+
+function isWordChar(code: number | undefined): boolean {
+  if (code === undefined) return false;
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+}
+
+/**
+ * 线性 O(N) 预清洗 PDF Buffer，规避宿主 `extractPdfTextFromBuffer` 内部正则
+ * `/([\s\S]*?)\bstream\r?\n([\s\S]*?)\r?\n?endstream/` 在大对象缺失 `stream\r?\n...endstream` 时
+ * 发生 O(N²) 灾难性回溯锁死事件循环的问题：
+ * 1. 直接剔除图片、字体、XML 元数据等二进制流对象；
+ * 2. 将 CR-only 的 `stream\r` 规范化为 `stream\r\n`；
+ * 3. 丢弃缺少匹配 `endstream`（如二进制流内含 `endobj` 被截断）或超大无流对象。
+ */
+export function sanitizePdfForTextExtraction(rawBuf: Buffer): Buffer {
+  const latin = rawBuf.toString("latin1");
+  const kept: string[] = [];
+  const objStartRe = /(\d+)\s+\d+\s+obj\b/g;
+  let cursor = 0;
+
+  for (;;) {
+    objStartRe.lastIndex = cursor;
+    const match = objStartRe.exec(latin);
+    if (!match || kept.length >= MAX_PDF_SANITIZED_OBJECTS) break;
+    const bodyStart = match.index + match[0].length;
+    const endIdx = latin.indexOf("endobj", bodyStart);
+    if (endIdx === -1) break;
+    cursor = endIdx + 6;
+    const body = latin.slice(bodyStart, endIdx);
+
+    let streamIdx = -1;
+    let needsLf = false;
+    let searchPos = 0;
+    while (searchPos < body.length) {
+      const idx = body.indexOf("stream", searchPos);
+      if (idx === -1) break;
+      const before = idx > 0 ? body.charCodeAt(idx - 1) : undefined;
+      const after = body.charCodeAt(idx + 6);
+      const after2 = body.charCodeAt(idx + 7);
+      if (!isWordChar(before)) {
+        if (after === 10 || (after === 13 && after2 === 10)) {
+          streamIdx = idx;
+          break;
+        }
+        if (after === 13) {
+          streamIdx = idx;
+          needsLf = true;
+          break;
+        }
+      }
+      searchPos = idx + 6;
+    }
+
+    if (streamIdx === -1) {
+      if (body.length <= MAX_PDF_NON_STREAM_BODY) {
+        kept.push(`${match[0]}${body}endobj`);
+      }
+      continue;
+    }
+
+    const header = body.slice(0, streamIdx);
+    if (header.length > MAX_PDF_HEADER_BYTES) continue;
+    if (
+      /\/Subtype\s*\/(?:Image|Type1C|CIDFontType0C|XML)\b/.test(header) ||
+      /\/Length1\s+\d+/.test(header) ||
+      /\/Filter\s*\/(?:DCTDecode|JPXDecode|JBIG2Decode|CCITTFaxDecode)\b/.test(header)
+    ) {
+      continue;
+    }
+
+    const endstreamIdx = body.lastIndexOf("endstream");
+    if (endstreamIdx <= streamIdx + 6) continue;
+    if (endstreamIdx - streamIdx > MAX_PDF_TEXT_STREAM_BYTES) continue;
+
+    const normalizedBody = needsLf
+      ? `${body.slice(0, streamIdx + 7)}\n${body.slice(streamIdx + 7)}`
+      : body;
+    kept.push(`${match[0]}${normalizedBody}endobj`);
+  }
+
+  return Buffer.from(`%PDF-1.4\n${kept.join("\n")}\n%%EOF\n`, "latin1");
+}
+
+function resolveDocumentsModuleUrl(): string | undefined {
+  try {
+    return import.meta.resolve("lincode/documents");
+  } catch {
+    return undefined;
+  }
+}
+
+const PDF_WORKER_SCRIPT = `
+const { parentPort, workerData } = require("node:worker_threads");
+const { Buffer } = require("node:buffer");
+import(workerData.moduleUrl)
+  .then((mod) => {
+    try {
+      const text = mod.extractPdfTextFromBuffer(Buffer.from(workerData.bytes));
+      parentPort.postMessage({ ok: true, text });
+    } catch (err) {
+      parentPort.postMessage({ ok: false, loadError: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  })
+  .catch((err) => {
+    parentPort.postMessage({ ok: false, loadError: true, error: err instanceof Error ? err.message : String(err) });
+  });
+`;
+
+/**
+ * 在隔离工作线程中执行 PDF 文本提取并施加硬超时与取消中断，防止异常 PDF 阻塞主事件循环；
+ * SEA 单文件模式下无法从磁盘动态解析模块时，自动回退到已预清洗 Buffer 的同步解析。
+ */
+async function extractPdfTextSafe(
+  pdf: Buffer,
+  signal: AbortSignal,
+  timeoutMs = PDF_EXTRACT_TIMEOUT_MS
+): Promise<string> {
+  throwIfAborted(signal);
+  const sanitized = sanitizePdfForTextExtraction(pdf);
+  const moduleUrl = resolveDocumentsModuleUrl();
+  if (!moduleUrl) {
+    return extractPdfTextFromBuffer(sanitized);
+  }
+
+  const bytes = new Uint8Array(sanitized.buffer, sanitized.byteOffset, sanitized.byteLength);
+  return new Promise<string>((resolve, reject) => {
+    let settled = false;
+    const worker = new Worker(PDF_WORKER_SCRIPT, {
+      eval: true,
+      workerData: { moduleUrl, bytes }
+    });
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    };
+
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn();
+    };
+
+    const onAbort = () => {
+      void worker.terminate();
+      finish(() => {
+        const reason: unknown = signal.reason;
+        if (reason instanceof Error) {
+          reject(reason);
+        } else {
+          const err = new Error(typeof reason === "string" && reason ? reason : "用户已中止资料检索");
+          err.name = "AbortError";
+          reject(err);
+        }
+      });
+    };
+
+    const timer = setTimeout(() => {
+      void worker.terminate();
+      finish(() => {
+        reject(new EdaResearchError("body-not-found", `PDF 解析超时（>${Math.round(timeoutMs / 1000)}s），已跳过直连解析。`));
+      });
+    }, timeoutMs);
+
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    worker.once("message", (raw: unknown) => {
+      void worker.terminate();
+      if (typeof raw === "object" && raw !== null) {
+        const msg = raw as { ok?: unknown; text?: unknown; loadError?: unknown; error?: unknown };
+        if (msg.ok === true && typeof msg.text === "string") {
+          finish(() => resolve(msg.text as string));
+          return;
+        }
+        if (msg.loadError === true) {
+          finish(() => {
+            try {
+              resolve(extractPdfTextFromBuffer(sanitized));
+            } catch (err: unknown) {
+              reject(err);
+            }
+          });
+          return;
+        }
+        finish(() => reject(new EdaResearchError(
+          "body-not-found",
+          typeof msg.error === "string" && msg.error ? msg.error : "PDF 文本解析失败。"
+        )));
+        return;
+      }
+      finish(() => reject(new EdaResearchError("body-not-found", "PDF 解析工作线程返回了无效结果。")));
+    });
+
+    worker.once("error", () => {
+      void worker.terminate();
+      finish(() => {
+        try {
+          resolve(extractPdfTextFromBuffer(sanitized));
+        } catch (err: unknown) {
+          reject(err);
+        }
+      });
+    });
+
+    worker.once("exit", (code) => {
+      if (!settled) {
+        finish(() => reject(new EdaResearchError("body-not-found", `PDF 解析工作线程异常退出（code ${code}）。`)));
+      }
+    });
+  });
+}
+
 async function deepseekJson(
   path: string, body: Record<string, unknown>, cred: DeepSeekCredentials,
   signal: AbortSignal, request: typeof fetch, timeoutMs: number
 ): Promise<unknown> {
+  throwIfAborted(signal);
+  const combined = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
   const response = await request(new URL(`${cred.baseUrl}${path}`), {
     method: "POST",
-    signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+    signal: combined,
     headers: { "Authorization": `Bearer ${cred.apiKey}`, "Content-Type": "application/json" },
     body: JSON.stringify(body)
   });
   if (response.status !== 200) throw new Error(`DeepSeek ${path} HTTP ${response.status}`);
-  return response.json();
+  return readResponseWithSignal(response.json(), combined, () => {
+    void response.body?.cancel().catch(() => {});
+  });
 }
 
 /** Fetch API：返回 Markdown 正文；空正文视为失败以触发兜底链 */
@@ -273,12 +496,14 @@ export async function searchEdaSources(
   const cred = deepseekCredentials();
   const engines = ["cn.bing.com", "www.bing.com"] as const;
   for (const searchQuery of queries) {
+    throwIfAborted(signal);
     if (cred) {
       let responseStatus: number | undefined;
       try {
+        const combined = AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
         const response = await request(new URL(`${cred.baseUrl}/v1/tools/search`), {
           method: "POST",
-          signal: AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
+          signal: combined,
           headers: { "Authorization": `Bearer ${cred.apiKey}`, "Content-Type": "application/json" },
           body: JSON.stringify({ query: searchQuery.slice(0, 128), count: 20, need_content: false })
         });
@@ -289,7 +514,9 @@ export async function searchEdaSources(
             error: `DeepSeek Search HTTP ${response.status}`
           });
         } else {
-          const payload: unknown = await response.json();
+          const payload: unknown = await readResponseWithSignal(response.json(), combined, () => {
+            void response.body?.cancel().catch(() => {});
+          });
           const raw = typeof payload === "object" && payload !== null && "results" in payload
             ? (payload as { results?: unknown }).results
             : undefined;
@@ -317,6 +544,7 @@ export async function searchEdaSources(
           }
         }
       } catch (error: unknown) {
+        throwIfAborted(signal);
         attempts.push({
           engine: "deepseek", query: searchQuery,
           outcome: responseStatus === undefined ? "network-error" : "http-error",
@@ -326,12 +554,14 @@ export async function searchEdaSources(
       }
     }
     for (const host of engines) {
+      throwIfAborted(signal);
       const endpoint = new URL(`https://${host}/search`);
       endpoint.searchParams.set("q", searchQuery);
       let responseStatus: number | undefined;
       try {
+        const combined = AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
         const response = await request(endpoint, {
-          signal: AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
+          signal: combined,
           redirect: "follow",
           headers: BROWSER_HEADERS
         });
@@ -343,7 +573,10 @@ export async function searchEdaSources(
           });
           continue;
         }
-        const links = parseBingLinks(await response.text());
+        const html = await readResponseWithSignal(response.text(), combined, () => {
+          void response.body?.cancel().catch(() => {});
+        });
+        const links = parseBingLinks(html);
         const uniqueLinks = dedupeResults(links);
         const allowed = uniqueLinks.filter((item) => isSourceUrl(new URL(item.url)));
         attempts.push({
@@ -353,6 +586,7 @@ export async function searchEdaSources(
         });
         if (allowed.length) return { results: dedupeResults(allowed).slice(0, 8), attempts };
       } catch (error: unknown) {
+        throwIfAborted(signal);
         attempts.push({
           engine: host, query: searchQuery,
           outcome: responseStatus === undefined ? "network-error" : "http-error",
@@ -436,7 +670,7 @@ export async function readEdaSource(
         if (pdf.subarray(0, 5).toString("ascii") !== "%PDF-") {
           throw new EdaResearchError("body-not-found", "原厂地址声明为 PDF，但响应内容不是有效 PDF。");
         }
-        document = extractPdfTextFromBuffer(pdf);
+        document = await extractPdfTextSafe(pdf, signal);
         if (!document.trim()) throw new EdaResearchError("body-not-found", "PDF 手册未提取到可读文本。");
       } else {
         document = htmlToText(await readResponseWithSignal(response.text(), combined, cancelBody));

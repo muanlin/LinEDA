@@ -8,6 +8,7 @@
  * - `F004`：PCB 文档缺少 `BOARD_OUTLINE` 板框轮廓
  * - `F005`：`.eprj3` 清单存在重复 `boards`/`schematics`/`pcbs` 节点、UUID 悬空冲突或非官方冗余字段（会致客户端打不开 PCB）
  * - `F006`：原理图页缺少标准图框（`Drawing-Symbol_A4` / `docType: 20`）
+ * - `F007`：嵌入 `DEVICE`/`SYMBOL`/`FOOTPRINT` 的 `META.source` 库来源或立创料号不一致，或存在 EOL/NRND 停产标记
  */
 
 import type {
@@ -15,6 +16,7 @@ import type {
   Eprj3GeometryReport
 } from "../contracts/eda.ts";
 import type { LoadedEprj3Project } from "../eprj3/project-loader.ts";
+import { traceSheetLibraryOrigins } from "./origin-trace.ts";
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -213,6 +215,31 @@ export function runFormatGate(
           fixHint: `请检查 '${comp.designator}' 的 Symbol ATTR 并确保对应 DOCHEAD SYMBOL 文档已嵌入 '${sheet.relPath}'`
         });
       }
+    }
+
+    // F007: 追溯原生缓存短 ID 的 META.source 库来源、料号一致性与停产生命周期标记
+    const originTrace = traceSheetLibraryOrigins(sheet);
+    for (const mismatch of originTrace.mismatches) {
+      findings.push({
+        gate: "format",
+        code: "F007",
+        severity: "error",
+        message: `原理图 '${sheet.relPath}' 库来源溯源异常：${mismatch.message}`,
+        location: { file: sheet.relPath },
+        objects: [mismatch.ref, mismatch.kind],
+        fixHint: "请核对原生器件/符号/封装是否来自同一官方库身份，必要时通过官方库重新实例化"
+      });
+    }
+    for (const lw of originTrace.lifecycleWarnings) {
+      findings.push({
+        gate: "format",
+        code: "F007",
+        severity: "warning",
+        message: `原理图 '${sheet.relPath}' 器件 '${lw.ref}'${lw.lcsc ? ` (${lw.lcsc})` : ""} 嵌入库商品名称含停产/EOL/NRND 标记：${lw.partName}`,
+        location: { file: sheet.relPath },
+        objects: [lw.ref, ...(lw.lcsc ? [lw.lcsc] : [])],
+        fixHint: "请复核立创商城在售状态及替代料号"
+      });
     }
   }
 
